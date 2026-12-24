@@ -1,10 +1,12 @@
-# Lab Monitor 3.0.1
+# Lab Monitor 3.0.2
 
 A read-only native macOS dashboard for Linux servers over the system OpenSSH client. The SwiftUI app owns a bundled Python worker. They exchange JSON over inherited private pipes. There is no web server, browser dashboard, local TCP port or separate background installation.
 
 ## Use
 
 Open Lab Monitor.app. Choose **Settings** with ⌘, or the sidebar gear. Closing the dashboard keeps sampling active. Use the Dock or menu bar to reopen it and ⌘Q to stop.
+
+Settings opens centered over the dashboard, adjusting at display edges to stay visible. If the dashboard is hidden or minimized, Settings uses the center of the active display's usable area. Bringing an open Settings window forward preserves its position.
 
 - **Servers** activates the first profile. Saving another leaves monitoring on the current server. Switch with **Use Server** or the lower-left selector. Switching pauses sampling and alerts on the previous host. Remote work continues. A connection test uses a fresh session, checks any saved identity and skips directory scans. Closing settings or changing the draft cancels the test.
 - **General** controls language, theme, detail zoom, landing page and menu bar. System language selects Simplified Chinese for Chinese locales and English otherwise. Zoom shortcuts are ⌘+, ⌘− and ⌘0.
@@ -45,3 +47,5 @@ open -n "dist/Lab Monitor.app" --args --demo
 Demo mode uses simulated data, isolated temporary history and no SSH or notifications. The build runs the Python suite and a standalone Swift test executable in a temporary directory. Tests cover migration, saved identities, cancellation, malformed messages, EOF, profile changes, SSH alias parsing, retry timing, sampling, GPU identities, retention and workflow tracking.
 
 For 3.0.1 all 24 Python tests and the Swift checks passed. The signed worker passed read-only connection and sampling checks on a dual-GPU Linux host. The upgrade preserved existing settings and history, cleared the migration flag and recorded fresh CPU and GPU samples. SQLite quick_check returned ok. Native visual checks used English and Chinese, light and dark settings, a simulated identity conflict and an eight-GPU overview and menu. Multi-host failure cases used fixtures.
+
+For 3.0.2 native window measurements confirmed matching centers after moving and resizing the dashboard, on-screen placement near the display edge, and centered fallback with a hidden dashboard. The initial frame stayed stable after layout. Refocusing Settings preserved its manually adjusted position.

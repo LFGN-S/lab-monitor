@@ -466,17 +466,31 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     private func settings(servers: Bool) {
-        if let settingsWindow, settingsWindow.isVisible {
+        if let settingsWindow, settingsWindow.isVisible || settingsWindow.isMiniaturized {
             if servers { store.showServers = UUID() }
+            if settingsWindow.isMiniaturized { settingsWindow.deminiaturize(nil) }
             settingsWindow.makeKeyAndOrderFront(nil)
         } else {
-            let root = SettingsView(store: store, servers: servers)
-            let panel = NSWindow(contentViewController: NSHostingController(rootView: root))
+            let hosting = NSHostingController(rootView: SettingsView(store: store, servers: servers))
+            let panel = NSWindow(contentViewController: hosting)
             panel.styleMask = [.titled, .closable, .miniaturizable]
+            panel.collectionBehavior.insert(.fullScreenAuxiliary)
             panel.delegate = self
             panel.isReleasedWhenClosed = false
             panel.title = store.zh ? "设置" : "Settings"
-            panel.center()
+            // Resolve SwiftUI's size before positioning the entire titled window.
+            panel.setContentSize(hosting.view.fittingSize)
+            let dashboard = window.isVisible && !window.isMiniaturized && window.isOnActiveSpace ? window : nil
+            if let bounds = (dashboard?.screen ?? NSScreen.main)?.visibleFrame {
+                let anchor = dashboard?.frame ?? bounds
+                let size = panel.frame.size
+                let x = (anchor.midX - size.width / 2).rounded()
+                let y = (anchor.midY - size.height / 2).rounded()
+                panel.setFrameOrigin(NSPoint(
+                    x: max(bounds.minX, min(x, bounds.maxX - size.width)),
+                    y: min(bounds.maxY - size.height, max(y, bounds.minY))
+                ))
+            }
             settingsWindow = panel
             panel.makeKeyAndOrderFront(nil)
         }
