@@ -3,14 +3,14 @@
 
 from __future__ import annotations
 
-import http.client
+import sqlite3
+import subprocess
+import sys
 import json
 import tempfile
-import threading
 import unittest
 import time
 from unittest.mock import patch
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import server
@@ -128,17 +128,6 @@ class TestLabMonitor(unittest.TestCase):
             self.assertLess(disk["free_pct"], 2)
             self.assertEqual(disk["alert"], gib < 500)
 
-    def test_mac_defaults_follow_first_language(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(server.sys, "platform", "darwin"):
-            path = Path(tmp) / "prefs.db"
-            store = server.HistoryStore(path)
-            store.save({"menu": False, "notify": False, "lang": "zh"}, "options")
-            for first, expected in [("fr-FR", "en"), ("zh-Hans-CN", "zh"), ("en-US", "en")]:
-                with patch.object(server.subprocess, "check_output", return_value=f'("{first}", "zh-Hans")'):
-                    svc = server.LabMonitorService("example", "test", "/home", "/home/test", 60, path)
-                    self.assertEqual(svc.options, {"menu": True, "notify": True, "lang": expected})
-                    self.assertEqual(store.load("options"), svc.options)
-
     def test_gpu_readings_and_missing_process_data(self):
         raw = SAMPLE_PROBE_T1 + """===GPU===
 0, GPU-A, RTX 5880, 0, 15, 49140, 45, 25.4, 285
@@ -187,16 +176,16 @@ Waiting for job...
             for i in range(500):
                 snap["timestamp"] = now - (500-i)*10
                 snap["gpus"] = [] if i == 7 else [
-                    dict(index=1, util_pct=0, used_mib=15),
-                    dict(index=0, util_pct=99 if i == 4 else 10, used_mib=2048)]
+                    dict(index=1, uuid="card1", util_pct=0, used_mib=15),
+                    dict(index=0, uuid="card0", util_pct=99 if i == 4 else 10, used_mib=2048)]
                 store.insert(snap)
             hist = store.trends(6, 10)
-            self.assertEqual(hist["stats"]["gpu0_pct"], [10, 10+89/499, 99])
-            self.assertEqual(hist["stats"]["gpu1_pct"], [0, 0, 0])
-            self.assertEqual(hist["stats"]["gpu1_gib"][0], 15/1024)
-            self.assertEqual(hist["stats"]["gpu0_gib"][0], 2)
-            self.assertIn(None, [p["gpu0_pct"] for p in hist["points"]])
-            self.assertIn(99, [p["gpu0_pct"] for p in hist["points"]])
+            self.assertEqual(hist["stats"]["card0_pct"], [10, 10+89/499, 99])
+            self.assertEqual(hist["stats"]["card1_pct"], [0, 0, 0])
+            self.assertEqual(hist["stats"]["card1_gib"][0], 15/1024)
+            self.assertEqual(hist["stats"]["card0_gib"][0], 2)
+            self.assertIn(None, [p["devices"].get("card0", {}).get("pct") for p in hist["points"]])
+            self.assertIn(99, [p["devices"].get("card0", {}).get("pct") for p in hist["points"]])
 
     def test_history_and_workflow_outcomes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -224,7 +213,7 @@ Waiting for job...
     def test_probe_stale_and_system_totals(self):
         with tempfile.TemporaryDirectory() as tmp:
             svc = server.LabMonitorService("example","demo","/home","/home/demo",60,Path(tmp)/"a.db")
-            with patch("server.subprocess.run") as run:
+            with patch.object(server.LabMonitorService, "_run_ssh") as run:
                 run.return_value.returncode = 0
                 run.return_value.stdout = SAMPLE_PROBE_T1 + "===END===\n"
                 self.assertTrue(svc.poll_once()["snapshot"]["cpu"]["estimated"])
@@ -238,7 +227,7 @@ Waiting for job...
                 self.assertTrue(stale["stale"])
                 self.assertEqual(stale["snapshot"], snap)
 
-    def test_sqlite_history_and_http_api(self) -> None:
+    def test_sqlite_history_and_scan(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "test.db"
             svc = server.LabMonitorService(
@@ -260,56 +249,122 @@ Waiting for job...
             self.assertTrue(scan_direct["ok"])
             self.assertGreater(len(scan_direct["entries"]), 0)
 
-            try:
-                httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(svc))
-            except PermissionError:
-                # Restricted offline sandbox disallows loopback socket bind
-                self.skipTest("Loopback unavailable")
 
-            port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
-            t.start()
-            try:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    def test_private_pipe(self):
+        msg = dict(mode="demo", profile=dict(id=str(server.uuid.uuid4()), host="sample",
+                   user="demo", home="/home/demo", mount="/home"), settings=dict(interval=60, scan=0, days=7))
+        result = subprocess.run([sys.executable, "-B", "server.py"], text=True, capture_output=True,
+                                input=json.dumps(msg)+"\n24\n", timeout=15, check=True)
+        replies = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertTrue(any(item.get("history", {}).get("hours") == 24 for item in replies))
 
-                conn.request("GET", "/api/snapshot")
-                resp = conn.getresponse()
-                self.assertEqual(resp.status, 200)
-                data = json.loads(resp.read().decode("utf-8"))
-                self.assertTrue(data["ok"])
-                self.assertTrue(data["demo"])
-                self.assertTrue(data["snapshot"]["disk"]["alert"])
+    def test_credentials_and_host_policy(self):
+        with self.assertRaises(ValueError):
+            server.ssh_command(dict(host="-invalid"))
+        argv = server.ssh_command(dict(host="sample", login="reader", port="2022"))
+        self.assertIn("-oStrictHostKeyChecking=yes", argv)
+        self.assertIn("-oBatchMode=yes", argv)
+        self.assertEqual(argv[-1], "sample")
+        self.assertEqual(server.failure("REMOTE HOST IDENTIFICATION HAS CHANGED", {}), "changed")
+        self.assertEqual(server.failure("Host key verification failed", {}), "unknownHost")
+        self.assertEqual(server.failure("Permission denied", {"key":"path"}), "key")
 
-                conn.request("GET", "/api/history?hours=24")
-                resp = conn.getresponse()
-                self.assertEqual(resp.status, 200)
-                hist = json.loads(resp.read().decode("utf-8"))
-                self.assertGreaterEqual(len(hist["points"]), 50)
+    def test_missing_disk_does_not_drop_cpu(self):
+        raw = SAMPLE_PROBE_T1.replace("===DF===", "===GPU===") + "===GPU_STATUS===\ntimeout\n"
+        snap = server.parse_probe_output(raw, "demo", {}, None)[0]
+        self.assertFalse(snap["disk"]["available"])
+        self.assertFalse(snap["disk"]["alert"])
+        self.assertEqual(snap["gpuStatus"], "timeout")
+        self.assertEqual(snap["cpu"]["total_cores"], 96)
 
-                conn.request("POST", "/api/refresh")
-                resp = conn.getresponse()
-                self.assertEqual(resp.status, 403)
-                resp.read()
-                conn.request("POST", "/api/refresh", headers={"X-Lab-Monitor": "1"})
-                self.assertTrue(json.loads(conn.getresponse().read())["ok"])
-                conn.request("POST", "/api/disk-scan", headers={"X-Lab-Monitor": "1"})
-                resp = conn.getresponse()
-                self.assertEqual(resp.status, 200)
-                scan = json.loads(resp.read().decode("utf-8"))
-                self.assertTrue(scan["ok"])
-                self.assertGreater(len(scan["entries"]), 0)
+    def test_isolation_backoff_and_hold(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(server.LabMonitorService, "_run_ssh") as run:
+            a,b = [server.LabMonitorService(name, "demo", "/", "", 60, Path(tmp)/(name+".db"))
+                   for name in ("a","b")]
+            run.return_value.returncode = 1
+            run.return_value.stderr = "Connection timed out"
+            self.assertEqual(a.poll_once()["retry"],60)
+            self.assertEqual(a.poll_once()["retry"],120)
+            run.return_value.stderr = "Permission denied"
+            self.assertTrue(a.poll_once()["paused"])
+            self.assertFalse(b.paused)
+            run.return_value.returncode = 0
+            run.return_value.stdout = SAMPLE_PROBE_T1 + "===END===\n"
+            self.assertTrue(a.poll_once()["ok"])
+            self.assertEqual(b.store.count(),0)
+            self.assertEqual(a.store.count(),1)
 
-                conn.request("GET", "/")
-                resp = conn.getresponse()
-                self.assertEqual(resp.status, 200)
-                html = resp.read().decode("utf-8")
-                self.assertIn("LAB MONITOR", html)
+    def test_intervals_and_device_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = server.HistoryStore(Path(tmp)/"test.db", 300)
+            snap = server.parse_probe_output(SAMPLE_PROBE_T1, "demo", {}, None)[0]
+            snap.update(timestamp=time.time()-301, gpus=[dict(index=i, uuid=f"card{i}",util_pct=i, used_mib=512) for i in range(8)])
+            store.insert(snap)
+            snap["timestamp"] += 301
+            snap["gpus"][7]["index"]=0
+            snap["gpus"][0]["index"]=7
+            store.interval=15
+            store.insert(snap)
+            data=store.trends(6,15)
+            self.assertEqual(len(data["cards"]),8)
+            self.assertNotIn("gap", data["points"][1])
+            self.assertEqual(data["stats"]["card7_pct"], [7,7,7])
 
-                conn.close()
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
+    def test_slow_sampling_ticks(self):
+        _,ticks,cpu = server.parse_probe_output(SAMPLE_PROBE_T1, "demo", {}, None)
+        raw = SAMPLE_PROBE_T2.replace("1700000010000","1700000301000")
+        snap = server.parse_probe_output(raw,"demo",ticks,cpu,300)[0]
+        self.assertAlmostEqual(snap["workflows"][0]["cores"],0.8,delta=0.02)
 
+    def test_auto_threshold_small_volume(self):
+        raw = SAMPLE_PROBE_T1.replace("180320000000000 179922710000000 397290000000",
+                                       "17179869184 8589934592 8589934592")
+        disk = server.parse_probe_output(raw,"demo",{},None,threshold=0)[0]["disk"]
+        self.assertFalse(disk["alert"])
+        self.assertEqual(disk["threshold"],2)
+
+    def test_identity_change_stops_writes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(server.LabMonitorService,"_run_ssh") as run:
+            service = server.LabMonitorService("example","demo","/home","",60,Path(tmp)/"test.db")
+            run.return_value.returncode = 0
+            run.return_value.stdout = SAMPLE_PROBE_T1 + "===END===\n"
+            self.assertTrue(service.poll_once()["ok"])
+            run.return_value.stdout = SAMPLE_PROBE_T2.replace("demo-node","other-node") + "===END===\n"
+            state=service.poll_once()
+            self.assertEqual(state["errorKind"],"identity")
+            self.assertTrue(state["paused"])
+            self.assertEqual(service.store.count(),1)
+
+    def test_missing_data_and_retention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store=server.HistoryStore(Path(tmp)/"test.db",15,1)
+            snap=server.parse_probe_output(SAMPLE_PROBE_T1,"demo",{},None)[0]
+            store.insert(snap)
+            snap["timestamp"]=time.time()
+            snap["disk"]["available"]=False
+            store.insert(snap)
+            self.assertEqual(store.count(),1)
+            data=store.trends(24,15)
+            self.assertIsNone(data["points"][0]["disk_free_gb"])
+            self.assertNotIn("disk_free_gb", data["stats"])
+
+    def test_legacy_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp)/"old.db"
+            dest = Path(tmp)/"new.db"
+            store = server.HistoryStore(legacy)
+            snap = server.parse_probe_output(SAMPLE_PROBE_T1, "demo", {}, None)[0]
+            snap["timestamp"]=time.time()
+            store.insert(snap)
+            with sqlite3.connect(legacy) as db:
+                db.execute("CREATE TABLE gpu_history(ts REAL, util0 REAL, util1 REAL, mib0 REAL, mib1 REAL)")
+                db.execute("INSERT INTO gpu_history VALUES (?, 0, 90, 20, 50)", (snap["timestamp"],))
+            server.migrate(legacy,dest)
+            migrated=server.HistoryStore(dest)
+            self.assertEqual(migrated.count(),1)
+            self.assertEqual(migrated.trends(6,60)["cards"], {})
+            self.assertEqual(db.execute("SELECT count(*) FROM gpu_history").fetchone()[0],1)
+            db.close()
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,21 +1,10 @@
 #!/usr/bin/env python3
-"""
-LFGN Lab Monitor — Zero-dependency local macOS monitor for shared Linux servers.
-Polls `ssh example` via ControlMaster every 60s with a single read-only command,
-computes instantaneous CPU cores from /proc jiffy deltas, groups personal
-Snakemake workflows by process tree + log tail, runs a low-priority ~/ disk
-scan every 2 hours, and stores 7-day history in local SQLite.
-"""
-
+"""Lab Monitor private, pipe-only Linux telemetry worker."""
 from __future__ import annotations
 
-import argparse
 import csv
-import http.client
-import signal
 import json
 import math
-import mimetypes
 import os
 import random
 import re
@@ -24,25 +13,33 @@ import shlex
 import sys
 import subprocess
 import threading
+import tempfile
 import time
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
 
-BUNDLED = getattr(sys, "frozen", False)
-BASE_DIR = (Path(sys.executable).resolve().parents[1] / "Resources"
-            if BUNDLED else Path(__file__).resolve().parent)
-STATIC_DIR = BASE_DIR / "static"
-RETENTION_SECONDS = 7 * 24 * 3600
 DISK_SCAN_INTERVAL_S = 2 * 3600
 DISK_ALERT_FREE_GB = 500.0
 
 REMOTE_PROBE_TEMPLATE = r"""
+export LC_ALL=C
 TARGET_USER=__TARGET_USER__
 MOUNT_POINT=__MOUNT_POINT__
+HOME_DIR=__HOME_DIR__
+ME="${TARGET_USER:-$(whoami)}"
+if [ -z "$HOME_DIR" ]; then
+  if [ "$ME" = "$(whoami)" ]; then HOME_DIR="$HOME"
+  elif command -v getent >/dev/null; then HOME_DIR=$(getent passwd "$ME" | cut -d: -f6)
+  fi
+fi
+if [ -z "$MOUNT_POINT" ]; then MOUNT_POINT="${HOME_DIR:-/}"; fi
 echo "===META==="
+echo "home=$HOME_DIR"
+echo "path=$MOUNT_POINT"
+echo "os=$(uname -sr)"
+echo "cpu_name=$(awk -F ': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)"
+echo "tools=$(for tool in timeout python3 du nvidia-smi; do command -v "$tool" >/dev/null && printf '%s ' "$tool"; done)"
 NOW_MS=$(date +%s%3N 2>/dev/null || echo "$(( $(date +%s) * 1000 ))")
 echo "epoch_ms=$NOW_MS"
 echo "hostname=$(hostname -s 2>/dev/null || hostname)"
@@ -61,18 +58,30 @@ echo "===CPUSTAT==="
 head -n 1 /proc/stat 2>/dev/null
 
 echo "===DF==="
-df -B1 -P "$MOUNT_POINT" 2>/dev/null | tail -n 1
-
-echo "===GPU==="
-if command -v nvidia-smi >/dev/null && command -v timeout >/dev/null; then
-  if cards=$(LC_ALL=C timeout -k 1 2 nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits 2>/dev/null); then
-    echo "$cards"
-    if apps=$(LC_ALL=C timeout -k 1 2 nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits 2>/dev/null); then
-      echo "===GPU_APPS==="
-      echo "$apps"
-    fi
-  fi
+if command -v timeout >/dev/null; then
+  timeout -k 1 3 df -B1 -P -- "$MOUNT_POINT" 2>/dev/null | tail -n 1
 fi
+echo "===GPU==="
+gpu_status=absent
+if command -v nvidia-smi >/dev/null; then
+  if ! command -v timeout >/dev/null; then
+    gpu_status=unsupported
+  else
+    cards=$(timeout -k 1 2 nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits 2>/dev/null)
+    case $? in
+      0) gpu_status=ok; echo "$cards"
+         if apps=$(timeout -k 1 2 nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits 2>/dev/null); then
+           echo "===GPU_APPS==="; echo "$apps"
+         fi ;;
+      124|137) gpu_status=timeout ;;
+      *) gpu_status=driver ;;
+    esac
+  fi
+elif [ -e /dev/nvidia0 ] || grep -qs '^0x10de$' /sys/class/drm/card*/device/vendor; then
+  gpu_status=driver
+fi
+echo "===GPU_STATUS==="
+echo "$gpu_status"
 
 echo "===PS==="
 ps -ww -eo pid=,ppid=,user:32=,pcpu=,rss=,etimes=,stat=,args= 2>/dev/null
@@ -132,9 +141,9 @@ REMOTE_DISK_SCAN_TEMPLATE = r"""
 set -o pipefail
 HOME_DIR=__HOME_DIR__
 if command -v ionice >/dev/null 2>&1; then
-  nice -n 19 ionice -c 3 du -B1 --max-depth=1 "$HOME_DIR" 2>/dev/null | sort -rn | sed -n '1,15p'
+  nice -n 19 ionice -c 3 du -B1 --max-depth=1 -- "$HOME_DIR" 2>/dev/null | sort -rn | sed -n '1,15p'
 else
-  nice -n 19 du -B1 --max-depth=1 "$HOME_DIR" 2>/dev/null | sort -rn | sed -n '1,15p'
+  nice -n 19 du -B1 --max-depth=1 -- "$HOME_DIR" 2>/dev/null | sort -rn | sed -n '1,15p'
 fi
 """
 
@@ -276,7 +285,7 @@ def parse_gpus(sections, procs, me):
                 continue
             index, uuid, name, *values = row
             keys = ("util_pct", "used_mib", "total_mib", "temp_c", "watts", "limit_w")
-            cards[uuid] = dict(zip(keys, map(number, values)), index=int(index), name=name,
+            cards[uuid] = dict(zip(keys, map(number, values)), index=int(index), uuid=uuid, name=name,
                                processes=[] if "GPU_APPS" in sections else None)
         for row in csv.reader(sections.get("GPU_APPS", []), skipinitialspace=True):
             if not row:
@@ -300,12 +309,13 @@ def parse_probe_output(
     target_user: str,
     prev_ticks: dict[int, tuple[int, float, str]],
     prev_total_cpu: tuple[int, int, int] | None,
+    interval_s: int = 60, threshold: float = DISK_ALERT_FREE_GB,
 ) -> tuple[dict[str, Any], dict[int, tuple[int, float, str]], tuple[int, int, int] | None]:
     """Parse structured remote probe output into a normalized dashboard snapshot."""
     sections: dict[str, list[str]] = {}
     current: str | None = None
     for line in raw.splitlines():
-        if line in ("===META===", "===LOADAVG===", "===MEMINFO===", "===CPUSTAT===", "===DF===", "===GPU===", "===GPU_APPS===", "===PS===", "===PROC_TICKS===", "===SNAKEMAKE===", "===FINAL===", "===END==="):
+        if line in ("===META===", "===LOADAVG===", "===MEMINFO===", "===CPUSTAT===", "===DF===", "===GPU===", "===GPU_APPS===", "===GPU_STATUS===", "===PS===", "===PROC_TICKS===", "===SNAKEMAKE===", "===FINAL===", "===END==="):
             current = line.strip("=")
             sections[current] = []
         elif current is not None:
@@ -320,8 +330,8 @@ def parse_probe_output(
     now_s = _safe_float(meta.get("epoch_ms", "0")) / 1000.0
     if now_s <= 0:
         now_s = time.time()
-    hostname = meta.get("hostname", "example")
-    me = target_user or meta.get("whoami", "demo")
+    hostname = meta.get("hostname", "unknown")
+    me = target_user or meta.get("whoami", "")
     total_cores = max(1, _safe_int(meta.get("nproc", "1"), 1))
     clk_tck = max(1, _safe_int(meta.get("clk_tck", "100"), 100))
     uptime_s = _safe_float(meta.get("uptime_s", "0"))
@@ -361,7 +371,7 @@ def parse_probe_output(
             sys_busy_cores = total_cores * max(0, 1 - (idle + max(0, wait)) / dt)
 
     disk = {
-        "mount": "/home",
+        "mount": meta.get("path", "/"),
         "total_gb": 0.0,
         "used_gb": 0.0,
         "free_gb": 0.0,
@@ -376,7 +386,7 @@ def parse_probe_output(
             total_b = _safe_int(parts[1])
             used_b = _safe_int(parts[2])
             avail_b = _safe_int(parts[3])
-            mount = parts[5]
+            mount = " ".join(parts[5:])
             gb = 1024 ** 3
             # Match Linux `df -h`: exclude root-only reserved blocks so Used + Free == 100%
             usable_b = used_b + avail_b if (used_b + avail_b) > 0 else total_b
@@ -385,6 +395,8 @@ def parse_probe_output(
             free_gb = avail_b / gb
             used_pct = (used_b / usable_b * 100.0) if usable_b > 0 else 0.0
             free_pct = (avail_b / usable_b * 100.0) if usable_b > 0 else 0.0
+            if threshold == 0 and total_gb > 0:
+                threshold = min(500, max(1, round(total_gb / 10)), total_gb / 2)
             disk = {
                 "mount": mount,
                 "total_gb": round(total_gb, 1),
@@ -392,11 +404,11 @@ def parse_probe_output(
                 "free_gb": round(free_gb, 1),
                 "used_pct": round(used_pct, 2),
                 "free_pct": round(free_pct, 2),
-                "alert": free_gb < DISK_ALERT_FREE_GB,
+                "alert": free_gb < threshold,
             }
 
-    if disk["total_gb"] <= 0:
-        raise ValueError("Missing disk sample")
+    disk["available"] = disk["total_gb"] > 0
+    disk["threshold"] = threshold
     curr_ticks: dict[int, tuple[int, float, str]] = {}
     for line in sections.get("PROC_TICKS", []):
         parts = line.split()
@@ -428,7 +440,7 @@ def parse_probe_output(
             prev_t, prev_ts, start = prev_ticks[pid]
             dt = now_s - prev_ts
             d_ticks = curr_ticks[pid][0] - prev_t
-            if start == curr_ticks[pid][2] and 0.5 <= dt <= 300.0 and d_ticks >= 0:
+            if start == curr_ticks[pid][2] and 0.5 <= dt <= max(300.0, interval_s * 2.5 + 30) and d_ticks >= 0:
                 calc_cores = d_ticks / (clk_tck * dt)
                 if calc_cores <= total_cores * 1.1:
                     cores = calc_cores
@@ -655,7 +667,15 @@ def parse_probe_output(
     attributed = my_cores * min(1, busy / max(my_cores + proc_others, 0.001))
     my_mem_gb = sum(p["rss_gb"] for p in procs.values() if p["user"] == me)
     swap = mem_kib.get("SwapTotal", 0)
+    cards = parse_gpus(sections, procs, me)
+    gpu_status = next(iter(sections.get("GPU_STATUS", [])), "ok" if cards else "absent")
     snapshot = {
+        "login": meta.get("whoami", ""),
+        "home": meta.get("home", ""),
+        "os": meta.get("os", ""),
+        "cpuName": meta.get("cpu_name", ""),
+        "tools": meta.get("tools", "").strip(),
+        "gpuStatus": "driver" if gpu_status == "ok" and not cards else gpu_status,
         "timestamp": round(now_s, 3),
         "hostname": hostname,
         "user": me,
@@ -679,7 +699,7 @@ def parse_probe_output(
             "swap_used": round((swap - mem_kib.get("SwapFree", 0)) / 1048576, 2),
         },
         "disk": disk,
-        "gpus": parse_gpus(sections, procs, me),
+        "gpus": cards,
         "workflows": workflows,
         "other_my_procs": other_my_procs_out,
         "users": users_list,
@@ -688,9 +708,11 @@ def parse_probe_output(
 
 
 class HistoryStore:
-    """Local SQLite store with 7-day rolling retention + disk scan cache."""
+    """Per-profile samples and scan cache. Version 3 keeps UUID-indexed GPU data."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, interval=60, days=7) -> None:
+        self.interval = interval
+        self.retention = days * 86400
         self.db_path = db_path
         self._lock = threading.Lock()
         self._init_db()
@@ -715,15 +737,23 @@ class HistoryStore:
                             mem_total_gb REAL NOT NULL,
                             mem_mine_gb REAL NOT NULL,
                             mem_others_gb REAL NOT NULL,
-                            disk_free_gb REAL NOT NULL,
+                            disk_free_gb REAL,
                             load_1m REAL NOT NULL
                         )
                         """
                     )
                     conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);")
-                    conn.execute("""CREATE TABLE IF NOT EXISTS gpu_history (
-                        ts REAL PRIMARY KEY, util0 REAL, util1 REAL, mib0 REAL, mib1 REAL
-                    )""")
+                    cols = {row[1]: row for row in conn.execute("PRAGMA table_info(samples)")}
+                    if "interval_s" not in cols:
+                        conn.execute("ALTER TABLE samples ADD COLUMN interval_s INTEGER NOT NULL DEFAULT 60")
+                    if "disk_valid" not in cols:
+                        conn.execute("ALTER TABLE samples ADD COLUMN disk_valid INTEGER NOT NULL DEFAULT 1")
+                    conn.execute("""CREATE TABLE IF NOT EXISTS devices (
+                        ts REAL, uuid TEXT, card INTEGER, util REAL, mib REAL, total REAL, temp REAL, watts REAL,
+                        PRIMARY KEY(ts, uuid))""")
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gpu_history'").fetchone():
+                        # 2.x stored volatile slot numbers without device identities.
+                        conn.execute("DROP TABLE gpu_history")
                     conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS kv_cache (
@@ -735,7 +765,7 @@ class HistoryStore:
             finally:
                 conn.close()
 
-    def save(self, payload: dict, key="disk_scan") -> None:
+    def save(self, payload: Any, key="disk_scan") -> None:
         with self._lock:
             conn = self._connect()
             try:
@@ -747,7 +777,7 @@ class HistoryStore:
             finally:
                 conn.close()
 
-    def load(self, key="disk_scan") -> dict[str, Any] | None:
+    def load(self, key="disk_scan") -> Any:
         with self._lock:
             conn = self._connect()
             try:
@@ -759,7 +789,7 @@ class HistoryStore:
                 conn.close()
 
     def insert(self, snap: dict[str, Any]) -> None:
-        cutoff = snap["timestamp"] - RETENTION_SECONDS
+        cutoff = snap["timestamp"] - self.retention
         with self._lock:
             conn = self._connect()
             try:
@@ -769,8 +799,8 @@ class HistoryStore:
                         INSERT OR REPLACE INTO samples (
                             ts, total_cores, mine_cores, others_cores,
                             mem_total_gb, mem_mine_gb, mem_others_gb,
-                            disk_free_gb, load_1m
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            disk_free_gb, load_1m, interval_s, disk_valid
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             snap["timestamp"],
@@ -782,15 +812,15 @@ class HistoryStore:
                             round(snap["memory"]["used_gb"] - snap["memory"]["mine_gb"], 1) if "used_gb" in snap["memory"] else snap["memory"]["others_gb"],
                             snap["disk"]["free_gb"],
                             snap["load_avg"][0] if snap["load_avg"] else 0.0,
+                            self.interval, int(snap["disk"].get("available", True)),
                         ),
                     )
-                    cards = {g["index"]: g for g in snap.get("gpus", [])}
-                    conn.execute(
-                        "INSERT OR REPLACE INTO gpu_history VALUES (?, ?, ?, ?, ?)",
-                        (snap["timestamp"], *(cards.get(i, {}).get(field)
-                          for field in ("util_pct", "used_mib") for i in (0, 1))),
-                    )
-                    conn.execute("DELETE FROM gpu_history WHERE ts < ?", (cutoff,))
+                    conn.execute("DELETE FROM devices WHERE ts=?", (snap["timestamp"],))
+                    for g in snap.get("gpus", []):
+                        conn.execute("INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (snap["timestamp"], g["uuid"], g["index"],
+                             g.get("util_pct"), g.get("used_mib"), g.get("total_mib"), g.get("temp_c"), g.get("watts")))
+                    conn.execute("DELETE FROM devices WHERE ts < ?", (cutoff,))
                     conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
             finally:
                 conn.close()
@@ -804,13 +834,18 @@ class HistoryStore:
                     """
                     SELECT ts, total_cores, mine_cores, others_cores,
                            mem_total_gb, mem_mine_gb, mem_others_gb,
-                           disk_free_gb, load_1m, util0, util1, mib0, mib1
-                    FROM samples LEFT JOIN gpu_history USING (ts)
+                           disk_free_gb, load_1m, interval_s, disk_valid
+                    FROM samples
                     WHERE ts >= ?
                     ORDER BY ts ASC
                     """,
                     (since,),
                 ).fetchall()
+                devices = {}
+                for ts, uid, card, util, mib in conn.execute(
+                        "SELECT ts,uuid,card,util,mib FROM devices WHERE ts>=? ORDER BY ts", (since,)):
+                    devices.setdefault(ts, {})[uid] = dict(index=card, pct=util,
+                                                            gib=mib / 1024 if mib is not None else None)
             finally:
                 conn.close()
 
@@ -827,11 +862,10 @@ class HistoryStore:
                 "mem_total_gb": round(r[4], 1),
                 "mem_mine_gb": round(r[5], 1),
                 "mem_used_gb": round(r[5] + r[6], 1),
-                "disk_free_gb": round(r[7], 1),
+                "disk_free_gb": round(r[7], 1) if r[10] else None,
                 "load_1m": round(r[8], 2),
-                "gpu0_pct": r[9], "gpu1_pct": r[10],
-                "gpu0_gib": r[11] / 1024 if r[11] is not None else None,
-                "gpu1_gib": r[12] / 1024 if r[12] is not None else None,
+                "interval": r[9],
+                "devices": devices.get(r[0], {}),
             }
             for r in rows
         ]
@@ -840,16 +874,20 @@ class HistoryStore:
         rows = self.query(hours)
         stats = {}
         keep = set()
-        gpu_keys = ("gpu0_pct", "gpu1_pct", "gpu0_gib", "gpu1_gib")
-        keys = ("total_used_cores", "mine_cores", "mem_used_gb", "mem_mine_gb", "disk_free_gb") + gpu_keys
+        cards = {uid: g["index"] for row in rows for uid, g in row["devices"].items()}
+        fields = {uid+"_"+field: (uid, field) for uid in cards for field in ("pct","gib")}
+        keys = ("total_used_cores", "mine_cores", "mem_used_gb", "mem_mine_gb", "disk_free_gb", *fields)
+        for row in rows:
+            for key, (uid, field) in fields.items():
+                row[key] = row["devices"].get(uid, {}).get(field)
         for k in keys:
             vals = [r[k] for r in rows if r[k] is not None]
             if vals:
                 stats[k] = [min(vals), sum(vals) / len(vals), max(vals)]
         for i in range(1, len(rows)):
-            if any((rows[i][k] is None) != (rows[i-1][k] is None) for k in gpu_keys):
+            if any((rows[i][k] is None) != (rows[i-1][k] is None) for k in (*fields, "disk_free_gb")):
                 keep.update((i-1, i))
-            if rows[i]["ts"] - rows[i-1]["ts"] > interval * 1.8 + 5:
+            if rows[i]["ts"] - rows[i-1]["ts"] > max(rows[i]["interval"], rows[i-1]["interval"]) * 1.8 + 5:
                 rows[i]["gap"] = True
                 keep.update((i-1, i))
         width = max(1, math.ceil(len(rows)/240))
@@ -860,7 +898,11 @@ class HistoryStore:
                 valid = [j for j in group if rows[j][k] is not None]
                 if valid:
                     keep.update((min(valid, key=lambda j: rows[j][k]), max(valid, key=lambda j: rows[j][k])))
-        return dict(hours=hours, stats=stats, points=[rows[j] for j in sorted(keep)])
+        points = [rows[j] for j in sorted(keep)]
+        for row in points:
+            for key in fields:
+                del row[key]
+        return dict(hours=hours, stats=stats, cards=cards, points=points)
 
     def changes(self, snap, interval):
         result = {}
@@ -870,7 +912,7 @@ class HistoryStore:
                 for hours in (1, 24):
                     target = snap["timestamp"] - hours * 3600
                     tolerance = min(300, interval * 1.5)
-                    row = conn.execute("SELECT disk_free_gb FROM samples WHERE ts BETWEEN ? AND ? ORDER BY abs(ts-?) LIMIT 1",
+                    row = conn.execute("SELECT disk_free_gb FROM samples WHERE disk_valid=1 AND ts BETWEEN ? AND ? ORDER BY abs(ts-?) LIMIT 1",
                                        (target-tolerance, target+tolerance, target)).fetchone()
                     result[str(hours)] = round(snap["disk"]["free_gb"] - row[0], 1) if row else None
             finally:
@@ -886,21 +928,80 @@ class HistoryStore:
                 conn.close()
 
 
-def system_language() -> str:
-    preferred = os.environ.get("LAB_MONITOR_LANGUAGE") if BUNDLED else None
-    if not preferred and sys.platform == "darwin":
-        try:
-            languages = subprocess.check_output(
-                ["/usr/bin/defaults", "read", "-g", "AppleLanguages"], text=True, timeout=2
-            )
-            preferred = languages.strip().lstrip("(").strip().split(",")[0].strip('") \n')
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return "zh" if re.match(r"^zh(?:[-_]|$)", preferred or "", re.I) else "en"
+def migrate(source: Path, target: Path):
+    """Copy a WAL-consistent snapshot, verify it, then publish it atomically."""
+    if target.exists():
+        return
+    tmp = target.with_suffix(".migrating")
+    src = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)
+    dst = sqlite3.connect(tmp)
+    try:
+        src.backup(dst)
+        if dst.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise ValueError("Legacy database integrity check failed")
+        before = dst.execute("SELECT count(*) FROM samples").fetchone()[0]
+        dst.execute("PRAGMA journal_mode=DELETE")
+    finally:
+        dst.close()
+        src.close()
+    if HistoryStore(tmp).count() != before:
+        raise ValueError("History verification failed")
+    with sqlite3.connect(tmp) as check:
+        check.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    check.close()
+    os.replace(tmp, target)
+
+
+def ssh_command(profile, socket=None):
+    host = profile["host"]
+    if not re.fullmatch(r"[A-Za-z0-9_:][A-Za-z0-9_.:-]*", host):
+        raise ValueError("Invalid SSH host or alias")
+    for key in ("login", "user"):
+        if profile.get(key) and not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", profile[key]):
+            raise ValueError("Invalid username")
+    if profile.get("home") and os.path.normpath(profile["home"]).strip("/") == "":
+        raise ValueError("Choose a personal directory")
+    for key in ("home", "mount", "key"):
+        path = profile.get(key, "")
+        if path and (not path.startswith("/") or any(ord(c) < 32 for c in path)):
+            raise ValueError("Expected an absolute path")
+    args = ["/usr/bin/ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+            "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oPermitLocalCommand=no",
+            "-oConnectTimeout=8", "-oServerAliveInterval=10", "-oServerAliveCountMax=2"]
+    if socket:
+        args += ["-oControlMaster=auto", "-oControlPersist=10m", "-S", str(socket)]
+    else:
+        args += ["-oControlMaster=no", "-S", "none"]
+    if profile.get("port"):
+        if not 1 <= int(profile["port"]) <= 65535:
+            raise ValueError("Invalid port")
+        args += ["-p", str(int(profile["port"]))]
+    if profile.get("login"):
+        args += ["-l", profile["login"]]
+    if profile.get("key"):
+        if not Path(profile["key"]).is_file():
+            raise ValueError("Private key file unavailable")
+        args += ["-oIdentitiesOnly=yes", "-i", profile["key"]]
+    return args + [host]
+
+
+def failure(stderr, profile):
+    error = stderr.lower()
+    if "identification has changed" in error or "host key for" in error and "has changed" in error:
+        return "changed"
+    if "revoked" in error:
+        return "changed"
+    if "host key verification failed" in error:
+        return "unknownHost"
+    if "permission denied" in error or "authentication failed" in error or "load key" in error:
+        return "key" if profile.get("key") else "auth"
+    if "timed out" in error:
+        return "timeout"
+    return "network"
 
 
 class LabMonitorService:
-    """Manages 60s SSH polling, 2h background ~/ disk scan, demo telemetry, and SQLite."""
+    """A single connection profile and its independent sampling state."""
 
     def __init__(
         self,
@@ -911,16 +1012,27 @@ class LabMonitorService:
         interval_s: int,
         db_path: Path,
         disk_scan_interval_s: int = DISK_SCAN_INTERVAL_S,
-        demo: bool = False,
+        demo: bool = False, *, profile=None, socket=None, days=7, emit=None, testing=False,
     ) -> None:
         self.ssh_host = ssh_host
         self.target_user = target_user
         self.mount_point = mount_point
         self.home_dir = home_dir
         self.interval_s = max(10, interval_s)
-        self.disk_scan_interval_s = max(300, disk_scan_interval_s)
+        self.disk_scan_interval_s = max(300, disk_scan_interval_s) if disk_scan_interval_s else 0
+        self.profile = profile or {"host": ssh_host, "threshold": 500}
+        self.socket = socket
+        self.emit = emit or (lambda **event: None)
+        self.testing = testing
+        self.error_kind = None
+        self.paused = False
+        self.retry = None
+        self._children = set()
+        self._wake = threading.Event()
+        self._scan = threading.Event()
+        self._manual = False
         self.demo = demo
-        self.store = HistoryStore(db_path)
+        self.store = HistoryStore(db_path, 600 if demo else self.interval_s, days)
 
         self._lock = threading.Lock()
         self._poll_lock = threading.Lock()
@@ -941,31 +1053,35 @@ class LabMonitorService:
         runs = self.store.load(self._runs_key) or {}
         self._active = runs.get("active", {})
         self._recent = runs.get("recent", [])
-        saved = self.store.load("options") or {}
-        self.options = {"menu": True, "notify": True, "lang": system_language()}
-        if saved != self.options:
-            self.store.save(self.options, "options")
-        self.menu = None
-        self._last_alerts = {}
         self._failures = 0
-        self._low = False
-        self.port = 0
-
+        self._low = self.store.load("low") or False
+        self.threshold = self.profile.get("threshold", 0) or self.store.load("threshold") or 0
         if self.demo:
             self._seed_demo_history()
 
     def _ssh_base_cmd(self) -> list[str]:
-        return [
-            "ssh",
-            "-o", "ControlMaster=auto",
-            "-o", "ControlPersist=10m",
-            "-o", "ControlPath=/tmp/lab-monitor-cm-%C",
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=4",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=2",
-            self.ssh_host,
-        ]
+        return ssh_command(self.profile, self.socket)
+
+    def _run_ssh(self, script, timeout):
+        # Keep handles to local clients so a server switch cancels an in-flight scan.
+        command = self._ssh_base_cmd() + ["bash", "-s"]
+        with self._lock:
+            if self._stop_event.is_set():
+                raise InterruptedError("Closed session")
+            child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, errors="replace",
+                                     env=dict(os.environ, LC_ALL="C"))
+            self._children.add(child)
+        try:
+            stdout, stderr = child.communicate(script, timeout=timeout)
+            return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate()
+            raise
+        finally:
+            with self._lock:
+                self._children.discard(child)
 
     def _seed_demo_history(self) -> None:
         if self.store.count() >= 48:
@@ -981,7 +1097,7 @@ class LabMonitorService:
             self.store.insert(
                 {
                     "timestamp": ts,
-                    "gpus": [{"index": j, "util_pct": round(45+40*math.sin(i/6+j*2)),
+                    "gpus": [{"index": j, "uuid": "GPU-" + chr(97+j), "util_pct": round(45+40*math.sin(i/6+j*2)),
                               "used_mib": 1024*(10+6*j+4*math.cos(i/8+j))} for j in (0,1)],
                     "cpu": {"total_cores": 96, "mine_cores": round(mine, 2), "others_cores": round(others, 2)},
                     "memory": {"total_gb": 512.0, "mine_gb": round(mem_mine, 1), "others_gb": round(mem_others, 1)},
@@ -1165,7 +1281,7 @@ class LabMonitorService:
             for key in ("cores", "rss_gb"):
                 record["peak_"+key] = max(old.get("peak_"+key, 0), wf[key])
             current[pid] = record
-        recent = [r for r in self._recent if now - r["ended"] < RETENTION_SECONDS]
+        recent = [r for r in self._recent if now - r["ended"] < self.store.retention]
         for pid, old in self._active.items():
             if pid in current and current[pid]["started"] == old["started"]:
                 continue
@@ -1176,31 +1292,33 @@ class LabMonitorService:
                 row.update({k: tail[k] for k in ("finished_steps", "total_steps", "progress_pct")})
             recent.insert(0, row)
             if result != "unknown":
-                self._notify(f"{pid}-{old['started']}", f"{old['name']} · {result}",
-                             old["name"] + (" · 已完成" if result == "completed" else " · 失败"))
+                self._notify(result, old["name"], f"{pid}-{old['started']}")
         self.store.save(dict(active=current, recent=recent[:100]), self._runs_key)
         self._active, self._recent = current, recent[:100]
-        snap["disk"]["changes"] = self.store.changes(snap, self.interval_s)
+        if snap["disk"].get("available", True):
+            snap["disk"]["changes"] = self.store.changes(snap, self.interval_s)
         self.store.insert(snap)
 
-    def _notify(self, key, en, zh):
-        if not self.options["notify"] or sys.platform != "darwin" or self.demo:
-            return
-        now = time.monotonic()
-        if now - self._last_alerts.get(key, -1000) < 600:
-            return
-        self._last_alerts = {k:v for k,v in self._last_alerts.items() if now-v < 600}
-        self._last_alerts[key] = now
-        message = zh if self.options["lang"] == "zh" else en
-        if BUNDLED:
-            # The native app owns Notification Center permissions and its icon.
-            print(json.dumps({"notification": message}), flush=True)
-            return
-        def deliver():
-            subprocess.run(["/usr/bin/osascript", "-e", 'on run argv', "-e",
-                            'display notification (item 1 of argv) with title "Lab Monitor"',
-                            "-e", "end run", "--", message], timeout=10)
-        threading.Thread(target=deliver, daemon=True).start()
+    def _notify(self, kind, detail="", key=""):
+        if not self.demo and not self.testing:
+            self.emit(event=kind, detail=detail, key=key or kind)
+
+    def _accept(self, snap):
+        ident = {k: snap[k] for k in ("hostname", "login", "user")}
+        previous = self.store.load("identity") or {}
+        if snap["disk"]["available"]:
+            ident["mount"] = snap["disk"]["mount"]
+        if any(k in previous and previous[k] != v for k, v in ident.items()):
+            self.error_kind = "identity"
+            raise ValueError("Host, login or volume changed. Save as a new profile.")
+        if not self.testing:
+            self.store.save({**previous, **ident}, "identity")
+        if not self.threshold and snap["disk"]["available"]:
+            self.threshold = snap["disk"]["threshold"]
+            self.store.save(self.threshold, "threshold")
+        self.home_dir = snap.get("home") or self.profile.get("home", "")
+        if not self.home_dir:
+            self._scan_error = "Home directory unavailable"
 
     def poll_once(self) -> dict[str, Any]:
         with self._poll_lock:
@@ -1216,23 +1334,18 @@ class LabMonitorService:
                     self._last_probe_ms = probe_ms
                 return self.get_state()
 
-            script = (
-                REMOTE_PROBE_TEMPLATE
-                .replace("__TARGET_USER__", shlex.quote(self.target_user))
-                .replace("__MOUNT_POINT__", shlex.quote(self.mount_point))
-                .replace("__FINAL_LOGS__", self._final_checks())
-            )
+            variables = {"TARGET_USER": self.target_user, "MOUNT_POINT": self.mount_point,
+                         "HOME_DIR": self.profile.get("home", self.home_dir), "FINAL_LOGS": self._final_checks()}
+            script = re.sub(r"__(TARGET_USER|MOUNT_POINT|HOME_DIR|FINAL_LOGS)__",
+                            lambda m: variables[m[1]] if m[1] == "FINAL_LOGS" else shlex.quote(variables[m[1]]),
+                            REMOTE_PROBE_TEMPLATE)
+            self.error_kind = None
             try:
-                res = subprocess.run(
-                    self._ssh_base_cmd() + ["bash", "-s"],
-                    input=script,
-                    text=True,
-                    capture_output=True,
-                    timeout=15,
-                )
+                res = self._run_ssh(script, 24)
                 probe_ms = int((time.monotonic() - t0) * 1000)
                 if res.returncode != 0:
                     err = (res.stderr or f"SSH exited with code {res.returncode}").strip()
+                    self.error_kind = failure(err, self.profile)
                     raise RuntimeError(err)
                 if not res.stdout.rstrip().endswith("===END==="):
                     raise ValueError("Incomplete SSH probe")
@@ -1241,8 +1354,13 @@ class LabMonitorService:
                     self.target_user,
                     self._prev_ticks,
                     self._prev_total_cpu if time.time() - self._received <= 2*self.interval_s+15 else None,
+                    self.interval_s, self.threshold,
                 )
-                self._record(snap, res.stdout)
+                if self._stop_event.is_set():
+                    return self.get_state()
+                self._accept(snap)
+                if not self.testing:
+                    self._record(snap, res.stdout)
                 self._prev_ticks = new_ticks
                 self._prev_total_cpu = new_cpu
                 with self._lock:
@@ -1253,7 +1371,8 @@ class LabMonitorService:
             except subprocess.TimeoutExpired:
                 probe_ms = int((time.monotonic() - t0) * 1000)
                 with self._lock:
-                    self._last_error = "SSH probe timed out (15s)"
+                    self.error_kind = "timeout"
+                    self._last_error = "SSH probe timed out"
                     self._last_probe_ms = probe_ms
             except Exception as exc:
                 probe_ms = int((time.monotonic() - t0) * 1000)
@@ -1262,24 +1381,34 @@ class LabMonitorService:
                     self._last_probe_ms = probe_ms
             if self._last_error:
                 self._failures += 1
-                if self._failures == 2:
-                    self._notify("offline", "Connection interrupted", "连接中断")
+                self.paused = self.error_kind in ("changed", "unknownHost", "auth", "key", "identity")
+                self.retry = None if self.paused else max(self.interval_s, (0, 0, 120, 300, 900)[min(self._failures, 4)])
+                if self._failures == 2 or self.paused and self._failures == 1:
+                    self._notify("offline")
             else:
-                if self._failures >= 2:
-                    self._notify("online", "Reconnected", "连接已恢复")
+                if self._failures >= 2 or self.paused:
+                    self._notify("online")
                 self._failures = 0
-                if snap["disk"]["alert"] and not self._low:
-                    self._notify("disk", "Low disk space", "磁盘空间不足")
-                self._low = snap["disk"]["alert"]
+                self.paused = False
+                self.retry = None
+                if snap["disk"]["available"]:
+                    if snap["disk"]["alert"] and not self._low:
+                        self._notify("disk", str(snap["disk"]["free_gb"]))
+                    self._low = snap["disk"]["alert"]
+                    self.store.save(self._low, "low")
             return self.get_state()
 
     def scan_home_disk(self) -> dict[str, Any]:
+        if not self.demo and (not self.home_dir.startswith("/") or self.home_dir.rstrip("/") == "" or self.paused):
+            self._scan_error = "Personal directory unavailable"
+            return {"ok": False, "error": self._scan_error}
         if not self._disk_lock.acquire(blocking=False):
             return {"ok": False, "error": "Scan in progress"}
         try:
             with self._lock:
                 self._disk_scanning = True
                 self._scan_error = None
+            self.emit(state=self.get_state())
             try:
                 if self.demo:
                     data = {
@@ -1300,13 +1429,7 @@ class LabMonitorService:
                     return data
 
                 script = REMOTE_DISK_SCAN_TEMPLATE.replace("__HOME_DIR__", shlex.quote(self.home_dir))
-                res = subprocess.run(
-                    self._ssh_base_cmd() + ["bash", "-s"],
-                    input=script,
-                    text=True,
-                    capture_output=True,
-                    timeout=300,
-                )
+                res = self._run_ssh(script, 300)
                 if res.returncode != 0:
                     err = (res.stderr or f"SSH exited with code {res.returncode}").strip()
                     raise RuntimeError(err)
@@ -1333,6 +1456,8 @@ class LabMonitorService:
                     "path": self.home_dir,
                     "entries": entries,
                 }
+                if self._stop_event.is_set():
+                    return {"ok": False}
                 self.store.save(data)
                 with self._lock:
                     self._last_disk_scan = data
@@ -1358,8 +1483,7 @@ class LabMonitorService:
                 "received": self._received,
                 "home": self.home_dir,
                 "recent": self._recent,
-                "options": self.options,
-                "menu_failed": bool(self.options["menu"] and self.menu and self.menu.poll() is not None),
+                "errorKind": self.error_kind, "retry": self.retry, "paused": self.paused,
                 "disk_error": self._scan_error,
                 "error": self._last_error,
                 "demo": self.demo,
@@ -1371,185 +1495,138 @@ class LabMonitorService:
                 "disk_scanning": self._disk_scanning,
             }
 
-    def start_background_loop(self) -> None:
-        def _poll_loop() -> None:
+
+    def run(self, requests):
+        """One worker per selection. EOF from the parent ends the session."""
+        self.range_hours = 0
+        history_lock = threading.Lock()
+
+        def history(hours):
+            if not hours:
+                return
+            with history_lock:
+                try:
+                    self.emit(history=self.store.trends(hours, self.store.interval))
+                except Exception as exc:
+                    self.emit(historyError=str(exc))
+
+        def poll():
             while not self._stop_event.is_set():
+                self._wake.clear()
                 start = time.monotonic()
-                self.poll_once()
-                self._stop_event.wait(max(1, self.interval_s - (time.monotonic() - start)))
-
-        def _disk_loop() -> None:
-            while not self._stop_event.is_set():
-                cached = self._last_disk_scan
-                if cached:
-                    remaining = self.disk_scan_interval_s - (time.time() - cached["scanned_at"])
-                    if remaining > 0:
-                        self._stop_event.wait(remaining)
-                        continue
-                self.scan_home_disk()
-                self._stop_event.wait(self.disk_scan_interval_s)
-
-        threading.Thread(target=_poll_loop, daemon=True, name="lab-monitor-poller").start()
-        threading.Thread(target=_disk_loop, daemon=True, name="lab-monitor-disk-scan").start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self.menu and self.menu.poll() is None:
-            self.menu.terminate()
-
-
-def make_handler(service: LabMonitorService) -> type[BaseHTTPRequestHandler]:
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, fmt: str, *args: Any) -> None:
-            pass
-
-        def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
-            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def _send_file(self, path: Path) -> None:
-            if not path.is_file():
-                self.send_error(HTTPStatus.NOT_FOUND)
-                return
-            ctype, _ = mimetypes.guess_type(str(path))
-            if not ctype:
-                ctype = "application/octet-stream"
-            if ctype.startswith("text/") or ctype in ("application/javascript", "text/javascript"):
-                ctype += "; charset=utf-8"
-            raw = path.read_bytes()
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def parse_request(self):
-            if not super().parse_request():
-                return False
-            port = self.server.server_port
-            if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
-                self.send_error(403)
-                return False
-            return True
-
-        def do_POST(self):
-            if self.headers.get("X-Lab-Monitor") != "1":
-                self.send_error(403)
-                return
-            if self.path == "/api/disk-scan":
-                self._send_json(service.scan_home_disk())
-            elif self.path == "/api/refresh":
-                self._send_json(service.poll_once())
-            else:
-                self.send_error(404)
-
-        def do_GET(self) -> None:
-            parsed = urlparse(self.path)
-            route = parsed.path
-
-            if route in ("/", "/index.html"):
-                self._send_file(BASE_DIR / "index.html")
-                return
-
-            if route.startswith("/static/"):
-                rel = route[len("/static/"):]
-                candidate = (STATIC_DIR / rel).resolve()
-                if STATIC_DIR.resolve() not in candidate.parents:
-                    self.send_error(HTTPStatus.FORBIDDEN)
+                state = self.poll_once()
+                if self._stop_event.is_set():
                     return
-                self._send_file(candidate)
-                return
+                self.emit(state=state, sampled=True)
+                if state["ok"]:
+                    self._scan.set()
+                    history(6)
+                    if self.range_hours != 6:
+                        history(self.range_hours)
+                delay = self.retry or self.interval_s
+                self._wake.wait(None if self.paused else max(1, delay - (time.monotonic() - start)))
 
-            if route == "/api/identity":
-                self._send_json({"app": "lab-monitor", "pid": os.getpid(), "root": str(BASE_DIR), "demo": service.demo})
-                return
-            if route == "/api/snapshot":
-                self._send_json(service.get_state())
-                return
+        def scan():
+            due = (self._last_disk_scan or {}).get("scanned_at", 0) + self.disk_scan_interval_s
+            while not self._stop_event.is_set():
+                self._scan.wait()
+                self._scan.clear()
+                manual, self._manual = self._manual, False
+                if self._stop_event.is_set():
+                    return
+                if manual or (self.disk_scan_interval_s and time.time() >= due):
+                    self.scan_home_disk()
+                    due = time.time() + self.disk_scan_interval_s
+                    if not self._stop_event.is_set():
+                        self.emit(state=self.get_state(), scanned=True)
 
-            if route == "/api/history":
-                qs = parse_qs(parsed.query)
-                hours = _safe_float(qs.get("hours", ["24"])[0], 24.0)
-                hours = max(1.0, min(168.0, hours))
-                self._send_json(service.store.trends(hours, 600 if service.demo else service.interval_s))
-                return
+        threads = [threading.Thread(target=task, daemon=True) for task in (poll, scan)]
+        for thread in threads:
+            thread.start()
+        for line in requests:
+            command = json.loads(line)
+            if command == "refresh":
+                self._wake.set()
+            elif command == "scan":
+                self._manual = True
+                self._scan.set()
+            elif type(command) is int and command in (0, 6, 24, 72, 168):
+                self.range_hours = min(command, self.store.retention // 3600)
+                history(self.range_hours)
+        self._stop_event.set()
+        with self._lock:
+            for child in self._children:
+                child.terminate()
+        self._wake.set()
+        self._scan.set()
+        for thread in threads:
+            thread.join(timeout=2)
 
-            self.send_error(HTTPStatus.NOT_FOUND)
 
-    return Handler
+def legacy_profile(source):
+    with sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        keys = db.execute("SELECT key FROM kv_cache WHERE key LIKE 'runs:%'").fetchall()
+        if len(keys) != 1:
+            raise ValueError("Legacy history has no unique connection. Original data retained.")
+        host, user = keys[0][0][5:].rsplit(":", 1)
+        scan = db.execute("SELECT value FROM kv_cache WHERE key='disk_scan'").fetchone()
+        home = json.loads(scan[0]).get("path", "") if scan else ""
+    return dict(id=str(uuid.uuid4()), name=host, host=host, user=user, login="", port="",
+                home=home, mount="/home", key="", threshold=500, legacy=True)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="LFGN Lab Monitor — local macOS SSH dashboard")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8765, help="HTTP port (default: 8765)")
-    parser.add_argument("--ssh-host", default="example", help="SSH host alias (default: example)")
-    parser.add_argument("--user", default="demo", help="Your Lab username (default: demo)")
-    parser.add_argument("--mount", default="/home", help="Monitored mount point (default: /home)")
-    parser.add_argument("--home-dir", default="/home/demo", help="Personal home dir for 2h auto-scan")
-    parser.add_argument("--interval", type=int, default=60, help="Poll interval in seconds (default: 60)")
-    parser.add_argument("--disk-interval", type=int, default=DISK_SCAN_INTERVAL_S, help="Home du scan interval in seconds (default: 7200)")
-    parser.add_argument("--db", default="", help="SQLite history DB path")
-    parser.add_argument("--check", action="store_true")
-    parser.add_argument("--stop", action="store_true")
-    parser.add_argument("--demo", action="store_true", help="Run with realistic simulated telemetry")
-    args = parser.parse_args()
+def main():
+    os.umask(0o077)
+    request = json.loads(sys.stdin.readline())
+    writer = threading.Lock()
 
-    if args.host not in ("localhost", "127.0.0.1"):
-        parser.error("Only loopback is supported")
-    if args.check or args.stop:
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=1)
-            conn.request("GET", "/api/identity")
-            identity = json.loads(conn.getresponse().read(4096))
-            pid = identity["pid"]
-            if type(pid) != int or pid <= 1 or identity != dict(app="lab-monitor", root=str(BASE_DIR), pid=pid, demo=args.demo):
-                raise ValueError
-            if args.stop:
-                command = subprocess.check_output(["ps", "-p", str(pid), "-o", "command="], text=True)
-                listeners = subprocess.check_output(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), f"-iTCP:{args.port}", "-sTCP:LISTEN", "-t"], text=True)
-                if str(BASE_DIR / "server.py") not in command or str(pid) not in listeners.split():
-                    raise ValueError
-                os.kill(pid, signal.SIGTERM)
-                print(f"Stopped Lab Monitor (PID {pid})")
-        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            raise SystemExit("No verified Lab Monitor on this port")
-        return
-    default_db = BASE_DIR / ("demo_monitor.db" if args.demo else "lab_monitor.db")
-    db_path = Path(args.db) if args.db else default_db
+    def emit(**message):
+        with writer:
+            try:
+                print(json.dumps(message, allow_nan=False), flush=True)
+            except BrokenPipeError:
+                pass
 
-    service = LabMonitorService(
-        ssh_host=args.ssh_host,
-        target_user=args.user,
-        mount_point=args.mount,
-        home_dir=args.home_dir,
-        interval_s=args.interval,
-        db_path=db_path,
-        disk_scan_interval_s=args.disk_interval,
-        demo=args.demo,
-    )
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(service))
-    service.port = server.server_port
-    if not BUNDLED and sys.platform == "darwin" and not args.demo:
-        service.menu = subprocess.Popen(["/usr/bin/swift", str(BASE_DIR / "Menu.swift"),
-                                         str(service.port), str(os.getpid())])
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
-    service.start_background_loop()
-    mode = "DEMO" if args.demo else f"ssh {args.ssh_host}"
-    print(f"Lab Monitor running at http://{args.host}:{args.port} ({mode}, {service.interval_s}s poll, {service.disk_scan_interval_s}s disk scan)")
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        service.stop()
-        server.server_close()
+        mode = request["mode"]
+        if mode == "inspect":
+            emit(legacy=legacy_profile(Path(request["source"])))
+            return
+        profile = request["profile"]
+        demo, testing = mode == "demo", mode == "test"
+        settings = request["settings"]
+        if settings["days"] not in (1, 3, 7) or settings["interval"] not in (15, 30, 60, 120, 300):
+            raise ValueError("Invalid retention or sampling interval")
+        if settings["scan"] not in (0, 3600, 7200, 21600, 43200, 86400):
+            raise ValueError("Invalid storage interval")
+        key = str(uuid.UUID(profile["id"]))
+        if not demo:
+            ssh_command(profile)
+        with tempfile.TemporaryDirectory(prefix="lm-", dir="/tmp") as folder:
+            socket = None if testing or demo else Path(folder) / "m"
+            root = Path(folder) if testing or demo else Path("history")
+            root.mkdir(mode=0o700, exist_ok=True)
+            path = root / (key + ".db")
+            if profile.get("legacy") and not testing and not demo and not path.exists():
+                migrate(Path(request["source"]), path)
+            service = LabMonitorService(profile["host"], profile["user"], profile["mount"],
+                                        profile["home"], settings["interval"], path,
+                                        settings["scan"], demo, profile=profile, socket=socket,
+                                        days=settings["days"], emit=emit, testing=testing)
+            try:
+                if testing:
+                    emit(state=service.poll_once())
+                else:
+                    service.run(sys.stdin)
+            finally:
+                if socket and socket.exists():
+                    try:
+                        subprocess.run(["/usr/bin/ssh", "-S", str(socket), "-O", "exit", profile["host"]],
+                                       capture_output=True, stdin=subprocess.DEVNULL, timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+    except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as exc:
+        emit(fatal=str(exc))
 
 
 if __name__ == "__main__":
