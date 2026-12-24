@@ -96,13 +96,14 @@ struct TrendsView: View {
             VStack(alignment: .leading, spacing: 16) {
                 StatusBanner(store: store)
 
-                HStack(alignment: .firstTextBaseline) {
+                let heading = width < 475 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout())
+                heading {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(zh ? "历史趋势" : "Resource Trends")
                             .font(.system(size: 23, weight: .regular, design: .serif))
                             .foregroundStyle(LFGN.ink)
                     }
-                    Spacer()
+                    if width >= 475 { Spacer() }
                     MonitorPicker(selection: Bindable(store).selectedRange,
                                   options: store.ranges.map { ($0, $0.label(zh: zh)) })
                 }
@@ -115,7 +116,8 @@ struct TrendsView: View {
                 }
 
                 let columns = monitorColumns(width)
-                LazyVGrid(columns: columns, spacing: 14) {
+                let row = columns.count == 1 ? AnyLayout(VStackLayout(spacing: 14)) : AnyLayout(HStackLayout(alignment: .top, spacing: 14))
+                row {
                     DualSeriesChartCard(
                         title: zh ? "CPU（核）" : "CPU (cores)",
                         points: store.history, domain: domain,
@@ -170,7 +172,7 @@ struct TrendsView: View {
                         }.fixedSize()
                     }
                     let group = Array(ids.dropFirst(pair * 2).prefix(2))
-                    LazyVGrid(columns: monitorColumns(width, limit: 2), spacing: 14) {
+                    row {
                         gpuChart(group, vram: false, capacity: 100)
                         gpuChart(group, vram: true, capacity: vramCap)
                     }
@@ -243,7 +245,7 @@ private struct DualSeriesChartCard: View {
         }()
         let hi: Double = max(lo + 1, yMaxFloor, ceil((allValues.max() ?? 1) * 1.05))
 
-        NativeCard(padding: 14, fillHeight: true) {
+        NativeCard(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 8) {
                     Text(title)
@@ -388,12 +390,12 @@ private struct DualSeriesChartCard: View {
                     }
                     .frame(height: 165)
 
-                    statsFooter
+                    statsFooter.frame(minHeight: 55, alignment: .top)
                 } else {
                     Text(zh ? "正在积累采样…" : "Collecting samples…")
                         .font(.system(size: 12))
                         .foregroundStyle(LFGN.label)
-                        .frame(maxWidth: .infinity, minHeight: 165)
+                        .frame(maxWidth: .infinity, minHeight: 230)
                 }
             }
         }

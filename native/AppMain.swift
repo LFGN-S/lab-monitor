@@ -88,27 +88,6 @@ struct MainContentView: View {
     private var sidebar: some View {
         let zh = store.zh
         return VStack(spacing: 0) {
-            Menu {
-                ForEach(store.preferences.profiles) { server in
-                    Button {
-                        store.select(server.id)
-                    } label: {
-                        if server.id == store.profile?.id { Label(server.title, systemImage: "checkmark") }
-                        else { Text(server.title) }
-                    }
-                }
-                Divider()
-                Button(zh ? "管理服务器…" : "Manage Servers…") { store.openSettings?() }
-            } label: {
-                Label(store.profile?.title ?? (zh ? "服务器" : "Servers"), systemImage: "server.rack")
-                    .lineLimit(1)
-            }
-            .menuStyle(.borderlessButton).menuIndicator(.visible).focusEffectDisabled()
-            .font(.system(size: 14, weight: .semibold)).padding(.horizontal, 16).padding(.top, 12)
-            Text(store.snapshot.map { "\($0.user)@\($0.hostname)" } ?? store.profile?.host ?? "—")
-                .font(.system(size: 12)).foregroundStyle(LFGN.label).lineLimit(1).truncationMode(.middle)
-                .frame(maxWidth: .infinity).padding(.vertical, 6).padding(.bottom, 5)
-            Divider()
             ScrollView {
                 VStack(spacing: 4) {
                     ForEach(SidebarSection.allCases) { section in
@@ -174,15 +153,34 @@ struct MainContentView: View {
     }
 
     private func sidebarFooter(zh: Bool) -> some View {
-        HStack {
-            Text(store.state?.probeMs.map { "SSH \($0) ms" } ?? "SSH —")
-                .font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.label).help(connectionInfo)
-            Spacer()
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Menu {
+                    ForEach(store.preferences.profiles) { server in
+                        Button {
+                            store.select(server.id)
+                        } label: {
+                            if server.id == store.profile?.id { Label(server.title, systemImage: "checkmark") }
+                            else { Text(server.title) }
+                        }
+                    }
+                    Divider()
+                    Button(zh ? "管理服务器…" : "Manage Servers…") { store.openSettings?() }
+                } label: {
+                    Label(store.profile?.title ?? (zh ? "服务器" : "Servers"), systemImage: "server.rack")
+                        .lineLimit(1)
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.visible).focusEffectDisabled()
+                .font(.system(size: 14, weight: .semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(store.snapshot.map { "\($0.user)@\($0.hostname)" } ?? store.profile?.host ?? "—")
+                    .font(.system(size: 12)).foregroundStyle(LFGN.label).lineLimit(1).truncationMode(.middle)
+            }.help(connectionInfo)
             Button { store.openSettings?() } label: {
                 Image(systemName: "gearshape").font(.system(size: 16)).frame(width: 28, height: 28)
             }.buttonStyle(.plain).help(zh ? "设置 (⌘,)" : "Settings (⌘,)")
                 .accessibilityLabel(zh ? "设置" : "Settings")
-        }.padding(.horizontal, 14).padding(.vertical, 8)
+        }.padding(.horizontal, 14).padding(.vertical, 13)
     }
 
     @ViewBuilder

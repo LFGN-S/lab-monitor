@@ -6,6 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 app="${1:-Lab Monitor.app}"
 [[ "$app" = *.app && ! -L "$app" ]] || exit 1
+mkdir -p "$(dirname "$app")"
 target="$tmp/Lab Monitor.app/Contents"
 mkdir -p "$target/MacOS" "$target/Resources" "$tmp/Logo.iconset"
 cp native/Info.plist "$target/"
