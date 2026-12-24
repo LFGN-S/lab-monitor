@@ -433,27 +433,32 @@ struct OverviewView: View {
     private func workflowCompactRow(_ wf: WorkflowInfo) -> some View {
         let zh = store.zh
         let (statusText, statusColor) = workflowStatusBadge(wf.status, zh: zh)
+        let layout = width < 620 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+                                 : AnyLayout(HStackLayout(spacing: 10))
 
         return NativeCard(leftAccent: statusColor, padding: 14) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
-                    Text(wf.name)
-                        .font(.system(size: 13).monospacedDigit().weight(.medium))
-                        .foregroundStyle(LFGN.ink)
-                        .lineLimit(1)
-                    StatusIndicator(text: statusText, color: statusColor, prominent: wf.status == "error")
-                    Spacer()
+                layout {
+                    HStack(spacing: 10) {
+                        Text(wf.name)
+                            .font(.system(size: 13).monospacedDigit().weight(.medium))
+                            .foregroundStyle(LFGN.ink)
+                            .lineLimit(1)
+                        StatusIndicator(text: statusText, color: statusColor, prominent: wf.status == "error")
+                            .fixedSize()
+                        Spacer(minLength: 0)
+                    }
                     HStack(spacing: 14) {
                         Text("\(Fmt.cores(wf.cores)) \(zh ? "核" : "cores")")
                         Text("\(Fmt.gib(wf.rssGb)) RSS")
                         Text("\(zh ? "已运行" : "Elapsed") \(Fmt.duration(wf.elapsedS, zh: zh))")
                             .foregroundStyle(LFGN.label)
+                        if width < 620 { Spacer(minLength: 0) }
+                        Image(systemName: "chevron.right").foregroundStyle(LFGN.controlLine)
                     }
                     .font(.system(size: 12).monospacedDigit())
                     .foregroundStyle(LFGN.ink)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12))
-                        .foregroundStyle(LFGN.controlLine)
+                    .layoutPriority(1)
                 }
 
                 if wf.hasProgress {

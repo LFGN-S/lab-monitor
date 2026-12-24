@@ -1,4 +1,4 @@
-# Lab Monitor 3.0.2
+# Lab Monitor 3.0.3
 
 A read-only native macOS dashboard for Linux servers over the system OpenSSH client. The SwiftUI app owns a bundled Python worker. They exchange JSON over inherited private pipes. There is no web server, browser dashboard, local TCP port or separate background installation.
 
@@ -9,7 +9,8 @@ Open Lab Monitor.app. Choose **Settings** with ⌘, or the sidebar gear. Closing
 Settings opens centered over the dashboard, adjusting at display edges to stay visible. If the dashboard is hidden or minimized, Settings uses the center of the active display's usable area. Bringing an open Settings window forward preserves its position.
 
 - **Servers** activates the first profile. Saving another leaves monitoring on the current server. Switch with **Use Server** or the lower-left selector. Switching pauses sampling and alerts on the previous host. Remote work continues. A connection test uses a fresh session, checks any saved identity and skips directory scans. Closing settings or changing the draft cancels the test.
-- **General** controls language, theme, detail zoom, landing page and menu bar. System language selects Simplified Chinese for Chinese locales and English otherwise. Zoom shortcuts are ⌘+, ⌘− and ⌘0.
+- **General** controls language, theme, detail zoom, landing page, launch at login and menu bar. System language selects Simplified Chinese for Chinese locales and English otherwise. Zoom shortcuts are ⌘+, ⌘− and ⌘0.
+- **Launch at login** is optional and uses the current macOS account's login items. Turn it on in General to open the app after login. The switch reads the system status when you return to the app. If approval is needed, use the System Settings button. Demo mode cannot change login items.
 - **Monitoring** offers 15, 30, 60, 120 or 300 second samples, manual or periodic directory scans, 1/3/7 days of history and notification preferences. Apply sampling changes explicitly. Shortening retention prunes older samples during subsequent collection. Inactive profiles are not sampled or pruned. Notification delivery depends on macOS permission and Focus.
 - **Processes** shows active personal processes, Snakemake progress, expandable process details, commands and up to 100 recent workflow outcomes. Sampling can miss short jobs. Restricted process visibility limits attribution. RSS can count shared pages more than once.
 - **Trends** uses recorded sampling intervals to identify gaps. Statistics use full samples before reducing plotted points. Compare GPU pairs by device UUID. A missing reading is distinct from idle. Above four GPUs the menu summarizes usage and VRAM. Overview keeps per-device readings and process details.
@@ -49,3 +50,5 @@ Demo mode uses simulated data, isolated temporary history and no SSH or notifica
 For 3.0.1 all 24 Python tests and the Swift checks passed. The signed worker passed read-only connection and sampling checks on a dual-GPU Linux host. The upgrade preserved existing settings and history, cleared the migration flag and recorded fresh CPU and GPU samples. SQLite quick_check returned ok. Native visual checks used English and Chinese, light and dark settings, a simulated identity conflict and an eight-GPU overview and menu. Multi-host failure cases used fixtures.
 
 For 3.0.2 native window measurements confirmed matching centers after moving and resizing the dashboard, on-screen placement near the display edge, and centered fallback with a hidden dashboard. The initial frame stayed stable after layout. Refocusing Settings preserved its manually adjusted position.
+
+For 3.0.3 all 24 Python tests and native checks passed. Window captures reproduced the old focus ring and verified that mouse selection clears it while Tab navigation retains a visible focus cue. Light and dark views, English and Chinese settings, and wide and narrow workflow and trend layouts were inspected. Login item registration, removal and approval prompts were tested with a simulated service. No real login item was changed and no login cycle was performed.

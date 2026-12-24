@@ -239,7 +239,7 @@ struct SectionHeaderRow<Accessory: View>: View {
         self.accessory = accessory
     }
 
-    var body: some View {
+    private var heading: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(title)
                 .font(.system(size: 18, weight: .regular, design: .serif))
@@ -249,8 +249,20 @@ struct SectionHeaderRow<Accessory: View>: View {
                     .font(.system(size: 12).monospacedDigit())
                     .foregroundStyle(LFGN.label)
             }
-            Spacer()
-            accessory()
+        }
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                heading
+                Spacer(minLength: 0)
+                accessory()
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                heading
+                accessory()
+            }
         }
     }
 }
@@ -344,23 +356,46 @@ struct MicroStat: View {
 struct MonitorPicker<Value: Hashable>: View {
     @Binding var selection: Value
     let options: [(Value, String)]
+    @FocusState private var focusedOption: Value?
+    @State private var keyboardFocus = false
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(options, id: \.0) { option in
                 let active = selection == option.0
-                Button { selection = option.0 } label: {
-                    Text(option.1)
-                        .font(.system(size: 13, weight: active ? .semibold : .regular))
-                        .foregroundStyle(active ? LFGN.ink : LFGN.secondary)
-                        .padding(.horizontal, 10).frame(height: 26)
-                        .background(active ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                        .contentShape(Rectangle())
+                Button {
+                    if NSApp.currentEvent?.type != .keyDown { focusedOption = nil }
+                    selection = option.0
+                } label: {
+                    ZStack {
+                        // Reserve the selected label's width so neighbors don't move.
+                        Text(option.1).fontWeight(.semibold).hidden()
+                        Text(option.1).fontWeight(active ? .semibold : .regular)
+                    }
+                    .font(.system(size: 13))
+                    .lineLimit(1)
+                    .foregroundStyle(active ? LFGN.ink : LFGN.secondary)
+                    .padding(.horizontal, 10).frame(height: 26)
+                    .background(active ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .focused($focusedOption, equals: option.0)
+                .focusEffectDisabled()
+                .overlay {
+                    if keyboardFocus && focusedOption == option.0 {
+                        RoundedRectangle(cornerRadius: 6).strokeBorder(LFGN.series, lineWidth: 1.5)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
+        .onChange(of: focusedOption) {
+            let event = NSApp.currentEvent
+            keyboardFocus = focusedOption != nil && event?.type == .keyDown && event?.modifierFlags.contains(.command) == false
+        }
+        .fixedSize()
         .padding(3)
         .background(LFGN.surface, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(LFGN.line))

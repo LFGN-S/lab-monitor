@@ -493,6 +493,10 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             }
             settingsWindow = panel
             panel.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { [weak panel] in
+                guard let panel, panel.isKeyWindow, !(panel.firstResponder is NSTextView) else { return }
+                panel.makeFirstResponder(nil)
+            }
         }
         NSApplication.shared.activate(ignoringOtherApps: true)
     }

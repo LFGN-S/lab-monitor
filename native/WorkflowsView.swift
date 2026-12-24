@@ -72,13 +72,16 @@ struct WorkflowsView: View {
         let isExpanded = expandedWorkflows.contains(wf.id)
         let (statusText, statusColor) = workflowStatusBadge(wf.status, zh: zh)
         let children = wf.children ?? []
+        let compact = width < 620
+        let heading = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 9))
+                              : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
 
         return NativeCard(
             accentBorder: wf.status == "error" ? LFGN.danger.opacity(0.55) : nil,
             leftAccent: statusColor
         ) {
             VStack(alignment: .leading, spacing: 11) {
-                HStack(alignment: .top, spacing: 12) {
+                heading {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 10) {
                             Text(wf.name)
@@ -100,12 +103,12 @@ struct WorkflowsView: View {
                         .foregroundStyle(LFGN.label)
                     }
 
-                    Spacer(minLength: 12)
+                    if !compact { Spacer(minLength: 12) }
 
                     HStack(spacing: 18) {
-                        MicroStat(label: "CPU", value: "\(Fmt.cores(wf.cores)) \(zh ? "核" : "cores")", alignment: .trailing)
-                        MicroStat(label: "RSS", value: Fmt.gib(wf.rssGb), alignment: .trailing)
-                        MicroStat(label: zh ? "已运行" : "Elapsed", value: Fmt.duration(wf.elapsedS, zh: zh), alignment: .trailing)
+                        MicroStat(label: "CPU", value: "\(Fmt.cores(wf.cores)) \(zh ? "核" : "cores")", alignment: compact ? .leading : .trailing)
+                        MicroStat(label: "RSS", value: Fmt.gib(wf.rssGb), alignment: compact ? .leading : .trailing)
+                        MicroStat(label: zh ? "已运行" : "Elapsed", value: Fmt.duration(wf.elapsedS, zh: zh), alignment: compact ? .leading : .trailing)
                     }
                 }
 
@@ -148,12 +151,15 @@ struct WorkflowsView: View {
                         .background(LFGN.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
 
+                if compact, !children.isEmpty, let rules = wf.activeRulesText {
+                    QuietBadge(text: rules)
+                }
                 HStack(alignment: .center, spacing: 8) {
-                    if let rules = wf.activeRulesText {
+                    if let rules = wf.activeRulesText, !compact || children.isEmpty {
                         QuietBadge(text: rules, color: LFGN.secondary)
                     }
 
-                    Spacer()
+                    if !compact { Spacer() }
 
                     if !children.isEmpty {
                         let summary = groupedProcessSummary(children)
@@ -161,6 +167,8 @@ struct WorkflowsView: View {
                             .font(.system(size: 12).monospacedDigit())
                             .foregroundStyle(LFGN.label)
                             .lineLimit(1)
+                            .help(summary)
+                        if compact { Spacer(minLength: 0) }
 
                         Button {
                             withAnimation(.snappy(duration: 0.2)) {
@@ -182,12 +190,13 @@ struct WorkflowsView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .fixedSize()
                     }
                 }
 
                 if isExpanded && !children.isEmpty {
                     Divider().overlay(LFGN.line)
-                    ProcessListTable(rows: children, fullCommand: true, zh: zh)
+                    ProcessListTable(rows: children, fullCommand: true, zh: zh, compact: compact)
                 }
             }
         }
@@ -224,7 +233,7 @@ struct WorkflowsView: View {
             }
 
             NativeCard(padding: 12) {
-                ProcessListTable(rows: rows, fullCommand: showFullOtherCommands, zh: zh)
+                ProcessListTable(rows: rows, fullCommand: showFullOtherCommands, zh: zh, compact: width < 620)
             }
         }
     }
@@ -309,20 +318,26 @@ struct ProcessListTable: View {
     let rows: [ProcessRow]
     let fullCommand: Bool
     let zh: Bool
+    let compact: Bool
 
     var body: some View {
+        let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
+                             : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Text("PID")
                     .frame(width: 64, alignment: .leading)
+                if compact { Spacer(minLength: 0) }
                 Text(zh ? "CPU 核" : "CPU")
                     .frame(width: 64, alignment: .trailing)
                 Text("RSS")
                     .frame(width: 72, alignment: .trailing)
                 Text(zh ? "已运行" : "Elapsed")
                     .frame(width: 70, alignment: .trailing)
-                Text(zh ? "命令" : "Command")
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !compact {
+                    Text(zh ? "命令" : "Command")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .font(.system(size: 12).weight(.medium))
             .foregroundStyle(LFGN.label)
@@ -334,43 +349,48 @@ struct ProcessListTable: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { idx, proc in
-                        HStack(alignment: .top, spacing: 10) {
-                            Text(String(proc.pid))
-                                .font(.system(size: 12).monospacedDigit())
-                                .foregroundStyle(LFGN.label)
-                                .frame(width: 64, alignment: .leading)
+                        layout {
+                            HStack(spacing: 10) {
+                                Text(String(proc.pid))
+                                    .font(.system(size: 12).monospacedDigit())
+                                    .foregroundStyle(LFGN.label)
+                                    .frame(width: 64, alignment: .leading)
+                                if compact { Spacer(minLength: 0) }
 
-                            Text(Fmt.cores(proc.cores))
-                                .font(.system(size: 12).monospacedDigit().weight(.medium))
-                                .foregroundStyle(LFGN.ink)
-                                .frame(width: 64, alignment: .trailing)
+                                Text(Fmt.cores(proc.cores))
+                                    .font(.system(size: 12).monospacedDigit().weight(.medium))
+                                    .foregroundStyle(LFGN.ink)
+                                    .frame(width: 64, alignment: .trailing)
 
-                            Text(Fmt.gib(proc.rssGb))
-                                .font(.system(size: 12).monospacedDigit())
-                                .foregroundStyle(LFGN.ink)
-                                .frame(width: 72, alignment: .trailing)
+                                Text(Fmt.gib(proc.rssGb))
+                                    .font(.system(size: 12).monospacedDigit())
+                                    .foregroundStyle(LFGN.ink)
+                                    .frame(width: 72, alignment: .trailing)
 
-                            Text(Fmt.duration(Double(proc.etimes), zh: zh, compact: true))
-                                .font(.system(size: 12).monospacedDigit())
-                                .foregroundStyle(LFGN.label)
-                                .frame(width: 70, alignment: .trailing)
-
-                            Text(fullCommand ? proc.args : proc.displayShortCmd)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(LFGN.secondary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-
-                            Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(proc.args, forType: .string)
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(LFGN.controlLine)
+                                Text(Fmt.duration(Double(proc.etimes), zh: zh, compact: true))
+                                    .font(.system(size: 12).monospacedDigit())
+                                    .foregroundStyle(LFGN.label)
+                                    .frame(width: 70, alignment: .trailing)
                             }
-                            .buttonStyle(.plain)
-                            .help(zh ? "复制完整命令" : "Copy full command")
+
+                            HStack(alignment: .top, spacing: 10) {
+                                Text(fullCommand ? proc.args : proc.displayShortCmd)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(LFGN.secondary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(proc.args, forType: .string)
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(LFGN.controlLine)
+                                }
+                                .buttonStyle(.plain)
+                                .help(zh ? "复制完整命令" : "Copy full command")
+                            }
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 9)

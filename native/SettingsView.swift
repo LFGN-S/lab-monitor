@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ServiceManagement
 
 func eventTitle(_ event: String, _ zh: Bool) -> String {
     switch event {
@@ -19,6 +20,8 @@ struct SettingsView: View {
     @State private var timing: Monitoring
     @State private var aliases: [String] = []
     @State private var customThreshold: Int
+    @State private var loginStatus: SMAppService.Status = .notRegistered
+    @State private var loginError: String?
     private var zh: Bool { store.zh }
     private var saved: ServerProfile? { store.preferences.profiles.first { $0.id == draft.id } }
     private var newScope: Bool { saved.map { $0.scope != draft.scope } ?? false }
@@ -94,7 +97,7 @@ struct SettingsView: View {
         }.frame(minHeight: 26)
     }
 
-    private var general: some View {
+    @ViewBuilder private var general: some View {
         group(zh ? "界面" : "Interface") {
             row(zh ? "语言" : "Language") {
                 MonitorPicker(selection: preference(\.language), options: [
@@ -109,17 +112,70 @@ struct SettingsView: View {
             row(zh ? "显示大小" : "Interface size") {
                 MonitorPicker(selection: $store.zoomStep, options: (-1...3).map { ($0, "\(100 + 10 * $0)%") })
             }
-            Divider()
+        }
+        group(zh ? "启动与菜单栏" : "Startup & Menu Bar") {
             row(zh ? "启动页面" : "Default page") {
-                Picker("", selection: preference(\.landing)) {
+                Picker(zh ? "启动页面" : "Default page", selection: preference(\.landing)) {
                     Text(zh ? "上次打开的页面" : "Last opened").tag("last")
                     ForEach(SidebarSection.allCases) { Text($0.title(zh: zh)).tag($0.rawValue) }
-                }.frame(width: 190)
+                }.fixedSize()
+            }
+            Divider()
+            row(zh ? "登录时自动启动" : "Launch at login") {
+                if loginStatus == .requiresApproval {
+                    Button(zh ? "前往系统设置批准…" : "Approve in System Settings…") {
+                        SMAppService.openSystemSettingsLoginItems()
+                    }
+                }
+                Toggle(zh ? "登录时自动启动" : "Launch at login", isOn: Binding(
+                    get: { loginStatus == .enabled },
+                    set: setLaunchAtLogin
+                ))
+                .toggleStyle(.switch)
+                .disabled(store.demoMode)
+            }
+            .onAppear(perform: refreshLoginStatus)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                refreshLoginStatus()
+            }
+            .alert(zh ? "无法更改登录项" : "Couldn’t change login item", isPresented: Binding(
+                get: { loginError != nil }, set: { if !$0 { loginError = nil } }
+            )) {
+                Button(zh ? "打开系统设置…" : "Open System Settings…") {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+                Button(zh ? "好" : "OK", role: .cancel) {}
+            } message: {
+                Text(loginError ?? "")
             }
             Divider()
             row(zh ? "在菜单栏中显示" : "Show in menu bar") {
-                Toggle("", isOn: preference(\.menu)).toggleStyle(.switch)
+                Toggle(zh ? "在菜单栏中显示" : "Show in menu bar", isOn: preference(\.menu)).toggleStyle(.switch)
             }
+        }
+    }
+
+    private func refreshLoginStatus() {
+        guard !store.demoMode else { return }
+        loginStatus = SMAppService.mainApp.status
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        guard !store.demoMode else { return }
+        let service = SMAppService.mainApp
+        defer { refreshLoginStatus() }
+        do {
+            if enabled {
+                if service.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                } else if service.status != .enabled {
+                    try service.register()
+                }
+            } else if service.status == .enabled {
+                try service.unregister()
+            }
+        } catch {
+            if service.status != .requiresApproval { loginError = error.localizedDescription }
         }
     }
 
@@ -151,7 +207,7 @@ struct SettingsView: View {
         }
         group(zh ? "通知" : "Notifications") {
             row(zh ? "macOS 通知" : "macOS notifications") {
-                Toggle("", isOn: preference(\.notify)).toggleStyle(.switch)
+                Toggle(zh ? "macOS 通知" : "macOS notifications", isOn: preference(\.notify)).toggleStyle(.switch)
             }
             Divider()
             LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 12) {
