@@ -1,0 +1,367 @@
+import SwiftUI
+import AppKit
+
+func eventTitle(_ event: String, _ zh: Bool) -> String {
+    switch event {
+    case "completed": return zh ? "任务完成" : "Workflow completed"
+    case "failed": return zh ? "任务失败" : "Workflow failed"
+    case "offline": return zh ? "连接中断" : "Connection lost"
+    case "online": return zh ? "连接恢复" : "Connection restored"
+    default: return zh ? "磁盘剩余空间不足" : "Low disk space"
+    }
+}
+
+struct SettingsView: View {
+    @Bindable var store: MonitorStore
+    @State private var tab: Int
+    @State private var draft: ServerProfile
+    @State private var privateKey: Bool
+    @State private var timing: Monitoring
+    @State private var aliases: [String] = []
+    private var zh: Bool { store.zh }
+    private var saved: ServerProfile? { store.preferences.profiles.first { $0.id == draft.id } }
+    private var newScope: Bool { saved.map { $0.scope != draft.scope } ?? false }
+
+    init(store: MonitorStore, servers: Bool) {
+        self.store = store
+        let profile = store.profile ?? ServerProfile()
+        _draft = State(initialValue: profile)
+        _privateKey = State(initialValue: !profile.key.isEmpty)
+        _tab = State(initialValue: servers || store.profile == nil ? 1 : 0)
+        _timing = State(initialValue: store.preferences.monitoring)
+    }
+
+    private func preference<T>(_ key: WritableKeyPath<Preferences,T>) -> Binding<T> {
+        Binding(get: { store.preferences[keyPath: key] }, set: { value in
+            var next = store.preferences
+            next[keyPath: key] = value
+            store.save(next)
+        })
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            MonitorPicker(selection: $tab, options: [(0, zh ? "通用" : "General"),
+                (1, zh ? "服务器" : "Servers"), (2, zh ? "监控" : "Monitoring")])
+                .padding(.vertical, 12)
+            Divider()
+            if tab == 1 {
+                HStack(spacing: 0) {
+                    profileList
+                    Divider()
+                    serverEditor
+                }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if tab == 0 { general } else { monitoring }
+                    }.padding(24)
+                }
+            }
+        }
+        .frame(width: 760, height: 570)
+        .background(LFGN.paper)
+        .tint(LFGN.series)
+        .onChange(of: draft) { store.cancelTest() }
+        .onDisappear { store.cancelTest() }
+        .onChange(of: store.showServers) { tab = 1 }
+        .task {
+            guard !store.demoMode else { return }
+            // Discover only explicit aliases. OpenSSH evaluates the user's configuration.
+            let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config")
+            if let text = try? String(contentsOf: file, encoding: .utf8) {
+                var names = Set<String>()
+                for line in text.components(separatedBy: .newlines) {
+                    let parts = line.prefix { $0 != "#" }.split { $0.isWhitespace || $0 == "=" }
+                    guard parts.first?.lowercased() == "host" else { continue }
+                    for item in parts.dropFirst() {
+                        let host = String(item).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                        if ServerProfile(host: host).valid { names.insert(host) }
+                    }
+                }
+                aliases = names.sorted()
+            }
+        }
+    }
+
+    private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        let rows = content()
+        return VStack(alignment: .leading, spacing: 9) {
+            Text(title).font(.system(size: 18, design: .serif))
+            NativeCard(padding: 14) {
+                VStack(spacing: 10) { rows }
+            }
+        }
+    }
+
+    private func row<Content: View>(_ title: String, @ViewBuilder control: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Text(title).frame(width: tab == 1 ? 125 : 185, alignment: .leading)
+            Spacer(minLength: 0)
+            control().labelsHidden()
+        }.frame(minHeight: 26)
+    }
+
+    private var general: some View {
+        group(zh ? "界面" : "Interface") {
+            row(zh ? "语言" : "Language") {
+                MonitorPicker(selection: preference(\.language), options: [
+                    ("system", zh ? "跟随系统" : "System"), ("en","English"), ("zh","简体中文")])
+            }
+            Divider()
+            row(zh ? "外观" : "Appearance") {
+                MonitorPicker(selection: preference(\.appearance), options: [
+                    ("system", zh ? "跟随系统" : "System"), ("light", zh ? "浅色" : "Light"), ("dark", zh ? "深色" : "Dark")])
+            }
+            Divider()
+            row(zh ? "显示大小" : "Interface size") {
+                MonitorPicker(selection: $store.zoomStep, options: (-1...3).map { ($0, "\(100 + 10 * $0)%") })
+            }
+            Divider()
+            row(zh ? "启动页面" : "Default page") {
+                Picker("", selection: preference(\.landing)) {
+                    Text(zh ? "上次打开的页面" : "Last opened").tag("last")
+                    ForEach(SidebarSection.allCases) { Text($0.title(zh: zh)).tag($0.rawValue) }
+                }.frame(width: 190)
+            }
+            Divider()
+            row(zh ? "在菜单栏中显示" : "Show in menu bar") {
+                Toggle("", isOn: preference(\.menu)).toggleStyle(.switch)
+            }
+        }
+    }
+
+    @ViewBuilder private var monitoring: some View {
+        group(zh ? "采样" : "Sampling") {
+            row(zh ? "资源采样" : "Resource sampling") {
+                MonitorPicker(selection: $timing.interval, options: [(15,"15s"),(30,"30s"),(60,"1m"),(120,"2m"),(300,"5m")])
+            }
+            row(zh ? "个人目录扫描" : "Storage scan") {
+                MonitorPicker(selection: $timing.scan, options: [(0,zh ? "手动" : "Manual"),(3600,"1h"),(7200,"2h"),
+                    (21600,"6h"),(43200,"12h"),(86400,"24h")])
+            }
+            row(zh ? "历史保留" : "Keep history") {
+                MonitorPicker(selection: $timing.days, options: [1,3,7].map { ($0, "\($0)d") })
+            }
+            if timing != store.preferences.monitoring {
+                HStack {
+                    if timing.days < store.preferences.monitoring.days {
+                        Text(zh ? "缩短保留时间会清理较早的数据。" : "Shortening retention removes older samples.").foregroundStyle(LFGN.danger)
+                    }
+                    Spacer()
+                    Button(zh ? "应用" : "Apply") {
+                        var next = store.preferences
+                        next.monitoring = timing
+                        store.save(next)
+                    }.buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        group(zh ? "通知" : "Notifications") {
+            row(zh ? "macOS 通知" : "macOS notifications") {
+                Toggle("", isOn: preference(\.notify)).toggleStyle(.switch)
+            }
+            Divider()
+            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 12) {
+                ForEach(["completed","failed","offline","online","disk"], id: \.self) { event in
+                    Toggle(eventTitle(event, zh), isOn: Binding(get: { store.preferences.events.contains(event) },
+                        set: { enabled in
+                            var next = store.preferences
+                            if enabled { next.events.insert(event) } else { next.events.remove(event) }
+                            store.save(next)
+                        }))
+                }
+            }.disabled(!store.preferences.notify)
+            row(zh ? "重复通知间隔" : "Repeat cooldown") {
+                MonitorPicker(selection: preference(\.cooldown), options: [(0,zh ? "无" : "None"), (300,"5m"), (600,"10m"), (1800,"30m")])
+            }.disabled(!store.preferences.notify)
+        }
+    }
+
+    private func edit(_ profile: ServerProfile) {
+        store.cancelTest()
+        draft = profile
+        privateKey = !profile.key.isEmpty
+    }
+
+    private var profileList: some View {
+        VStack(spacing: 8) {
+            ScrollView {
+                VStack(spacing: 4) {
+                    ForEach(store.preferences.profiles) { server in
+                        Button { edit(server) } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(server.title).fontWeight(.medium)
+                                    if server.title != server.host {
+                                        Text(server.host).foregroundStyle(LFGN.label).font(.system(size: 12))
+                                    }
+                                }.lineLimit(1)
+                                Spacer()
+                                if server.id == store.profile?.id {
+                                    Image(systemName: "checkmark").foregroundStyle(LFGN.series)
+                                }
+                            }.padding(10).frame(minHeight: 41)
+                                .background(draft.id == server.id ? LFGN.selection : .clear, in: RoundedRectangle(cornerRadius: 7))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+            Divider()
+            HStack {
+                Button { edit(ServerProfile()) } label: { Image(systemName: "plus") }.help(zh ? "添加服务器" : "Add Server")
+                Button { remove() } label: { Image(systemName: "minus") }.disabled(saved == nil)
+                    .help(zh ? "移除配置" : "Remove profile")
+                Spacer()
+            }.padding(4).disabled(store.demoMode)
+        }.padding(10).frame(width: 186).background(LFGN.sidebar)
+    }
+
+    private func remove() {
+        let alert = NSAlert()
+        alert.messageText = zh ? "移除此配置并保留历史？" : "Remove this profile and keep its history?"
+        alert.addButton(withTitle: zh ? "移除" : "Remove")
+        alert.addButton(withTitle: zh ? "取消" : "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        var next = store.preferences
+        next.profiles.removeAll { $0.id == draft.id }
+        if next.selected == draft.id { next.selected = next.profiles.first?.id }
+        if store.save(next) { edit(next.active ?? ServerProfile()) }
+    }
+
+    private func persist() {
+        var next = store.preferences
+        var item = draft
+        if newScope {
+            item.id = UUID()
+            item.legacy = false
+            if saved?.title == item.title { item.name = item.title + " (2)" }
+        }
+        if let index = next.profiles.firstIndex(where: { $0.id == item.id }) {
+            next.profiles[index] = item
+        } else {
+            next.profiles.append(item)
+            next.selected = item.id
+        }
+        if store.save(next) { edit(item) }
+    }
+
+    private var ready: Bool { draft.valid && (!privateKey || !draft.key.isEmpty) && !store.demoMode }
+    private var serverEditor: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    connection
+                    group(zh ? "监控范围" : "Monitoring scope") {
+                        row(zh ? "监控用户" : "Monitor user") { TextField(zh ? "登录用户" : "Login user", text: $draft.user) }
+                        row(zh ? "主目录" : "Home directory") { TextField(zh ? "自动" : "Automatic", text: $draft.home) }
+                        row(zh ? "磁盘路径" : "Storage path") { TextField(zh ? "主目录所在磁盘" : "Home volume", text: $draft.mount) }
+                        row(zh ? "低空间提醒" : "Low disk alert") {
+                            TextField("", value: $draft.threshold, format: .number.grouping(.never))
+                                .frame(width: 84).multilineTextAlignment(.trailing)
+                            Text(zh ? "GiB · 0 自动" : "GiB · 0 auto").foregroundStyle(LFGN.label)
+                        }
+                    }
+                    if let snap = store.testState?.snapshot ?? (draft == store.profile ? store.snapshot : nil) {
+                        information(snap)
+                    }
+                }.padding(18)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                result
+                HStack {
+                    Button(zh ? "测试连接" : "Test Connection") { store.test(draft) }
+                        .disabled(!ready || store.testing)
+                    if store.testing { ProgressView().controlSize(.small) }
+                    Spacer()
+                    if saved != nil && draft == saved && draft.id != store.profile?.id {
+                        Button(zh ? "切换到此服务器" : "Use Server") { store.select(draft.id) }
+                    }
+                    Button(newScope ? (zh ? "另存为新服务器" : "Save as New Server") : (zh ? "保存" : "Save")) {
+                        persist()
+                    }.buttonStyle(.borderedProminent).disabled(!ready || store.testing || saved == draft)
+                }
+            }.padding(16).background(LFGN.surface)
+        }
+    }
+
+    private var connection: some View {
+        group(zh ? "连接" : "Connection") {
+            row(zh ? "名称" : "Name") { TextField(zh ? "可选" : "Optional", text: $draft.name) }
+            row(zh ? "SSH 主机" : "SSH host") {
+                TextField(zh ? "主机名或别名" : "Hostname or alias", text: $draft.host)
+                if !aliases.isEmpty {
+                    Menu("SSH Config") {
+                        ForEach(aliases, id: \.self) { host in Button(host) { draft.host = host } }
+                    }.fixedSize()
+                }
+            }
+            row(zh ? "登录用户" : "Login user") {
+                TextField(zh ? "自动" : "Automatic", text: $draft.login)
+                Text(zh ? "端口" : "Port")
+                TextField(zh ? "自动" : "Auto", text: $draft.port).accessibilityLabel(zh ? "端口" : "Port").frame(width: 74)
+            }
+            row(zh ? "认证方式" : "Authentication") {
+                MonitorPicker(selection: $privateKey, options: [(false,"System SSH"), (true,zh ? "私钥" : "Private Key")])
+                    .onChange(of: privateKey) { if !privateKey { draft.key = "" } }
+            }
+            if privateKey {
+                row(zh ? "私钥文件" : "Key file") {
+                    Text(draft.key).lineLimit(1).truncationMode(.middle)
+                    Button(zh ? "选择…" : "Choose…") {
+                        let panel = NSOpenPanel()
+                        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
+                        panel.showsHiddenFiles = true
+                        if panel.runModal() == .OK, let url = panel.url { draft.key = url.path }
+                    }
+                }
+            }
+        }
+    }
+
+    private func information(_ snap: Snapshot) -> some View {
+        group(zh ? "服务器信息" : "Server information") {
+            row(zh ? "系统" : "System") { Text(snap.os ?? snap.hostname) }
+            row("CPU") { Text("\(snap.cpu.totalCores) · \(snap.cpuName ?? "")").lineLimit(1) }
+            row(zh ? "内存" : "Memory") { Text(Fmt.gib(snap.memory.totalGb)) }
+            if let issue = gpuIssue(snap.gpuStatus, zh) {
+                row("GPU") { Text(issue).foregroundStyle(LFGN.danger) }
+            } else if let cards = snap.gpus, !cards.isEmpty {
+                row("GPU") { Text(cards.map(\.shortName).joined(separator: ", ")).lineLimit(2) }
+            }
+            row(zh ? "主目录" : "Home") { Text(snap.home ?? "—") }
+            row(zh ? "存储" : "Storage") {
+                Text(snap.disk.available == false ? "—" : "\(snap.disk.mount) · \(Fmt.gib(snap.disk.totalGb))")
+            }
+            if let threshold = snap.disk.threshold, threshold > 0 {
+                row(zh ? "提醒阈值" : "Alert threshold") { Text("\(Fmt.cores(threshold)) GiB") }
+            }
+            if let tools = snap.tools { row(zh ? "可用工具" : "Tools") { Text(tools) } }
+        }
+    }
+
+    @ViewBuilder private var result: some View {
+        let response = store.testState ?? (draft == store.profile ? store.state : nil)
+        if let error = store.testError ?? response?.issue(zh) ?? (draft == store.profile ? store.connectionError : nil) {
+            Text(error).foregroundStyle(LFGN.danger).lineLimit(3).textSelection(.enabled)
+            if response?.errorKind == "unknownHost" || response?.errorKind == "key" {
+                Button(zh ? "复制终端命令" : "Copy Terminal Command") {
+                    let cmd = response?.errorKind == "key" ?
+                        "ssh-add --apple-use-keychain " + ServerProfile.quoted(draft.key) : draft.verifyCommand
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(cmd, forType: .string)
+                }
+            }
+        } else if let snap = store.testState?.snapshot {
+            Label("\(snap.user)@\(snap.hostname) · \(snap.cpu.totalCores) CPU · \(Fmt.gib(snap.memory.totalGb))",
+                  systemImage: "checkmark.circle").foregroundStyle(LFGN.online)
+        } else if newScope {
+            Text(zh ? "保留原配置和历史，另存后切换到新服务器。" : "Original profile and history will be kept. Saving switches servers.")
+                .foregroundStyle(LFGN.secondary)
+        } else if !draft.host.isEmpty && !ready && !store.demoMode {
+            Text(zh ? "请检查主机、端口、账号和绝对路径。" : "Check host, port, login and absolute paths.").foregroundStyle(LFGN.danger)
+        }
+    }
+}

@@ -11,7 +11,9 @@ struct StorageView: View {
                 StatusBanner(store: store)
 
                 if let disk = store.snapshot?.disk {
-                    volumeOverviewCard(disk, zh: zh)
+                    if disk.available == false {
+                        NativeCard { Text(zh ? "磁盘读数不可用" : "Storage reading unavailable").foregroundStyle(LFGN.danger) }
+                    } else { volumeOverviewCard(disk, zh: zh) }
                 }
 
                 personalDirectorySection(zh: zh)
@@ -32,7 +34,8 @@ struct StorageView: View {
                         .foregroundStyle(isAlert ? LFGN.danger : LFGN.ink)
                     Spacer()
                     if isAlert {
-                        StatusIndicator(text: zh ? "剩余空间紧张 (<500 GiB)" : "Low free space (<500 GiB)", color: LFGN.danger, prominent: true)
+                        let limit = Fmt.cores(disk.threshold ?? 500)
+                        StatusIndicator(text: zh ? "剩余空间紧张 (<\(limit) GiB)" : "Low free space (<\(limit) GiB)", color: LFGN.danger, prominent: true)
                     } else {
                         Text(String(format: "%.2f%% %@", disk.usedPct, zh ? "已用" : "used"))
                             .font(.system(size: 12).monospacedDigit())
@@ -108,10 +111,10 @@ struct StorageView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
-                .disabled(isScanning)
+                .disabled(isScanning || store.state?.ok != true)
             }
 
-            if let err = store.scanErrorMessage ?? store.state?.diskError, !isScanning {
+            if let err = store.state?.diskError, !isScanning {
                 Text("\(zh ? "扫描失败" : "Scan failed") · \(err)")
                     .font(.system(size: 12))
                     .foregroundStyle(LFGN.danger)

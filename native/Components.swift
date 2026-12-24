@@ -262,13 +262,14 @@ struct StatusBanner: View {
 
     var body: some View {
         let zh = store.zh
-        if let err = store.connectionError ?? store.state?.error {
+        if let err = store.connectionError ?? store.state?.issue(zh) {
             bannerView(
                 color: LFGN.danger,
                 title: store.isStale
                     ? (zh ? "数据过期 · \(Fmt.stamp(store.snapshot?.timestamp))" : "Stale · \(Fmt.stamp(store.snapshot?.timestamp))")
                     : (zh ? "连接中断" : "Disconnected"),
-                message: err
+                message: err + (store.state?.paused == true ? (zh ? " · 已暂停重试" : " · Retries paused") :
+                    (store.state?.retry.map { zh ? " · \($0) 秒后重试" : " · Retry in \($0)s" } ?? ""))
             )
         } else if store.isStale {
             let ref = store.state?.received ?? store.snapshot?.timestamp ?? 0

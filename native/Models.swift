@@ -2,19 +2,6 @@ import Foundation
 
 // MARK: - API Response Models
 
-struct IdentityResponse: Decodable {
-    let app: String
-    let pid: Int
-    let root: String
-    let demo: Bool
-}
-
-struct OptionsPayload: Decodable {
-    let menu: Bool?
-    let notify: Bool?
-    let lang: String?
-}
-
 struct MonitorState: Decodable {
     let ok: Bool
     let platform: String?
@@ -22,8 +9,9 @@ struct MonitorState: Decodable {
     let received: Double?
     let home: String?
     let recent: [RecentWorkflow]?
-    let options: OptionsPayload?
-    let menuFailed: Bool?
+    let errorKind: String?
+    let paused: Bool?
+    let retry: Int?
     let diskError: String?
     let error: String?
     let demo: Bool
@@ -35,8 +23,7 @@ struct MonitorState: Decodable {
     let diskScanning: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case ok, platform, stale, received, home, recent, options, error, demo, snapshot
-        case menuFailed = "menu_failed"
+        case ok, platform, stale, received, home, recent, errorKind, paused, retry, error, demo, snapshot
         case diskError = "disk_error"
         case sshHost = "ssh_host"
         case intervalS = "interval_s"
@@ -55,12 +42,14 @@ struct Snapshot: Decodable {
     let cpu: CPUMetrics
     let memory: MemoryMetrics
     let disk: DiskMetrics
+    let login, home, os, cpuName, tools, gpuStatus: String?
     let gpus: [GPUMetrics]?
     let workflows: [WorkflowInfo]?
     let otherMyProcs: [ProcessRow]?
     let users: [UserUsage]?
 
     enum CodingKeys: String, CodingKey {
+        case login, home, os, cpuName, tools, gpuStatus
         case timestamp, hostname, user, cpu, memory, disk, gpus, workflows, users
         case uptimeS = "uptime_s"
         case loadAvg = "load_avg"
@@ -125,6 +114,8 @@ struct MemoryMetrics: Decodable {
 }
 
 struct DiskMetrics: Decodable {
+    let available: Bool?
+    let threshold: Double?
     let mount: String
     let totalGb: Double
     let usedGb: Double
@@ -135,7 +126,7 @@ struct DiskMetrics: Decodable {
     let changes: [String: Double?]?
 
     enum CodingKeys: String, CodingKey {
-        case mount, alert, changes
+        case mount, alert, changes, available, threshold
         case totalGb = "total_gb"
         case usedGb = "used_gb"
         case freeGb = "free_gb"
@@ -161,6 +152,7 @@ struct GPUProcess: Decodable, Identifiable {
 }
 
 struct GPUMetrics: Decodable, Identifiable {
+    let uuid: String?
     let index: Int
     let name: String
     let utilPct: Double?
@@ -183,7 +175,7 @@ struct GPUMetrics: Decodable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case index, name, processes, watts
+        case index, name, processes, watts, uuid
         case utilPct = "util_pct"
         case usedMib = "used_mib"
         case totalMib = "total_mib"
@@ -353,10 +345,11 @@ struct HistoryPoint: Decodable, Identifiable {
     let memUsedGb: Double?
     let diskFreeGb: Double?
     let load1m: Double?
-    let gpu0Pct: Double?
-    let gpu1Pct: Double?
-    let gpu0Gib: Double?
-    let gpu1Gib: Double?
+    struct GPU: Decodable {
+        let pct, gib: Double?
+    }
+    let devices: [String: GPU]
+    let interval: Int?
     let gap: Bool?
 
     var id: Double { ts }
@@ -373,14 +366,12 @@ struct HistoryPoint: Decodable, Identifiable {
         case memUsedGb = "mem_used_gb"
         case diskFreeGb = "disk_free_gb"
         case load1m = "load_1m"
-        case gpu0Pct = "gpu0_pct"
-        case gpu1Pct = "gpu1_pct"
-        case gpu0Gib = "gpu0_gib"
-        case gpu1Gib = "gpu1_gib"
+        case devices, interval
     }
 }
 
 struct HistoryResponse: Decodable {
+    let cards: [String: Int]
     let hours: Double
     let stats: [String: [Double]]?
     let points: [HistoryPoint]
@@ -410,7 +401,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     func title(zh: Bool) -> String {
         switch self {
         case .overview: return zh ? "资源概览" : "Overview"
-        case .workflows: return zh ? "任务流" : "Workflows"
+        case .workflows: return zh ? "进程与任务" : "Processes"
         case .trends: return zh ? "历史趋势" : "Trends"
         case .users: return zh ? "多用户" : "Users"
         case .storage: return zh ? "存储分析" : "Storage"
@@ -421,6 +412,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
 enum HistoryRange: Int, CaseIterable, Identifiable {
     case hours6 = 6
     case hours24 = 24
+    case days3 = 72
     case days7 = 168
 
     var id: Int { rawValue }
@@ -429,6 +421,7 @@ enum HistoryRange: Int, CaseIterable, Identifiable {
         switch self {
         case .hours6: return zh ? "6 小时" : "6h"
         case .hours24: return zh ? "24 小时" : "24h"
+        case .days3: return zh ? "3 天" : "3d"
         case .days7: return zh ? "7 天" : "7d"
         }
     }
@@ -568,5 +561,91 @@ enum Fmt {
     static func fullStamp(_ ts: Double?) -> String {
         guard let ts, ts > 0 else { return "—" }
         return stampFormatter.string(from: Date(timeIntervalSince1970: ts))
+    }
+}
+
+struct ServerProfile: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name = ""
+    var host = ""
+    var login = ""
+    var port = ""
+    var key = ""
+    var user = ""
+    var home = ""
+    var mount = ""
+    var threshold = 0
+    var legacy = false
+
+    var title: String { name.isEmpty ? host : name }
+    var scope: [String] { [host.lowercased(), port, login, user, mount, home] }
+    var valid: Bool {
+        host.wholeMatch(of: #/[A-Za-z0-9_:][A-Za-z0-9_.:\-]*/#) != nil &&
+        (port.isEmpty || (1...65535).contains(Int(port) ?? 0)) &&
+        [login,user].allSatisfy { $0.isEmpty || $0.wholeMatch(of: #/[A-Za-z0-9_][a-zA-Z0-9_.@\-]*/#) != nil } &&
+        [key,home,mount].allSatisfy { $0.isEmpty || ($0.hasPrefix("/") && !$0.contains("\n")) } &&
+        threshold >= 0 && home != "/"
+    }
+    static func quoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+    var verifyCommand: String {
+        var args = ["ssh", "-o", "StrictHostKeyChecking=ask", "-S", "none"]
+        if !port.isEmpty { args += ["-p", port] }
+        if !login.isEmpty { args += ["-l", login] }
+        if !key.isEmpty { args += ["-i", Self.quoted(key)] }
+        return (args + [host]).joined(separator: " ")
+    }
+}
+
+struct Monitoring: Codable, Equatable {
+    var interval = 60
+    var scan = 7200
+    var days = 7
+}
+
+struct Preferences: Codable, Equatable {
+    var profiles: [ServerProfile] = []
+    var selected: UUID?
+    var language = "system"
+    var appearance = "system"
+    var landing = "last"
+    var menu = true
+    var monitoring = Monitoring()
+    var notify = true
+    var events: Set<String> = ["completed", "failed", "online", "offline", "disk"]
+    var cooldown = 600
+    var active: ServerProfile? { profiles.first { $0.id == selected } }
+}
+
+struct WorkerMessage: Decodable {
+    let state: MonitorState?
+    let history: HistoryResponse?
+    let legacy: ServerProfile?
+    let fatal, historyError, event, detail, key: String?
+    let sampled, scanned: Bool?
+}
+
+extension MonitorState {
+    func issue(_ zh: Bool) -> String? {
+        guard let error else { return nil }
+        switch errorKind {
+        case "unknownHost": return zh ? "尚未信任主机。请在终端核对指纹。" : "Untrusted host. Verify the fingerprint in Terminal."
+        case "changed": return zh ? "主机密钥已更改或撤销，已停止连接。请联系管理员。" : "Host key changed or revoked. Connection stopped. Contact the administrator."
+        case "identity": return zh ? "主机、用户或挂载点已变更。请另存配置。" : "Host, user or volume changed. Save a new profile."
+        case "key": return zh ? "密钥认证失败。请检查密钥权限及 SSH Agent 解锁状态。" : "Key rejected. Check file permissions and unlock the key in your SSH agent."
+        case "auth": return zh ? "SSH 认证失败，请检查账号和密钥。" : "SSH authentication failed. Check login and identity."
+        case "timeout": return zh ? "采样超时" : "Probe timed out"
+        default: return error
+        }
+    }
+}
+
+func gpuIssue(_ status: String?, _ zh: Bool) -> String? {
+    switch status {
+    case "driver": return zh ? "GPU 驱动或工具不可用" : "GPU driver or utility unavailable"
+    case "timeout": return zh ? "GPU 采样超时" : "GPU sampling timed out"
+    case "unsupported": return zh ? "缺少 timeout，已跳过 GPU 采样" : "GPU sampling requires timeout"
+    default: return nil
     }
 }

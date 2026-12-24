@@ -6,6 +6,37 @@ struct TrendsView: View {
     let width: CGFloat
     @State private var selectedDate: Date? = nil
 
+    @State private var selectedPair = 0
+
+    private var gpuIDs: [String] {
+        store.cards.keys.sorted { (store.cards[$0]!, $0) < (store.cards[$1]!, $1) }
+    }
+
+    private func label(_ id: String) -> String {
+        let index = store.cards[id] ?? 0
+        let repeated = store.cards.values.filter { $0 == index }.count > 1
+        return "GPU \(index)" + (repeated ? " · \(id.suffix(4))" : "")
+    }
+
+    private func gpuChart(_ ids: [String], vram: Bool, capacity: Double) -> some View {
+        let zh = store.zh
+        let first = ids[0], second = ids.dropFirst().first
+        let suffix = vram ? "_gib" : "_pct"
+        let value: (String, HistoryPoint) -> Double? = { id, point in
+            vram ? point.devices[id]?.gib : point.devices[id]?.pct
+        }
+        let other: ((HistoryPoint) -> Double?)? = second.map { id in { point in value(id, point) } }
+        return DualSeriesChartCard(
+            title: vram ? (zh ? "显存（GiB）" : "VRAM (GiB)") : (zh ? "GPU 利用率（%）" : "GPU usage (%)"),
+            points: store.history, domain: domain, selectedPoint: selectedPoint, selectedDate: $selectedDate,
+            primaryLabel: label(first), primaryColor: LFGN.ink, primaryExtractor: { value(first, $0) },
+            primaryStats: store.historyStats[first + suffix],
+            secondaryLabel: second.map(label), secondaryColor: LFGN.series, secondaryExtractor: other,
+            secondaryStats: second.flatMap { store.historyStats[$0 + suffix] }, secondaryDashed: true,
+            yMaxFloor: vram ? ceil(capacity) : 100,
+            formatValue: { vram ? Fmt.mib($0.map { $0 * 1024 }) : Fmt.pct($0) }, zh: zh)
+    }
+
     private var domain: ClosedRange<Date> {
         store.historyEnd.addingTimeInterval(-Double(store.selectedRange.rawValue) * 3600)...store.historyEnd
     }
@@ -26,8 +57,11 @@ struct TrendsView: View {
         } else {
             best = lo
         }
-        let interval = Double(store.state?.demo == true ? 600 : (store.state?.intervalS ?? 60))
-        let maxSnap = max(interval * 3.0, Double(store.selectedRange.rawValue) * 36.0)
+        let interval = Double(pts[best].interval ?? store.state?.intervalS ?? 60)
+        if lo > 0 && pts[lo].gap == true && target < pts[lo].ts - interval && target > pts[lo-1].ts + interval {
+            return nil
+        }
+        let maxSnap = max(interval * 1.5, Double(store.selectedRange.rawValue) * 10.0)
         return abs(pts[best].ts - target) <= maxSnap ? pts[best] : nil
     }
 
@@ -70,9 +104,9 @@ struct TrendsView: View {
                     }
                     Spacer()
                     MonitorPicker(selection: Bindable(store).selectedRange,
-                                  options: HistoryRange.allCases.map { ($0, $0.label(zh: zh)) })
+                                  options: store.ranges.map { ($0, $0.label(zh: zh)) })
                 }
-                .onChange(of: store.selectedRange) { selectedDate = nil }
+                .onChange(of: store.selectedRange) { selectedDate = nil; selectedPair = 0 }
 
                 if let err = store.historyError {
                     Text(err)
@@ -122,47 +156,24 @@ struct TrendsView: View {
                 }
                 if columns.count == 2 { diskChart }
 
-                LazyVGrid(columns: monitorColumns(width, limit: 2), spacing: 14) {
-                    DualSeriesChartCard(
-                        title: zh ? "GPU 利用率（%）" : "GPU usage (%)",
-                        points: store.history, domain: domain,
-                        selectedPoint: selectedPoint,
-                        selectedDate: $selectedDate,
-                        primaryLabel: "GPU 0",
-                        primaryColor: LFGN.ink,
-                        primaryExtractor: { $0.gpu0Pct },
-                        primaryStats: store.historyStats["gpu0_pct"],
-                        secondaryLabel: "GPU 1",
-                        secondaryColor: LFGN.series,
-                        secondaryExtractor: { $0.gpu1Pct },
-                        secondaryStats: store.historyStats["gpu1_pct"],
-                        secondaryDashed: true,
-                        yMaxFloor: 100,
-                        formatValue: { Fmt.pct($0) },
-                        zh: zh
-                    )
-
-                    DualSeriesChartCard(
-                        title: zh ? "显存（GiB）" : "VRAM (GiB)",
-                        points: store.history, domain: domain,
-                        selectedPoint: selectedPoint,
-                        selectedDate: $selectedDate,
-                        primaryLabel: "GPU 0",
-                        primaryColor: LFGN.ink,
-                        primaryExtractor: { $0.gpu0Gib },
-                        primaryStats: store.historyStats["gpu0_gib"],
-                        secondaryLabel: "GPU 1",
-                        secondaryColor: LFGN.series,
-                        secondaryExtractor: { $0.gpu1Gib },
-                        secondaryStats: store.historyStats["gpu1_gib"],
-                        secondaryDashed: true,
-                        yMaxFloor: ceil(vramCap),
-                        formatValue: { val in
-                            guard let val else { return "—" }
-                            return val > 0 && val < 1 ? "\(Fmt.cores(val * 1024)) MiB" : Fmt.gib(val)
-                        },
-                        zh: zh
-                    )
+                if let issue = gpuIssue(snap?.gpuStatus, zh) {
+                    Text(issue).foregroundStyle(LFGN.danger)
+                }
+                let ids = gpuIDs
+                if !ids.isEmpty {
+                    let pair = min(selectedPair, (ids.count - 1) / 2)
+                    if ids.count > 2 {
+                        Picker(zh ? "显卡组" : "Compare", selection: $selectedPair) {
+                            ForEach(0..<((ids.count + 1) / 2), id: \.self) { index in
+                                Text(ids.dropFirst(index * 2).prefix(2).map(label).joined(separator: "  /  ")).tag(index)
+                            }
+                        }.fixedSize()
+                    }
+                    let group = Array(ids.dropFirst(pair * 2).prefix(2))
+                    LazyVGrid(columns: monitorColumns(width, limit: 2), spacing: 14) {
+                        gpuChart(group, vram: false, capacity: 100)
+                        gpuChart(group, vram: true, capacity: vramCap)
+                    }
                 }
             }
             .padding(20)
@@ -247,6 +258,14 @@ private struct DualSeriesChartCard: View {
 
                 if hasData {
                     Chart {
+                        if secondaryData.count == 1, let pt = secondaryData.first {
+                            PointMark(x: .value("Time", pt.date), y: .value("Value", pt.value))
+                                .foregroundStyle(secondaryColor)
+                        }
+                        if primaryData.count == 1, let pt = primaryData.first {
+                            PointMark(x: .value("Time", pt.date), y: .value("Value", pt.value))
+                                .foregroundStyle(primaryColor)
+                        }
                         ForEach(secondaryData) { pt in
                             AreaMark(
                                 x: .value("Time", pt.date),

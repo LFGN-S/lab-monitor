@@ -26,10 +26,13 @@ struct OverviewView: View {
                     gpuSection(snap.gpus ?? [])
                         .opacity(store.isStale ? 0.65 : 1)
 
-                    workflowsPreviewSection(snap.workflows ?? [])
-                        .opacity(store.isStale ? 0.65 : 1)
-                } else {
+                    if let workflows = snap.workflows, !workflows.isEmpty {
+                        workflowsPreviewSection(workflows).opacity(store.isStale ? 0.65 : 1)
+                    }
+                } else if store.isConnecting {
                     loadingPlaceholder
+                } else {
+                    Button(store.zh ? "服务器设置…" : "Server Settings…") { store.openSettings?() }
                 }
             }
             .padding(20)
@@ -191,7 +194,17 @@ struct OverviewView: View {
 
     // MARK: - Storage Card
 
+    @ViewBuilder
     private func storageCard(_ disk: DiskMetrics) -> some View {
+        if disk.available == false {
+            NativeCard(fillHeight: true) {
+                Label(store.zh ? "磁盘读数不可用" : "Storage reading unavailable", systemImage: "internaldrive")
+                    .foregroundStyle(LFGN.danger)
+            }
+        } else { availableStorageCard(disk) }
+    }
+
+    private func availableStorageCard(_ disk: DiskMetrics) -> some View {
         let zh = store.zh
         let isAlert = disk.alert
         let barColor: Color = isAlert ? LFGN.danger : LFGN.controlLine
@@ -257,13 +270,13 @@ struct OverviewView: View {
     private func gpuSection(_ gpus: [GPUMetrics]) -> some View {
         let zh = store.zh
         return VStack(alignment: .leading, spacing: 10) {
-            if gpus.isEmpty {
+            if let issue = gpuIssue(store.snapshot?.gpuStatus, zh) {
                 NativeCard(padding: 14) {
-                    Text(zh ? "GPU 读数不可用" : "GPU readings unavailable")
+                    Text(issue)
                         .font(.system(size: 13))
                         .foregroundStyle(LFGN.label)
                 }
-            } else {
+            } else if !gpus.isEmpty {
                 LazyVGrid(columns: monitorColumns(width, limit: 2), spacing: 14) {
                     ForEach(gpus) { gpu in
                         gpuCard(gpu)

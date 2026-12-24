@@ -15,7 +15,10 @@ struct WorkflowsView: View {
                 StatusBanner(store: store)
 
                 if let snap = store.snapshot {
-                    activeSection(snap.workflows ?? [])
+                    if let running = snap.workflows, !running.isEmpty { activeSection(running) }
+                    if (snap.workflows ?? []).isEmpty && (snap.otherMyProcs ?? []).isEmpty {
+                        Text(store.zh ? "无活跃进程" : "No active processes").foregroundStyle(LFGN.label)
+                    }
 
                     let others = snap.otherMyProcs ?? []
                     if !others.isEmpty {

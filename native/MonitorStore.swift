@@ -1,268 +1,334 @@
-import Foundation
+import AppKit
 import Observation
+
+// Each selection owns a pair of inherited pipes. There is no network listener.
+private struct StartWorker: Encodable {
+    let mode: String
+    let profile: ServerProfile?
+    let settings: Monitoring
+    let source: String
+}
+
+@MainActor
+private final class Worker {
+    let process = Process()
+    private let input = Pipe()
+    private let output = Pipe()
+
+    func launch(_ start: StartWorker, in folder: URL, receive: @escaping @MainActor (WorkerMessage?) -> Void) throws {
+        process.executableURL = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("monitor-service")
+        process.standardInput = input
+        process.standardOutput = output
+        process.currentDirectoryURL = folder
+        try process.run()
+        let reader = output.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async {
+            var pending = Data()
+            let decoder = JSONDecoder()
+            while true {
+                let chunk = reader.availableData
+                if chunk.isEmpty { break }
+                pending.append(chunk)
+                while let end = pending.firstIndex(of: 10) {
+                    let message = try? decoder.decode(WorkerMessage.self, from: pending.prefix(upTo: end))
+                    pending.removeSubrange(...end)
+                    DispatchQueue.main.async { receive(message) }
+                }
+            }
+            DispatchQueue.main.async { receive(nil) }
+        }
+        try send(start)
+    }
+
+    func send<T: Encodable>(_ value: T) throws {
+        try input.fileHandleForWriting.write(contentsOf: JSONEncoder().encode(value) + Data([10]))
+    }
+
+    func close() {
+        try? input.fileHandleForWriting.close()
+    }
+}
 
 @MainActor
 @Observable
 final class MonitorStore {
-    let baseURL: URL
     let demoMode: Bool
-
+    let folder: URL
+    let source: String
+    private var worker: Worker?
+    private var tester: Worker?
+    private var clockTask: Task<Void, Never>?
+    var preferences = Preferences()
+    var profile: ServerProfile? { preferences.active }
     var state: MonitorState?
+    var session = UUID()
     var zoomStep = min(3, max(-1, UserDefaults.standard.integer(forKey: "lm.zoom"))) {
-        didSet { UserDefaults.standard.set(zoomStep, forKey: "lm.zoom") }
+        didSet { if !demoMode { UserDefaults.standard.set(zoomStep, forKey: "lm.zoom") } }
     }
     var historyEnd = Date()
     var history: [HistoryPoint] = []
+    var cards: [String: Int] = [:]
     var historyStats: [String: [Double]] = [:]
     var sparklineHistory: [HistoryPoint] = []
-
     var selectedSection: SidebarSection = .overview {
-        didSet { UserDefaults.standard.set(selectedSection.rawValue, forKey: "lm.section") }
+        didSet {
+            if !demoMode { UserDefaults.standard.set(selectedSection.rawValue, forKey: "lm.section") }
+            requestRange()
+        }
     }
-
     var selectedRange: HistoryRange = .hours24 {
         didSet {
             history = []
             historyStats = [:]
-            UserDefaults.standard.set(selectedRange.rawValue, forKey: "lm.range")
-            Task { await fetchHistory() }
+            cards = [:]
+            if !demoMode { UserDefaults.standard.set(selectedRange.rawValue, forKey: "lm.range") }
+            requestRange()
         }
     }
-
-    let zh = Locale.preferredLanguages.first.map {
-        Locale.Language(identifier: $0).languageCode?.identifier == "zh"
-    } ?? false
-
-    var isConnecting: Bool = true
-    var isRefreshing: Bool = false
-    var isScanningDisk: Bool = false
+    var ranges: [HistoryRange] {
+        HistoryRange.allCases.filter { $0.rawValue <= preferences.monitoring.days * 24 }
+    }
+    var zh: Bool {
+        preferences.language == "system" ? Locale.preferredLanguages.first.map {
+            Locale.Language(identifier: $0).languageCode?.identifier == "zh"
+        } ?? false : preferences.language == "zh"
+    }
+    var isConnecting = true
+    var isRefreshing = false
+    var isScanningDisk = false
     var connectionError: String?
     var historyError: String?
-    var scanErrorMessage: String?
-
-    var now: Date = Date()
-
+    var now = Date()
+    var testing = false
+    var testState: MonitorState?
+    var testError: String?
     var onStateUpdated: ((MonitorState?) -> Void)?
+    var onPreferences: (() -> Void)?
+    var onEvent: ((WorkerMessage) -> Void)?
+    var showServers = UUID()
+    var openSettings: (() -> Void)?
+    private var config: URL { folder.appendingPathComponent("config.json") }
+    private var loadFailed = false
 
-    private var pollTask: Task<Void, Never>?
-    private var clockTask: Task<Void, Never>?
-    private var requestSeq: Int = 0
-    private var historySeq: Int = 0
-
-    init(baseURL: URL, demoMode: Bool) {
-        self.baseURL = baseURL
+    init(demoMode: Bool) {
         self.demoMode = demoMode
-
-        if let savedSection = UserDefaults.standard.string(forKey: "lm.section"),
-           let sec = SidebarSection(rawValue: savedSection) {
-            self.selectedSection = sec
+        let fm = FileManager.default
+        folder = demoMode ? fm.temporaryDirectory.appendingPathComponent("LabMonitorDemo") :
+            fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Lab Monitor")
+        let original = fm.homeDirectoryForCurrentUser.appendingPathComponent("Projects/lab-monitor/lab_monitor.db")
+        source = fm.fileExists(atPath: original.path) ? original.path : folder.appendingPathComponent("lab_monitor.db").path
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            if demoMode {
+                let demo = ServerProfile(name: "Demo", host: "demo-node", user: "demo", home: "/home/demo")
+                preferences.profiles = [demo]
+                preferences.selected = demo.id
+            } else if fm.fileExists(atPath: config.path) {
+                preferences = try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: config))
+            }
+        } catch {
+            loadFailed = true
+            connectionError = error.localizedDescription
         }
-        let savedRange = UserDefaults.standard.integer(forKey: "lm.range")
-        if let range = HistoryRange(rawValue: savedRange) {
-            self.selectedRange = range
-        }
+        let landing = preferences.landing == "last" ? UserDefaults.standard.string(forKey: "lm.section") : preferences.landing
+        selectedSection = SidebarSection(rawValue: landing ?? "") ?? .overview
+        let saved = HistoryRange(rawValue: UserDefaults.standard.integer(forKey: "lm.range")) ?? .hours24
+        selectedRange = ranges.contains(saved) ? saved : .hours24
     }
-
-    // MARK: - Computed Telemetry Status
 
     var snapshot: Snapshot? { state?.snapshot }
-
     var isStale: Bool {
-        guard let state, state.snapshot != nil else { return false }
-        if state.error != nil || state.stale { return true }
-        let ref = state.received ?? state.snapshot?.timestamp ?? 0
-        let age = now.timeIntervalSince1970 - ref
-        let limit = Double(2 * (state.intervalS ?? 60) + 15)
-        return ref > 0 && age > limit
+        guard let state, let snapshot else { return false }
+        return connectionError != nil || state.error != nil || state.stale ||
+            now.timeIntervalSince1970 - (state.received ?? snapshot.timestamp) > Double(2 * (state.intervalS ?? 60) + 15)
     }
-
-    enum LiveStatus {
-        case online, stale, offline, connecting
-    }
-
+    enum LiveStatus { case online, stale, offline, connecting }
     var liveStatus: LiveStatus {
         if isConnecting && state == nil { return .connecting }
         if state?.error != nil || connectionError != nil { return .offline }
         if isStale { return .stale }
-        if state?.ok == true { return .online }
-        return .connecting
+        return state?.ok == true ? .online : .offline
     }
-
-    var activeWorkflowCount: Int {
-        snapshot?.workflows?.count ?? 0
-    }
-
-    var diskAlertActive: Bool {
-        snapshot?.disk.alert == true
-    }
-
-    var hasWorkflowError: Bool {
-        snapshot?.workflows?.contains(where: { $0.status == "error" }) == true
-    }
-
-    // MARK: - Lifecycle
+    var activeWorkflowCount: Int { snapshot?.workflows?.count ?? 0 }
+    var diskAlertActive: Bool { snapshot?.disk.alert == true }
+    var hasWorkflowError: Bool { snapshot?.workflows?.contains(where: { $0.status == "error" }) == true }
 
     func start() {
-        stop()
+        guard !loadFailed else { isConnecting = false; return }
         clockTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 self?.now = Date()
             }
         }
-        pollTask = Task { [weak self] in
-            await self?.runPollLoop()
+        if !demoMode && !FileManager.default.fileExists(atPath: config.path) && FileManager.default.fileExists(atPath: source) {
+            connect(inspect: true)
+        } else {
+            connect()
+            if profile == nil { openSettings?() }
         }
     }
 
     func stop() {
-        pollTask?.cancel()
-        pollTask = nil
         clockTask?.cancel()
-        clockTask = nil
+        session = UUID()
+        worker?.close()
+        cancelTest()
     }
 
-    private func runPollLoop() async {
-        await fetchSnapshot()
-        while !Task.isCancelled {
-            let delay = nextPollDelaySeconds()
-            try? await Task.sleep(for: .seconds(delay))
-            if Task.isCancelled { break }
-            await fetchSnapshot()
+    @discardableResult
+    func save(_ next: Preferences) -> Bool {
+        guard !loadFailed else { return false }
+        let restart = preferences.active != next.active || preferences.monitoring != next.monitoring
+        if preferences.selected != next.selected && activeWorkflowCount > 0 {
+            let alert = NSAlert()
+            alert.messageText = zh ? "仅监控当前选中的服务器" : "Only the selected server is monitored"
+            alert.informativeText = zh ? "切换后原服务器暂停采样和通知，远程任务继续运行。" : "Sampling and alerts pause on the current server. Remote jobs keep running."
+            alert.addButton(withTitle: zh ? "继续" : "Continue")
+            alert.addButton(withTitle: zh ? "取消" : "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return false }
         }
-    }
-
-    private func nextPollDelaySeconds() -> Double {
-        guard let state else { return 3.0 }
-        if state.error != nil { return 10.0 }
-        if state.snapshot == nil || state.diskScanning == true { return 2.0 }
-        let interval = Double(state.intervalS ?? 60)
-        if let received = state.received, received > 0 {
-            let untilNext = interval + 1.0 + received - Date().timeIntervalSince1970
-            return max(2.0, min(interval, untilNext))
-        }
-        return interval
-    }
-
-    // MARK: - API Actions
-
-    func fetchSnapshot() async {
-        requestSeq += 1
-        let seq = requestSeq
         do {
-            let decoded: MonitorState = try await request(path: "api/snapshot", method: "GET", body: nil, timeout: 35)
-            guard seq == requestSeq else { return }
-            applyState(decoded)
-            await fetchHistory()
-            if selectedRange != .hours6 {
-                await fetchSparklineHistory()
-            } else {
-                sparklineHistory = history
+            if !demoMode {
+                let data = try JSONEncoder().encode(next)
+                try data.write(to: config, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
             }
+            preferences = next
+            if !ranges.contains(selectedRange) { selectedRange = .hours24 }
+            if restart { connect() }
+            onPreferences?()
+            return true
         } catch {
-            guard seq == requestSeq else { return }
+            NSAlert(error: error).runModal()
+            return false
+        }
+    }
+
+    func select(_ id: UUID) {
+        guard id != profile?.id else { return }
+        var next = preferences
+        next.selected = id
+        save(next)
+    }
+
+    private func connect(inspect: Bool = false) {
+        session = UUID()
+        let token = session
+        worker?.close()
+        worker = nil
+        state = nil
+        history = []
+        historyStats = [:]
+        sparklineHistory = []
+        cards = [:]
+        isRefreshing = false
+        isScanningDisk = false
+        connectionError = nil
+        historyError = nil
+        isConnecting = inspect || profile != nil
+        onStateUpdated?(nil)
+        guard isConnecting else { return }
+        let process = Worker()
+        worker = process
+        let request = StartWorker(mode: inspect ? "inspect" : demoMode ? "demo" : "run",
+                                  profile: profile, settings: preferences.monitoring, source: source)
+        do {
+            try process.launch(request, in: folder) { [weak self] msg in
+                guard let self, token == self.session else { return }
+                if let legacy = msg?.legacy {
+                    var next = self.preferences
+                    next.profiles = [legacy]
+                    next.selected = legacy.id
+                    self.save(next)
+                } else if let msg {
+                    self.accept(msg)
+                } else {
+                    self.connectionError = self.connectionError ?? (self.zh ? "采集服务已停止" : "Monitoring service stopped")
+                    self.isConnecting = false
+                    self.isRefreshing = false
+                    self.isScanningDisk = false
+                    self.worker = nil
+                    self.onStateUpdated?(nil)
+                }
+            }
+            if !inspect && selectedSection == .trends { requestRange() }
+        } catch {
             connectionError = error.localizedDescription
             isConnecting = false
-            onStateUpdated?(state)
+            worker = nil
         }
+    }
+
+    private func accept(_ msg: WorkerMessage) {
+        if let failure = msg.fatal { connectionError = failure; isConnecting = false; onStateUpdated?(nil) }
+        if let data = msg.state {
+            state = data
+            now = Date()
+            isConnecting = false
+            if msg.sampled == true { isRefreshing = false }
+            if msg.scanned == true { isScanningDisk = false }
+            onStateUpdated?(data)
+        }
+        if let data = msg.history {
+            if data.hours == 6 { sparklineHistory = data.points }
+            if Int(data.hours) == selectedRange.rawValue {
+                historyEnd = Date()
+                history = data.points
+                historyStats = data.stats ?? [:]
+                cards = data.cards
+                historyError = nil
+            }
+        }
+        if let error = msg.historyError { historyError = error }
+        if msg.event != nil { onEvent?(msg) }
+    }
+
+    private func requestRange() {
+        try? worker?.send(selectedSection == .trends ? selectedRange.rawValue : 0)
     }
 
     func manualRefresh() async {
-        guard !isRefreshing else { return }
-        isRefreshing = true
-        requestSeq += 1
-        let seq = requestSeq
-        defer { isRefreshing = false }
-        do {
-            let decoded: MonitorState = try await request(path: "api/refresh", method: "POST", body: Data("{}".utf8), timeout: 35)
-            guard seq == requestSeq else { return }
-            applyState(decoded)
-            await fetchHistory()
-            if selectedRange != .hours6 {
-                await fetchSparklineHistory()
-            } else {
-                sparklineHistory = history
-            }
-        } catch {
-            guard seq == requestSeq else { return }
-            connectionError = error.localizedDescription
-            onStateUpdated?(state)
-        }
+        guard !isRefreshing, !isConnecting, !loadFailed else { return }
+        guard let worker else { connect(); return }
+        do { try worker.send("refresh"); isRefreshing = true }
+        catch { connectionError = error.localizedDescription }
     }
 
     func triggerDiskScan() async {
-        guard !isScanningDisk && state?.diskScanning != true else { return }
-        isScanningDisk = true
-        scanErrorMessage = nil
-        defer { isScanningDisk = false }
+        guard let worker, !isScanningDisk else { return }
+        do { try worker.send("scan"); isScanningDisk = true }
+        catch { connectionError = error.localizedDescription }
+    }
+
+    func cancelTest() {
+        tester?.close()
+        tester = nil
+        testing = false
+        testState = nil
+        testError = nil
+    }
+
+    func test(_ draft: ServerProfile) {
+        cancelTest()
+        guard draft.valid, !demoMode else { return }
+        let candidate = Worker()
+        tester = candidate
+        testing = true
         do {
-            var req = URLRequest(url: baseURL.appendingPathComponent("api/disk-scan"))
-            req.httpMethod = "POST"
-            req.timeoutInterval = 315
-            req.setValue("1", forHTTPHeaderField: "X-Lab-Monitor")
-            req.httpBody = Data("{}".utf8)
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                scanErrorMessage = "HTTP \(http.statusCode)"
+            try candidate.launch(StartWorker(mode: "test", profile: draft, settings: preferences.monitoring, source: ""),
+                                 in: folder) { [weak self, weak candidate] msg in
+                guard let self, let candidate, self.tester === candidate else { return }
+                self.testing = false
+                self.testState = msg?.state
+                self.testError = msg?.fatal ?? msg?.state?.issue(self.zh)
+                if msg == nil { self.testError = "Test interrupted" }
+                self.tester = nil
             }
         } catch {
-            scanErrorMessage = error.localizedDescription
+            testing = false
+            testError = error.localizedDescription
         }
-        await fetchSnapshot()
-    }
-
-    func fetchHistory() async {
-        historySeq += 1
-        let seq = historySeq
-        let hours = selectedRange.rawValue
-        do {
-            let decoded: HistoryResponse = try await request(path: "api/history?hours=\(hours)", method: "GET", body: nil, timeout: 20)
-            guard seq == historySeq else { return }
-            historyEnd = Date()
-            history = decoded.points
-            historyStats = decoded.stats ?? [:]
-            historyError = nil
-            if selectedRange == .hours6 {
-                sparklineHistory = decoded.points
-            }
-        } catch {
-            guard seq == historySeq else { return }
-            historyError = zh ? "历史数据不可用" : "History unavailable"
-        }
-    }
-
-    private func fetchSparklineHistory() async {
-        if let decoded: HistoryResponse = try? await request(path: "api/history?hours=6", method: "GET", body: nil, timeout: 15) {
-            sparklineHistory = decoded.points
-        }
-    }
-
-    private func applyState(_ decoded: MonitorState) {
-        state = decoded
-        connectionError = nil
-        isConnecting = false
-        now = Date()
-        onStateUpdated?(decoded)
-    }
-
-    private func request<T: Decodable>(path: String, method: String, body: Data?, timeout: TimeInterval) async throws -> T {
-        guard let url = URL(string: path, relativeTo: baseURL) else {
-            throw URLError(.badURL)
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = method
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.timeoutInterval = timeout
-        req.setValue("1", forHTTPHeaderField: "X-Lab-Monitor")
-        if let body {
-            req.httpBody = body
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw NSError(domain: "LabMonitor", code: http.statusCode,
-                          userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
-        }
-        return try JSONDecoder().decode(T.self, from: data)
     }
 }

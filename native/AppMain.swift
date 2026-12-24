@@ -17,7 +17,19 @@ struct MainContentView: View {
             GeometryReader { geo in
                 let zoom = min(CGFloat(100 + store.zoomStep * 10) / 100, max(1, geo.size.width / 480))
                 let width = geo.size.width / zoom
-                detailView(width: max(0, width - 40))
+                Group {
+                    if store.profile == nil && !store.isConnecting {
+                        ContentUnavailableView {
+                            Label(store.zh ? "添加服务器" : "Add a server", systemImage: "server.rack")
+                        } description: {
+                            Text(store.connectionError ?? (store.zh ? "通过 SSH 连接 Linux 主机" : "Connect to a Linux host over SSH"))
+                        } actions: {
+                            Button(store.zh ? "打开设置" : "Open Settings") { store.openSettings?() }
+                        }
+                    } else {
+                        detailView(width: max(0, width - 40)).id(store.session)
+                    }
+                }
                     .frame(width: width, height: geo.size.height / zoom)
                     .scaleEffect(zoom, anchor: .topLeading)
             }
@@ -40,7 +52,7 @@ struct MainContentView: View {
                         Label(store.zh ? "刷新" : "Refresh", systemImage: "arrow.clockwise")
                     }
                 }
-                .disabled(store.isRefreshing)
+                .disabled(store.isRefreshing || store.profile == nil || store.isConnecting)
                 .help(store.zh ? "立即采样刷新 (⌘R)" : "Refresh telemetry now (⌘R)")
             }
         }
@@ -76,6 +88,27 @@ struct MainContentView: View {
     private var sidebar: some View {
         let zh = store.zh
         return VStack(spacing: 0) {
+            Menu {
+                ForEach(store.preferences.profiles) { server in
+                    Button {
+                        store.select(server.id)
+                    } label: {
+                        if server.id == store.profile?.id { Label(server.title, systemImage: "checkmark") }
+                        else { Text(server.title) }
+                    }
+                }
+                Divider()
+                Button(zh ? "管理服务器…" : "Manage Servers…") { store.openSettings?() }
+            } label: {
+                Label(store.profile?.title ?? (zh ? "服务器" : "Servers"), systemImage: "server.rack")
+                    .lineLimit(1)
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.visible).focusEffectDisabled()
+            .font(.system(size: 14, weight: .semibold)).padding(.horizontal, 16).padding(.top, 12)
+            Text(store.snapshot.map { "\($0.user)@\($0.hostname)" } ?? store.profile?.host ?? "—")
+                .font(.system(size: 12)).foregroundStyle(LFGN.label).lineLimit(1).truncationMode(.middle)
+                .frame(maxWidth: .infinity).padding(.vertical, 6).padding(.bottom, 5)
+            Divider()
             ScrollView {
                 VStack(spacing: 4) {
                     ForEach(SidebarSection.allCases) { section in
@@ -141,23 +174,15 @@ struct MainContentView: View {
     }
 
     private func sidebarFooter(zh: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let snap = store.snapshot {
-                HStack(spacing: 6) {
-                    Text(snap.hostname)
-                        .font(.system(size: 12).weight(.semibold))
-                        .lineLimit(1)
-                    Spacer()
-                    Text(snap.user)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-        }
-        .help(connectionInfo)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        HStack {
+            Text(store.state?.probeMs.map { "SSH \($0) ms" } ?? "SSH —")
+                .font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.label).help(connectionInfo)
+            Spacer()
+            Button { store.openSettings?() } label: {
+                Image(systemName: "gearshape").font(.system(size: 16)).frame(width: 28, height: 28)
+            }.buttonStyle(.plain).help(zh ? "设置 (⌘,)" : "Settings (⌘,)")
+                .accessibilityLabel(zh ? "设置" : "Settings")
+        }.padding(.horizontal, 14).padding(.vertical, 8)
     }
 
     @ViewBuilder
@@ -230,11 +255,11 @@ final class MenuReadingsView: NSView {
         row("cpu", zh ? "CPU 使用率" : "CPU usage", cpuVal)
         row("memorychip", zh ? "可用内存" : "Available RAM", Fmt.gib(snap.memory.freeGb))
         row(snap.disk.alert ? "exclamationmark.triangle.fill" : "internaldrive",
-            zh ? "磁盘剩余" : "Disk free", Fmt.gib(snap.disk.freeGb), warning: snap.disk.alert)
+            zh ? "磁盘剩余" : "Disk free", snap.disk.available == false ? "—" : Fmt.gib(snap.disk.freeGb), warning: snap.disk.alert)
         separator()
         let cards = snap.gpus ?? []
-        if cards.isEmpty {
-            row("square.grid.2x2", "GPU", zh ? "不可用" : "Unavailable")
+        if let issue = gpuIssue(snap.gpuStatus, zh) {
+            row("square.grid.2x2", "GPU", issue, warning: true)
         } else {
             for card in cards {
                 let usage = card.utilPct.map { String(format: "%.0f%%", $0) } ?? "—"
@@ -242,7 +267,7 @@ final class MenuReadingsView: NSView {
                 row("square.grid.2x2", "GPU \(card.index)", usage, detail: (zh ? "显存 " : "VRAM ") + vram)
             }
         }
-        separator()
+        if !cards.isEmpty || gpuIssue(snap.gpuStatus, zh) != nil { separator() }
         let count = snap.workflows?.count ?? 0
         row("point.3.connected.trianglepath.dotted", "Snakemake", zh ? "\(count) 个运行中" : "\(count) active")
         setFrameSize(NSSize(width: bounds.width, height: y + 2))
@@ -256,24 +281,17 @@ final class MenuReadingsView: NSView {
 @MainActor
 final class DesktopAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     let demoMode = CommandLine.arguments.contains("--demo")
-    var port: Int { demoMode ? 18756 : 8765 }
-    var baseURL: URL { URL(string: "http://127.0.0.1:\(port)/")! }
-
-    lazy var store = MonitorStore(baseURL: baseURL, demoMode: demoMode)
+    lazy var store = MonitorStore(demoMode: demoMode)
+    var settingsWindow: NSWindow?
+    private var lastNotice: [String: Date] = [:]
     var window: NSWindow!
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    let service = Process()
-    let resources = Bundle.main.resourceURL!
-    let project = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projects/lab-monitor")
-    var quitting = false
-
     func showWindow() {
         window.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        setupMainMenu()
         setupStatusBar()
         setupWindow()
         showWindow()
@@ -282,7 +300,11 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
             guard let window = self?.window, !(window.firstResponder is NSTextView) else { return }
             window.makeFirstResponder(nil)
         }
-        connectToService(attempt: 0)
+        store.openSettings = { [weak self] in self?.settings(servers: true) }
+        store.onPreferences = { [weak self] in self?.applyPreferences() }
+        store.onEvent = { [weak self] message in self?.notify(message) }
+        applyPreferences()
+        store.start()
     }
 
     @objc private func larger() { store.zoomStep = min(3, store.zoomStep + 1) }
@@ -300,7 +322,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
                     menu.addItem(.separator())
                 } else {
                     let item = menu.addItem(withTitle: label, action: action, keyEquivalent: key)
-                    if action == #selector(larger) || action == #selector(smaller) || action == #selector(actualSize) ||
+                    if action == #selector(settingsAction) || action == #selector(larger) || action == #selector(smaller) || action == #selector(actualSize) ||
                        action == #selector(refreshAction) ||
                        action == #selector(selectOverview) || action == #selector(selectWorkflows) ||
                        action == #selector(selectTrends) || action == #selector(selectUsers) ||
@@ -311,6 +333,8 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
             }
         }
         addMenu("Lab Monitor", [
+            (zh ? "设置…" : "Settings…", #selector(settingsAction), ","),
+            ("---", nil, ""),
             (zh ? "退出 Lab Monitor" : "Quit Lab Monitor", #selector(NSApplication.terminate(_:)), "q")
         ])
         addMenu(zh ? "编辑" : "Edit", [
@@ -415,96 +439,55 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
         statusItem.menu = menu
     }
 
-    // MARK: - Service Discovery & Launch
+    @objc private func settingsAction() { settings(servers: false) }
 
-    private func connectToService(attempt: Int) {
-        let req = URLRequest(url: baseURL.appendingPathComponent("api/identity"), timeoutInterval: 1)
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, error in
-            Task { @MainActor [weak self] in
-                guard let self, !self.quitting else { return }
-                if let data,
-                   let identity = try? JSONDecoder().decode(IdentityResponse.self, from: data),
-                   identity.app == "lab-monitor",
-                   identity.demo == self.demoMode,
-                   (identity.root == self.resources.path || identity.root == self.project.path) {
-                    if identity.root == self.resources.path {
-                        self.statusItem.isVisible = true
-                    }
-                    self.store.start()
-                    return
-                }
-                guard error != nil, attempt < 200 else {
-                    self.fail("Cannot verify Lab Monitor on port \(self.port).")
-                    return
-                }
-                if attempt == 0 {
-                    do { try self.startService() }
-                    catch { self.fail(error.localizedDescription); return }
-                }
-                try? await Task.sleep(for: .milliseconds(200))
-                self.connectToService(attempt: attempt + 1)
-            }
-        }.resume()
+    private func settings(servers: Bool) {
+        if let settingsWindow, settingsWindow.isVisible {
+            if servers { store.showServers = UUID() }
+            settingsWindow.makeKeyAndOrderFront(nil)
+        } else {
+            let root = SettingsView(store: store, servers: servers)
+            let panel = NSWindow(contentViewController: NSHostingController(rootView: root))
+            panel.styleMask = [.titled, .closable, .miniaturizable]
+            panel.isReleasedWhenClosed = false
+            panel.title = store.zh ? "设置" : "Settings"
+            panel.center()
+            settingsWindow = panel
+            panel.makeKeyAndOrderFront(nil)
+        }
+        NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
-    private func startService() throws {
-        let fm = FileManager.default
-        let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                 appropriateFor: nil, create: true).appendingPathComponent("Lab Monitor")
-        let folder = demoMode ? fm.temporaryDirectory.appendingPathComponent("LabMonitorDemo") : support
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        let legacy = project.appendingPathComponent("lab_monitor.db")
-        let db = !demoMode && fm.fileExists(atPath: legacy.path) ? legacy : folder.appendingPathComponent("lab_monitor.db")
-
-        let bundledService = Bundle.main.executableURL!
-            .deletingLastPathComponent()
-            .appendingPathComponent("monitor-service")
-        service.executableURL = bundledService
-        var environment = ProcessInfo.processInfo.environment
-        environment["LAB_MONITOR_LANGUAGE"] = store.zh ? "zh" : "en"
-        service.environment = environment
-        service.currentDirectoryURL = folder
-        service.arguments = ["--port", String(port), "--db", db.path] + (demoMode ? ["--demo"] : [])
-        service.terminationHandler = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, !self.quitting else { return }
-                self.fail("The local monitoring service stopped.")
-            }
+    private func applyPreferences() {
+        let prefs = store.preferences
+        NSApp.appearance = prefs.appearance == "system" ? nil :
+            NSAppearance(named: prefs.appearance == "dark" ? .darkAqua : .aqua)
+        setupMainMenu()
+        settingsWindow?.title = store.zh ? "设置" : "Settings"
+        statusItem.isVisible = prefs.menu
+        updateStatusMenu(store.state)
+        if prefs.notify && !demoMode {
+            let center = UNUserNotificationCenter.current()
+            center.delegate = self
+            center.requestAuthorization(options: [.alert]) { _, _ in }
         }
-        if !demoMode { routeNotifications() }
-        try service.run()
     }
 
-    private func routeNotifications() {
-        let center = UNUserNotificationCenter.current()
-        center.delegate = self
-        let pipe = Pipe()
-        service.standardOutput = pipe
-        DispatchQueue.global(qos: .utility).async {
-            var pending = Data()
-            let reader = pipe.fileHandleForReading
-            while true {
-                let chunk = reader.availableData
-                if chunk.isEmpty { return }
-                pending.append(chunk)
-                while let end = pending.firstIndex(of: 10) {
-                    let line = pending.prefix(upTo: end)
-                    pending.removeSubrange(...end)
-                    guard let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: String],
-                          let text = event["notification"] else { continue }
-                    let content = UNMutableNotificationContent()
-                    content.title = "Lab Monitor"
-                    content.body = text
-                    let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-                    center.requestAuthorization(options: [.alert]) { allowed, _ in
-                        if allowed { center.add(request) }
-                    }
-                }
-            }
-        }
-        center.requestAuthorization(options: [.alert]) { _, error in
-            if let error { NSLog("Notification authorization failed: %@", error.localizedDescription) }
-        }
+    private func notify(_ message: WorkerMessage) {
+        let prefs = store.preferences
+        guard let event = message.event, let profile = store.profile, !demoMode,
+              prefs.notify, prefs.events.contains(event) else { return }
+        let id = profile.id.uuidString + (message.key ?? event)
+        let now = Date()
+        lastNotice = lastNotice.filter { now.timeIntervalSince($0.value) < Double(prefs.cooldown) }
+        guard lastNotice[id] == nil else { return }
+        lastNotice[id] = now
+        let content = UNMutableNotificationContent()
+        content.title = "Lab Monitor · \(profile.title)"
+        let detail = message.detail ?? ""
+        let label = eventTitle(event, store.zh)
+        content.body = detail.isEmpty ? label : "\(label) · \(detail)" + (event == "disk" ? " GiB" : "")
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 
     nonisolated func userNotificationCenter(
@@ -526,25 +509,13 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
         }
     }
 
-    private func fail(_ reason: String) {
-        guard !quitting else { return }
-        quitting = true
-        let alert = NSAlert()
-        alert.messageText = "Lab Monitor"
-        alert.informativeText = reason
-        alert.runModal()
-        NSApplication.shared.terminate(nil)
-    }
-
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         showWindow()
         return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        quitting = true
         store.stop()
-        if service.isRunning { service.terminate() }
     }
 }
 
@@ -554,6 +525,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
 enum LabMonitorNativeApp {
     @MainActor
     static func main() {
+        signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         let delegate = DesktopAppDelegate()
