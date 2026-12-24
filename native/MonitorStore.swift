@@ -2,7 +2,7 @@ import AppKit
 import Observation
 
 // Each selection owns a pair of inherited pipes. There is no network listener.
-private struct StartWorker: Encodable {
+struct StartWorker: Encodable {
     let mode: String
     let profile: ServerProfile?
     let settings: Monitoring
@@ -10,19 +10,26 @@ private struct StartWorker: Encodable {
 }
 
 @MainActor
-private final class Worker {
+final class Worker {
+    enum Event { case message(WorkerMessage), decodeError, eof(Int32) }
+    private static var running: [ObjectIdentifier: Worker] = [:]
+    private var profileID: UUID?
+    private var closing = false
     let process = Process()
     private let input = Pipe()
     private let output = Pipe()
 
-    func launch(_ start: StartWorker, in folder: URL, receive: @escaping @MainActor (WorkerMessage?) -> Void) throws {
+    func launch(_ start: StartWorker, in folder: URL, receive: @escaping @MainActor (Event) -> Void) throws {
+        profileID = start.profile?.id
         process.executableURL = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("monitor-service")
         process.standardInput = input
         process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
         process.currentDirectoryURL = folder
         try process.run()
+        Self.running[ObjectIdentifier(self)] = self
         let reader = output.fileHandleForReading
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [self, process] in
             var pending = Data()
             let decoder = JSONDecoder()
             while true {
@@ -30,14 +37,23 @@ private final class Worker {
                 if chunk.isEmpty { break }
                 pending.append(chunk)
                 while let end = pending.firstIndex(of: 10) {
-                    let message = try? decoder.decode(WorkerMessage.self, from: pending.prefix(upTo: end))
+                    let event: Event
+                    do { event = .message(try decoder.decode(WorkerMessage.self, from: pending.prefix(upTo: end))) }
+                    catch { event = .decodeError }
                     pending.removeSubrange(...end)
-                    DispatchQueue.main.async { receive(message) }
+                    DispatchQueue.main.async { if !self.closing { receive(event) } }
                 }
             }
-            DispatchQueue.main.async { receive(nil) }
+            if !pending.isEmpty { DispatchQueue.main.async { if !self.closing { receive(.decodeError) } } }
+            DispatchQueue.main.async { self.close() }
+            process.waitUntilExit()
+            DispatchQueue.main.async {
+                Self.running[ObjectIdentifier(self)] = nil
+                receive(.eof(process.terminationStatus))
+            }
         }
-        try send(start)
+        do { try send(start) }
+        catch { close(); throw error }
     }
 
     func send<T: Encodable>(_ value: T) throws {
@@ -45,7 +61,24 @@ private final class Worker {
     }
 
     func close() {
+        guard !closing else { return }
+        closing = true
         try? input.fileHandleForWriting.close()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.75) { [process] in
+            if process.isRunning { process.terminate() }
+        }
+    }
+
+    // Also include workers retired by a recent profile change or test cancellation.
+    static func drain(profileID: UUID? = nil) -> Bool {
+        let pending = running.values.filter { profileID == nil || $0.profileID == profileID }
+        for worker in pending { worker.close() }
+        let deadline = ProcessInfo.processInfo.systemUptime + 1
+        while pending.contains(where: { $0.process.isRunning }) {
+            if ProcessInfo.processInfo.systemUptime >= deadline { return false }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return true
     }
 }
 
@@ -110,13 +143,13 @@ final class MonitorStore {
     private var config: URL { folder.appendingPathComponent("config.json") }
     private var loadFailed = false
 
-    init(demoMode: Bool) {
+    init(demoMode: Bool, dataDirectory: URL? = nil) {
         self.demoMode = demoMode
         let fm = FileManager.default
-        folder = demoMode ? fm.temporaryDirectory.appendingPathComponent("LabMonitorDemo") :
-            fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Lab Monitor")
+        folder = dataDirectory ?? (demoMode ? fm.temporaryDirectory.appendingPathComponent("LabMonitorDemo") :
+            fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Lab Monitor"))
         let original = fm.homeDirectoryForCurrentUser.appendingPathComponent("Projects/lab-monitor/lab_monitor.db")
-        source = fm.fileExists(atPath: original.path) ? original.path : folder.appendingPathComponent("lab_monitor.db").path
+        source = dataDirectory == nil && fm.fileExists(atPath: original.path) ? original.path : folder.appendingPathComponent("lab_monitor.db").path
         do {
             try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
@@ -143,10 +176,11 @@ final class MonitorStore {
         return connectionError != nil || state.error != nil || state.stale ||
             now.timeIntervalSince1970 - (state.received ?? snapshot.timestamp) > Double(2 * (state.intervalS ?? 60) + 15)
     }
-    enum LiveStatus { case online, stale, offline, connecting }
+    enum LiveStatus { case online, stale, offline, connecting, unconfigured }
     var liveStatus: LiveStatus {
         if isConnecting && state == nil { return .connecting }
         if state?.error != nil || connectionError != nil { return .offline }
+        if profile == nil { return .unconfigured }
         if isStale { return .stale }
         return state?.ok == true ? .online : .offline
     }
@@ -155,11 +189,14 @@ final class MonitorStore {
     var hasWorkflowError: Bool { snapshot?.workflows?.contains(where: { $0.status == "error" }) == true }
 
     func start() {
-        guard !loadFailed else { isConnecting = false; return }
+        guard !loadFailed else { isConnecting = false; onStateUpdated?(nil); return }
         clockTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
-                self?.now = Date()
+                guard let self else { return }
+                let before = self.liveStatus
+                self.now = Date()
+                if before != self.liveStatus { self.onStateUpdated?(self.state) }
             }
         }
         if !demoMode && !FileManager.default.fileExists(atPath: config.path) && FileManager.default.fileExists(atPath: source) {
@@ -175,13 +212,14 @@ final class MonitorStore {
         session = UUID()
         worker?.close()
         cancelTest()
+        _ = Worker.drain()
     }
 
     @discardableResult
     func save(_ next: Preferences) -> Bool {
         guard !loadFailed else { return false }
         let restart = preferences.active != next.active || preferences.monitoring != next.monitoring
-        if preferences.selected != next.selected && activeWorkflowCount > 0 {
+        if preferences.selected != next.selected && next.selected != nil && activeWorkflowCount > 0 {
             let alert = NSAlert()
             alert.messageText = zh ? "仅监控当前选中的服务器" : "Only the selected server is monitored"
             alert.informativeText = zh ? "切换后原服务器暂停采样和通知，远程任务继续运行。" : "Sampling and alerts pause on the current server. Remote jobs keep running."
@@ -190,11 +228,7 @@ final class MonitorStore {
             guard alert.runModal() == .alertFirstButtonReturn else { return false }
         }
         do {
-            if !demoMode {
-                let data = try JSONEncoder().encode(next)
-                try data.write(to: config, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
-            }
+            if !demoMode { try next.write(to: config) }
             preferences = next
             if !ranges.contains(selectedRange) { selectedRange = .hours24 }
             if restart { connect() }
@@ -213,7 +247,35 @@ final class MonitorStore {
         save(next)
     }
 
+    func remove(_ id: UUID, deleteHistory: Bool) -> Bool {
+        guard !demoMode else { return false }
+        cancelTest()
+        var next = preferences
+        next.removeProfile(id)
+        guard save(next) else { return false }
+        if deleteHistory {
+            let db = folder.appendingPathComponent("history/\(id.uuidString.lowercased()).db")
+            var removed = Worker.drain(profileID: id)
+            if removed {
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    let path = db.path + suffix
+                    guard FileManager.default.fileExists(atPath: path) else { continue }
+                    do { try FileManager.default.removeItem(atPath: path) }
+                    catch { removed = false; break }
+                }
+            }
+            if !removed {
+                let alert = NSAlert()
+                alert.messageText = zh ? "已移除配置，历史文件未完全删除" : "Profile removed. Some history files remain."
+                alert.informativeText = db.path
+                alert.runModal()
+            }
+        }
+        return true
+    }
+
     private func connect(inspect: Bool = false) {
+        cancelTest()
         session = UUID()
         let token = session
         worker?.close()
@@ -234,17 +296,40 @@ final class MonitorStore {
         worker = process
         let request = StartWorker(mode: inspect ? "inspect" : demoMode ? "demo" : "run",
                                   profile: profile, settings: preferences.monitoring, source: source)
+        var invalidLines = 0
         do {
-            try process.launch(request, in: folder) { [weak self] msg in
+            try process.launch(request, in: folder) { [weak self] event in
                 guard let self, token == self.session else { return }
-                if let legacy = msg?.legacy {
-                    var next = self.preferences
-                    next.profiles = [legacy]
-                    next.selected = legacy.id
-                    self.save(next)
-                } else if let msg {
-                    self.accept(msg)
-                } else {
+                switch event {
+                case .message(let msg):
+                    invalidLines = 0
+                    if let legacy = msg.legacy {
+                        var next = self.preferences
+                        next.profiles = [legacy]
+                        next.selected = legacy.id
+                        self.save(next)
+                    } else if let id = msg.migrated, id == self.profile?.id {
+                        var next = self.preferences
+                        if next.finishMigration(id) {
+                            do {
+                                try next.write(to: self.config)
+                                self.preferences = next
+                            } catch {
+                                self.connectionError = error.localizedDescription
+                                self.worker?.close()
+                            }
+                        }
+                    } else {
+                        self.accept(msg)
+                    }
+                case .decodeError:
+                    invalidLines += 1
+                    if invalidLines == 1 { NSLog("Lab Monitor: invalid worker message ignored") }
+                    if invalidLines >= 3 {
+                        self.connectionError = self.zh ? "采集数据格式错误，请刷新重试。" : "Invalid monitoring data. Refresh to retry."
+                        self.worker?.close()
+                    }
+                case .eof:
                     self.connectionError = self.connectionError ?? (self.zh ? "采集服务已停止" : "Monitoring service stopped")
                     self.isConnecting = false
                     self.isRefreshing = false
@@ -258,6 +343,7 @@ final class MonitorStore {
             connectionError = error.localizedDescription
             isConnecting = false
             worker = nil
+            onStateUpdated?(nil)
         }
     }
 
@@ -317,16 +403,26 @@ final class MonitorStore {
         tester = candidate
         testing = true
         do {
-            try candidate.launch(StartWorker(mode: "test", profile: draft, settings: preferences.monitoring, source: ""),
-                                 in: folder) { [weak self, weak candidate] msg in
+            var copy = preferences
+            let profile = copy.saveProfile(draft)
+            try candidate.launch(StartWorker(mode: "test", profile: profile, settings: preferences.monitoring, source: ""),
+                                 in: folder) { [weak self, weak candidate] event in
                 guard let self, let candidate, self.tester === candidate else { return }
+                switch event {
+                case .decodeError: return
+                case .message(let msg):
+                    guard msg.state != nil || msg.fatal != nil else { return }
+                    self.testState = msg.state
+                    self.testError = msg.fatal
+                case .eof:
+                    self.testError = self.zh ? "连接测试已中断" : "Test interrupted"
+                }
                 self.testing = false
-                self.testState = msg?.state
-                self.testError = msg?.fatal ?? msg?.state?.issue(self.zh)
-                if msg == nil { self.testError = "Test interrupted" }
+                candidate.close()
                 self.tester = nil
             }
         } catch {
+            tester = nil
             testing = false
             testError = error.localizedDescription
         }

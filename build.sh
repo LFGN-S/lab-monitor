@@ -9,6 +9,11 @@ app="${1:-Lab Monitor.app}"
 mkdir -p "$(dirname "$app")"
 target="$tmp/Lab Monitor.app/Contents"
 mkdir -p "$target/MacOS" "$target/Resources" "$tmp/Logo.iconset"
+"${PYTHON:-python3}" -B test_monitor.py
+mkdir "$tmp/tests"
+swiftc -parse-as-library -module-cache-path "$tmp/modules" native/Models.swift native/MonitorStore.swift \
+    test_native.swift -o "$tmp/tests/test-native"
+"$tmp/tests/test-native"
 cp native/Info.plist "$target/"
 export PYINSTALLER_CONFIG_DIR="$tmp/cache"
 "${PYTHON:-python3}" -m PyInstaller --onefile --log-level WARN --name monitor-service \

@@ -12,7 +12,7 @@ struct StorageView: View {
 
                 if let disk = store.snapshot?.disk {
                     if disk.available == false {
-                        NativeCard { Text(zh ? "磁盘读数不可用" : "Storage reading unavailable").foregroundStyle(LFGN.danger) }
+                        NativeCard { Text(disk.unavailable(zh)).foregroundStyle(LFGN.danger) }
                     } else { volumeOverviewCard(disk, zh: zh) }
                 }
 

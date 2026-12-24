@@ -8,6 +8,8 @@ import math
 import os
 import random
 import re
+import select
+import signal
 import sqlite3
 import shlex
 import sys
@@ -16,6 +18,7 @@ import threading
 import tempfile
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +64,7 @@ echo "===DF==="
 if command -v timeout >/dev/null; then
   timeout -k 1 3 df -B1 -P -- "$MOUNT_POINT" 2>/dev/null | tail -n 1
 fi
+echo "===IDENTITY_END==="
 echo "===GPU==="
 gpu_status=absent
 if command -v nvidia-smi >/dev/null; then
@@ -133,8 +137,6 @@ for pid in $(ps -ww -u "$ME" -o pid=,args= | awk '$2 ~ /(^|\/)snakemake$/ || ($2
   fi
 done
 echo "===FINAL==="
-__FINAL_LOGS__
-echo "===END==="
 """
 
 REMOTE_DISK_SCAN_TEMPLATE = r"""
@@ -315,7 +317,7 @@ def parse_probe_output(
     sections: dict[str, list[str]] = {}
     current: str | None = None
     for line in raw.splitlines():
-        if line in ("===META===", "===LOADAVG===", "===MEMINFO===", "===CPUSTAT===", "===DF===", "===GPU===", "===GPU_APPS===", "===GPU_STATUS===", "===PS===", "===PROC_TICKS===", "===SNAKEMAKE===", "===FINAL===", "===END==="):
+        if line in ("===META===", "===LOADAVG===", "===MEMINFO===", "===CPUSTAT===", "===DF===", "===IDENTITY_END===", "===GPU===", "===GPU_APPS===", "===GPU_STATUS===", "===PS===", "===PROC_TICKS===", "===SNAKEMAKE===", "===FINAL===", "===END==="):
             current = line.strip("=")
             sections[current] = []
         elif current is not None:
@@ -408,6 +410,8 @@ def parse_probe_output(
             }
 
     disk["available"] = disk["total_gb"] > 0
+    if not disk["available"] and "tools" in meta and "timeout" not in meta["tools"].split():
+        disk["issue"] = "missingTimeout"
     disk["threshold"] = threshold
     curr_ticks: dict[int, tuple[int, float, str]] = {}
     for line in sections.get("PROC_TICKS", []):
@@ -932,24 +936,23 @@ def migrate(source: Path, target: Path):
     """Copy a WAL-consistent snapshot, verify it, then publish it atomically."""
     if target.exists():
         return
-    tmp = target.with_suffix(".migrating")
-    src = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)
-    dst = sqlite3.connect(tmp)
-    try:
-        src.backup(dst)
-        if dst.execute("PRAGMA integrity_check").fetchone() != ("ok",):
-            raise ValueError("Legacy database integrity check failed")
-        before = dst.execute("SELECT count(*) FROM samples").fetchone()[0]
-        dst.execute("PRAGMA journal_mode=DELETE")
-    finally:
-        dst.close()
-        src.close()
-    if HistoryStore(tmp).count() != before:
-        raise ValueError("History verification failed")
-    with sqlite3.connect(tmp) as check:
-        check.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    check.close()
-    os.replace(tmp, target)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".migrating-") as staging:
+        tmp = Path(staging) / target.name
+        with closing(read_only(source)) as src, closing(sqlite3.connect(tmp)) as dst:
+            src.backup(dst)
+            before = dst.execute("SELECT count(*) FROM samples").fetchone()[0]
+        if HistoryStore(tmp).count() != before:
+            raise ValueError("History verification failed")
+        with closing(sqlite3.connect(tmp)) as check:
+            if (check.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",)
+                    or check.execute("PRAGMA integrity_check").fetchone() != ("ok",)):
+                raise ValueError("Legacy database integrity check failed")
+        # Atomic publication without replacing a database another worker already created.
+        os.link(tmp, target)
+
+
+def read_only(path):
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
 
 
 def ssh_command(profile, socket=None):
@@ -959,7 +962,7 @@ def ssh_command(profile, socket=None):
     for key in ("login", "user"):
         if profile.get(key) and not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", profile[key]):
             raise ValueError("Invalid username")
-    if profile.get("home") and os.path.normpath(profile["home"]).strip("/") == "":
+    if profile.get("home") and (".." in Path(profile["home"]).parts or not os.path.normpath(profile["home"]).strip("/")):
         raise ValueError("Choose a personal directory")
     for key in ("home", "mount", "key"):
         path = profile.get(key, "")
@@ -982,7 +985,7 @@ def ssh_command(profile, socket=None):
         if not Path(profile["key"]).is_file():
             raise ValueError("Private key file unavailable")
         args += ["-oIdentitiesOnly=yes", "-i", profile["key"]]
-    return args + [host]
+    return args + ["--", host]
 
 
 def failure(stderr, profile):
@@ -993,10 +996,16 @@ def failure(stderr, profile):
         return "changed"
     if "host key verification failed" in error:
         return "unknownHost"
+    if "unprotected private key file" in error or "bad permissions" in error or "are too open" in error:
+        return "keyPermissions"
     if "permission denied" in error or "authentication failed" in error or "load key" in error:
         return "key" if profile.get("key") else "auth"
     if "timed out" in error:
         return "timeout"
+    if "could not resolve hostname" in error:
+        return "dns"
+    if "connection refused" in error:
+        return "refused"
     return "network"
 
 
@@ -1055,14 +1064,59 @@ class LabMonitorService:
         self._recent = runs.get("recent", [])
         self._failures = 0
         self._low = self.store.load("low") or False
-        self.threshold = self.profile.get("threshold", 0) or self.store.load("threshold") or 0
+        self.threshold = self.profile.get("threshold", 0)
+        self.identity = self.store.load("identity") or {}
         if self.demo:
             self._seed_demo_history()
 
     def _ssh_base_cmd(self) -> list[str]:
         return ssh_command(self.profile, self.socket)
 
-    def _run_ssh(self, script, timeout):
+    def _exchange(self, child, script, timeout, scan):
+        # Keep previous log paths out of the initial request. Bash can continue
+        # collecting GPU and process data while we check this channel's header.
+        suffix = 'echo "===END==="\n'
+        if not scan and (not self._active or not self.identity):
+            return child.communicate(script + suffix, timeout=timeout)
+        deadline = time.monotonic() + timeout
+        prelude = ('echo "===META==="\necho "hostname=$(hostname -s 2>/dev/null || hostname)"\n'
+                   'echo "whoami=$(whoami)"\necho "===IDENTITY_END==="\n') if scan else script
+        streams = {child.stdout: bytearray(), child.stderr: bytearray()}
+        header, errors = streams.values()
+        try:
+            child.stdin.write(prelude)
+            child.stdin.flush()
+        except BrokenPipeError:
+            return child.communicate(timeout=timeout)
+        while child.stdout in streams and b"\n===IDENTITY_END===\n" not in header:
+            ready = select.select(list(streams), [], [], max(0, deadline - time.monotonic()))[0]
+            if not ready:
+                raise subprocess.TimeoutExpired("ssh", timeout)
+            for stream in ready:
+                chunk = os.read(stream.fileno(), 8192)
+                if chunk:
+                    streams[stream].extend(chunk)
+                else:
+                    del streams[stream]
+        first = header.decode(errors="replace")
+        meta = first.partition("===META===\n")[2].split("===", 1)[0]
+        fields = dict(line.split("=", 1) for line in meta.splitlines() if "=" in line)
+        expected = self.identity
+        matches = ("\n===IDENTITY_END===\n" in first and bool(expected.get("hostname") and expected.get("login"))
+                   and fields.get("hostname") == expected["hostname"]
+                   and fields.get("whoami") == expected["login"]
+                   and (self.target_user or fields.get("whoami")) == expected.get("user"))
+        if not scan and "mount" in expected:
+            df = first.partition("===DF===\n")[2].partition("===IDENTITY_END===\n")[0].split()
+            matches = matches and " ".join(df[5:]) == expected["mount"]
+        if scan:
+            rest = script if matches else 'echo "Server identity not verified" >&2; exit 1\n'
+        else:
+            rest = (self._final_checks() + "\n" if matches else "") + suffix
+        out, err = child.communicate(rest, timeout=max(0, deadline - time.monotonic()))
+        return ("" if scan else first) + out, errors.decode(errors="replace") + err
+
+    def _run_ssh(self, script, timeout, *, scan=False):
         # Keep handles to local clients so a server switch cancels an in-flight scan.
         command = self._ssh_base_cmd() + ["bash", "-s"]
         with self._lock:
@@ -1073,11 +1127,12 @@ class LabMonitorService:
                                      env=dict(os.environ, LC_ALL="C"))
             self._children.add(child)
         try:
-            stdout, stderr = child.communicate(script, timeout=timeout)
+            stdout, stderr = self._exchange(child, script, timeout, scan)
             return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
-        except subprocess.TimeoutExpired:
+        except Exception:
             child.kill()
-            child.communicate()
+            with child:
+                child.wait()
             raise
         finally:
             with self._lock:
@@ -1305,17 +1360,15 @@ class LabMonitorService:
 
     def _accept(self, snap):
         ident = {k: snap[k] for k in ("hostname", "login", "user")}
-        previous = self.store.load("identity") or {}
+        previous = self.identity
         if snap["disk"]["available"]:
             ident["mount"] = snap["disk"]["mount"]
-        if any(k in previous and previous[k] != v for k, v in ident.items()):
+        if not ident["login"] or not ident["hostname"] or any(k in previous and previous[k] != v for k, v in ident.items()):
             self.error_kind = "identity"
             raise ValueError("Host, login or volume changed. Save as a new profile.")
         if not self.testing:
-            self.store.save({**previous, **ident}, "identity")
-        if not self.threshold and snap["disk"]["available"]:
-            self.threshold = snap["disk"]["threshold"]
-            self.store.save(self.threshold, "threshold")
+            self.identity = {**previous, **ident}
+            self.store.save(self.identity, "identity")
         self.home_dir = snap.get("home") or self.profile.get("home", "")
         if not self.home_dir:
             self._scan_error = "Home directory unavailable"
@@ -1335,9 +1388,9 @@ class LabMonitorService:
                 return self.get_state()
 
             variables = {"TARGET_USER": self.target_user, "MOUNT_POINT": self.mount_point,
-                         "HOME_DIR": self.profile.get("home", self.home_dir), "FINAL_LOGS": self._final_checks()}
-            script = re.sub(r"__(TARGET_USER|MOUNT_POINT|HOME_DIR|FINAL_LOGS)__",
-                            lambda m: variables[m[1]] if m[1] == "FINAL_LOGS" else shlex.quote(variables[m[1]]),
+                         "HOME_DIR": self.profile.get("home", self.home_dir)}
+            script = re.sub(r"__(TARGET_USER|MOUNT_POINT|HOME_DIR)__",
+                            lambda m: shlex.quote(variables[m[1]]),
                             REMOTE_PROBE_TEMPLATE)
             self.error_kind = None
             try:
@@ -1381,7 +1434,7 @@ class LabMonitorService:
                     self._last_probe_ms = probe_ms
             if self._last_error:
                 self._failures += 1
-                self.paused = self.error_kind in ("changed", "unknownHost", "auth", "key", "identity")
+                self.paused = self.error_kind in ("changed", "unknownHost", "auth", "key", "keyPermissions", "identity")
                 self.retry = None if self.paused else max(self.interval_s, (0, 0, 120, 300, 900)[min(self._failures, 4)])
                 if self._failures == 2 or self.paused and self._failures == 1:
                     self._notify("offline")
@@ -1399,7 +1452,9 @@ class LabMonitorService:
             return self.get_state()
 
     def scan_home_disk(self) -> dict[str, Any]:
-        if not self.demo and (not self.home_dir.startswith("/") or self.home_dir.rstrip("/") == "" or self.paused):
+        if not self.demo and (not self._latest_snapshot or not self.home_dir.startswith("/")
+                              or ".." in Path(self.home_dir).parts or not os.path.normpath(self.home_dir).strip("/")
+                              or self.paused):
             self._scan_error = "Personal directory unavailable"
             return {"ok": False, "error": self._scan_error}
         if not self._disk_lock.acquire(blocking=False):
@@ -1429,7 +1484,7 @@ class LabMonitorService:
                     return data
 
                 script = REMOTE_DISK_SCAN_TEMPLATE.replace("__HOME_DIR__", shlex.quote(self.home_dir))
-                res = self._run_ssh(script, 300)
+                res = self._run_ssh(script, 300, scan=True)
                 if res.returncode != 0:
                     err = (res.stderr or f"SSH exited with code {res.returncode}").strip()
                     raise RuntimeError(err)
@@ -1515,7 +1570,12 @@ class LabMonitorService:
                 self._wake.clear()
                 start = time.monotonic()
                 state = self.poll_once()
+                # A refresh received during this probe is satisfied by its reply.
+                self._wake.clear()
                 if self._stop_event.is_set():
+                    return
+                if self.testing:
+                    self.emit(state=state)
                     return
                 self.emit(state=state, sampled=True)
                 if state["ok"]:
@@ -1525,6 +1585,8 @@ class LabMonitorService:
                         history(self.range_hours)
                 delay = self.retry or self.interval_s
                 self._wake.wait(None if self.paused else max(1, delay - (time.monotonic() - start)))
+                if self._wake.is_set():
+                    self._stop_event.wait(max(0, start + 1 - time.monotonic()))
 
         def scan():
             due = (self._last_disk_scan or {}).get("scanned_at", 0) + self.disk_scan_interval_s
@@ -1540,31 +1602,46 @@ class LabMonitorService:
                     if not self._stop_event.is_set():
                         self.emit(state=self.get_state(), scanned=True)
 
-        threads = [threading.Thread(target=task, daemon=True) for task in (poll, scan)]
-        for thread in threads:
-            thread.start()
-        for line in requests:
-            command = json.loads(line)
-            if command == "refresh":
-                self._wake.set()
-            elif command == "scan":
-                self._manual = True
-                self._scan.set()
-            elif type(command) is int and command in (0, 6, 24, 72, 168):
-                self.range_hours = min(command, self.store.retention // 3600)
-                history(self.range_hours)
-        self._stop_event.set()
-        with self._lock:
-            for child in self._children:
+        tasks = (poll,) if self.testing else (poll, scan)
+        threads = [threading.Thread(target=task, daemon=True) for task in tasks]
+        try:
+            for thread in threads:
+                thread.start()
+            if self.testing:
+                # A test expects no more commands. EOF cancels its in-flight SSH.
+                while threads[0].is_alive() and not select.select([requests], [], [], 0.05)[0]:
+                    pass
+                return
+            for line in requests:
+                command = json.loads(line)
+                if command == "refresh":
+                    self._wake.set()
+                elif command == "scan":
+                    self._manual = True
+                    self._scan.set()
+                elif type(command) is int and command in (0, 6, 24, 72, 168):
+                    self.range_hours = min(command, self.store.retention // 3600)
+                    history(self.range_hours)
+        finally:
+            self._stop_event.set()
+            self._wake.set()
+            self._scan.set()
+            with self._lock:
+                children = list(self._children)
+            for child in children:
                 child.terminate()
-        self._wake.set()
-        self._scan.set()
-        for thread in threads:
-            thread.join(timeout=2)
+            for child in children:
+                try:
+                    child.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(timeout=0.3)
 
 
 def legacy_profile(source):
-    with sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True) as db:
+    with closing(read_only(source)) as db:
         keys = db.execute("SELECT key FROM kv_cache WHERE key LIKE 'runs:%'").fetchall()
         if len(keys) != 1:
             raise ValueError("Legacy history has no unique connection. Original data retained.")
@@ -1573,6 +1650,19 @@ def legacy_profile(source):
         home = json.loads(scan[0]).get("path", "") if scan else ""
     return dict(id=str(uuid.uuid4()), name=host, host=host, user=user, login="", port="",
                 home=home, mount="/home", key="", threshold=500, legacy=True)
+
+
+def session_directory():
+    # Leave room for OpenSSH's temporary socket suffix inside macOS sun_path.
+    base = tempfile.gettempdir()
+    if len(os.fsencode(os.path.join(base, "lm-12345678/m.XXXXXXXXXXXX"))) >= 104:
+        base = "/tmp"
+    return tempfile.TemporaryDirectory(prefix="lm-", dir=base)
+
+
+def terminate(signum, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise SystemExit(0)
 
 
 def main():
@@ -1602,27 +1692,35 @@ def main():
         key = str(uuid.UUID(profile["id"]))
         if not demo:
             ssh_command(profile)
-        with tempfile.TemporaryDirectory(prefix="lm-", dir="/tmp") as folder:
+        with session_directory() as folder:
             socket = None if testing or demo else Path(folder) / "m"
             root = Path(folder) if testing or demo else Path("history")
             root.mkdir(mode=0o700, exist_ok=True)
             path = root / (key + ".db")
-            if profile.get("legacy") and not testing and not demo and not path.exists():
+            importing = profile.get("legacy") and not testing and not demo
+            if importing:
                 migrate(Path(request["source"]), path)
             service = LabMonitorService(profile["host"], profile["user"], profile["mount"],
                                         profile["home"], settings["interval"], path,
                                         settings["scan"], demo, profile=profile, socket=socket,
                                         days=settings["days"], emit=emit, testing=testing)
+            if importing:
+                emit(migrated=key)
+            if testing:
+                saved = Path("history") / path.name
+                if saved.is_file():
+                    with closing(read_only(saved)) as db:
+                        row = db.execute("SELECT value FROM kv_cache WHERE key='identity'").fetchone()
+                        if row:
+                            service.identity = json.loads(row[0])
             try:
-                if testing:
-                    emit(state=service.poll_once())
-                else:
-                    service.run(sys.stdin)
+                service.run(sys.stdin)
             finally:
                 if socket and socket.exists():
                     try:
-                        subprocess.run(["/usr/bin/ssh", "-S", str(socket), "-O", "exit", profile["host"]],
-                                       capture_output=True, stdin=subprocess.DEVNULL, timeout=2)
+                        subprocess.run(["/usr/bin/ssh", "-F", "/dev/null", "-S", str(socket),
+                                        "-O", "exit", "--", profile["host"]],
+                                       capture_output=True, stdin=subprocess.DEVNULL, timeout=0.75)
                     except (OSError, subprocess.TimeoutExpired):
                         pass
     except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as exc:
@@ -1630,4 +1728,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     main()

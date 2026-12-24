@@ -18,17 +18,19 @@ struct SettingsView: View {
     @State private var privateKey: Bool
     @State private var timing: Monitoring
     @State private var aliases: [String] = []
+    @State private var customThreshold: Int
     private var zh: Bool { store.zh }
     private var saved: ServerProfile? { store.preferences.profiles.first { $0.id == draft.id } }
     private var newScope: Bool { saved.map { $0.scope != draft.scope } ?? false }
 
     init(store: MonitorStore, servers: Bool) {
         self.store = store
-        let profile = store.profile ?? ServerProfile()
+        let profile = store.profile ?? store.preferences.profiles.first ?? ServerProfile()
         _draft = State(initialValue: profile)
         _privateKey = State(initialValue: !profile.key.isEmpty)
         _tab = State(initialValue: servers || store.profile == nil ? 1 : 0)
         _timing = State(initialValue: store.preferences.monitoring)
+        _customThreshold = State(initialValue: profile.threshold > 0 ? profile.threshold : 500)
     }
 
     private func preference<T>(_ key: WritableKeyPath<Preferences,T>) -> Binding<T> {
@@ -59,28 +61,18 @@ struct SettingsView: View {
                 }
             }
         }
-        .frame(width: 760, height: 570)
+        .frame(width: 760, height: 596)
         .background(LFGN.paper)
         .tint(LFGN.series)
         .onChange(of: draft) { store.cancelTest() }
+        .onChange(of: tab) { store.cancelTest() }
         .onDisappear { store.cancelTest() }
         .onChange(of: store.showServers) { tab = 1 }
-        .task {
-            guard !store.demoMode else { return }
+        .task(id: tab) {
+            guard tab == 1, !store.demoMode else { return }
             // Discover only explicit aliases. OpenSSH evaluates the user's configuration.
             let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config")
-            if let text = try? String(contentsOf: file, encoding: .utf8) {
-                var names = Set<String>()
-                for line in text.components(separatedBy: .newlines) {
-                    let parts = line.prefix { $0 != "#" }.split { $0.isWhitespace || $0 == "=" }
-                    guard parts.first?.lowercased() == "host" else { continue }
-                    for item in parts.dropFirst() {
-                        let host = String(item).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-                        if ServerProfile(host: host).valid { names.insert(host) }
-                    }
-                }
-                aliases = names.sorted()
-            }
+            aliases = ServerProfile.aliases(in: (try? String(contentsOf: file, encoding: .utf8)) ?? "")
         }
     }
 
@@ -182,6 +174,7 @@ struct SettingsView: View {
         store.cancelTest()
         draft = profile
         privateKey = !profile.key.isEmpty
+        customThreshold = profile.threshold > 0 ? profile.threshold : 500
     }
 
     private var profileList: some View {
@@ -219,34 +212,32 @@ struct SettingsView: View {
     }
 
     private func remove() {
+        guard let saved else { return }
         let alert = NSAlert()
-        alert.messageText = zh ? "移除此配置并保留历史？" : "Remove this profile and keep its history?"
-        alert.addButton(withTitle: zh ? "移除" : "Remove")
+        alert.messageText = zh ? "移除“\(saved.title)”？" : "Remove “\(saved.title)”?"
+        let active = saved.id == store.profile?.id
+        let warning = active ? (zh ? "监控和通知将暂停，远程任务继续运行。\n" : "Monitoring and alerts will stop. Remote jobs keep running.\n") : ""
+        alert.informativeText = warning + (zh ? "保留的历史仅存于本机，不会自动关联新配置。" : "Kept history stays on this Mac and will not be linked to new profiles.")
+        alert.addButton(withTitle: zh ? "移除并保留历史" : "Remove and Keep History")
         alert.addButton(withTitle: zh ? "取消" : "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        var next = store.preferences
-        next.profiles.removeAll { $0.id == draft.id }
-        if next.selected == draft.id { next.selected = next.profiles.first?.id }
-        if store.save(next) { edit(next.active ?? ServerProfile()) }
+        alert.addButton(withTitle: zh ? "移除并删除历史" : "Remove and Delete History").hasDestructiveAction = true
+        let result = alert.runModal()
+        guard result == .alertFirstButtonReturn || result == .alertThirdButtonReturn else { return }
+        if store.remove(saved.id, deleteHistory: result == .alertThirdButtonReturn) {
+            edit(store.profile ?? store.preferences.profiles.first ?? ServerProfile())
+        }
     }
 
-    private func persist() {
+    private func persist(asNew: Bool = false) {
         var next = store.preferences
-        var item = draft
-        if newScope {
-            item.id = UUID()
-            item.legacy = false
-            if saved?.title == item.title { item.name = item.title + " (2)" }
-        }
-        if let index = next.profiles.firstIndex(where: { $0.id == item.id }) {
-            next.profiles[index] = item
-        } else {
-            next.profiles.append(item)
-            next.selected = item.id
-        }
+        let item = next.saveProfile(draft, asNew: asNew)
         if store.save(next) { edit(item) }
     }
 
+    private var response: MonitorState? {
+        store.testState ?? (draft.id == store.profile?.id && draft.key == store.profile?.key && !newScope ? store.state : nil)
+    }
+    private var conflict: Bool { response?.errorKind == "identity" && saved != nil && !newScope }
     private var ready: Bool { draft.valid && (!privateKey || !draft.key.isEmpty) && !store.demoMode }
     private var serverEditor: some View {
         VStack(spacing: 0) {
@@ -258,9 +249,18 @@ struct SettingsView: View {
                         row(zh ? "主目录" : "Home directory") { TextField(zh ? "自动" : "Automatic", text: $draft.home) }
                         row(zh ? "磁盘路径" : "Storage path") { TextField(zh ? "主目录所在磁盘" : "Home volume", text: $draft.mount) }
                         row(zh ? "低空间提醒" : "Low disk alert") {
-                            TextField("", value: $draft.threshold, format: .number.grouping(.never))
-                                .frame(width: 84).multilineTextAlignment(.trailing)
-                            Text(zh ? "GiB · 0 自动" : "GiB · 0 auto").foregroundStyle(LFGN.label)
+                            Picker("", selection: Binding(get: { draft.threshold != 0 }, set: { custom in
+                                if draft.threshold > 0 { customThreshold = draft.threshold }
+                                draft.threshold = custom ? customThreshold : 0
+                            })) {
+                                Text(zh ? "自动" : "Automatic").tag(false)
+                                Text(zh ? "自定义" : "Custom").tag(true)
+                            }.frame(width: 132)
+                            if draft.threshold != 0 {
+                                TextField("", value: $draft.threshold, format: .number.grouping(.never))
+                                    .frame(width: 76).multilineTextAlignment(.trailing)
+                                Text("GiB").foregroundStyle(LFGN.label)
+                            }
                         }
                     }
                     if let snap = store.testState?.snapshot ?? (draft == store.profile ? store.snapshot : nil) {
@@ -276,12 +276,17 @@ struct SettingsView: View {
                         .disabled(!ready || store.testing)
                     if store.testing { ProgressView().controlSize(.small) }
                     Spacer()
-                    if saved != nil && draft == saved && draft.id != store.profile?.id {
+                    if saved != nil && draft == saved && draft.id != store.profile?.id && !conflict {
                         Button(zh ? "切换到此服务器" : "Use Server") { store.select(draft.id) }
                     }
-                    Button(newScope ? (zh ? "另存为新服务器" : "Save as New Server") : (zh ? "保存" : "Save")) {
-                        persist()
-                    }.buttonStyle(.borderedProminent).disabled(!ready || store.testing || saved == draft)
+                    if conflict {
+                        Button(zh ? "另存为新服务器" : "Save as New Server") { persist(asNew: true) }
+                            .buttonStyle(.borderedProminent).disabled(!ready || store.testing)
+                    } else {
+                        Button(newScope ? (zh ? "另存为新服务器" : "Save as New Server") : (zh ? "保存" : "Save")) {
+                            persist()
+                        }.buttonStyle(.borderedProminent).disabled(!ready || store.testing || saved == draft)
+                    }
                 }
             }.padding(16).background(LFGN.surface)
         }
@@ -305,7 +310,7 @@ struct SettingsView: View {
             }
             row(zh ? "认证方式" : "Authentication") {
                 MonitorPicker(selection: $privateKey, options: [(false,"System SSH"), (true,zh ? "私钥" : "Private Key")])
-                    .onChange(of: privateKey) { if !privateKey { draft.key = "" } }
+                    .onChange(of: privateKey) { store.cancelTest(); if !privateKey { draft.key = "" } }
             }
             if privateKey {
                 row(zh ? "私钥文件" : "Key file") {
@@ -333,7 +338,7 @@ struct SettingsView: View {
             }
             row(zh ? "主目录" : "Home") { Text(snap.home ?? "—") }
             row(zh ? "存储" : "Storage") {
-                Text(snap.disk.available == false ? "—" : "\(snap.disk.mount) · \(Fmt.gib(snap.disk.totalGb))")
+                Text(snap.disk.available == false ? snap.disk.unavailable(zh) : "\(snap.disk.mount) · \(Fmt.gib(snap.disk.totalGb))")
             }
             if let threshold = snap.disk.threshold, threshold > 0 {
                 row(zh ? "提醒阈值" : "Alert threshold") { Text("\(Fmt.cores(threshold)) GiB") }
@@ -343,13 +348,10 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var result: some View {
-        let response = store.testState ?? (draft == store.profile ? store.state : nil)
         if let error = store.testError ?? response?.issue(zh) ?? (draft == store.profile ? store.connectionError : nil) {
             Text(error).foregroundStyle(LFGN.danger).lineLimit(3).textSelection(.enabled)
-            if response?.errorKind == "unknownHost" || response?.errorKind == "key" {
+            if let cmd = draft.terminalCommand(for: response?.errorKind), store.testError == nil {
                 Button(zh ? "复制终端命令" : "Copy Terminal Command") {
-                    let cmd = response?.errorKind == "key" ?
-                        "ssh-add --apple-use-keychain " + ServerProfile.quoted(draft.key) : draft.verifyCommand
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(cmd, forType: .string)
                 }
@@ -358,7 +360,7 @@ struct SettingsView: View {
             Label("\(snap.user)@\(snap.hostname) · \(snap.cpu.totalCores) CPU · \(Fmt.gib(snap.memory.totalGb))",
                   systemImage: "checkmark.circle").foregroundStyle(LFGN.online)
         } else if newScope {
-            Text(zh ? "保留原配置和历史，另存后切换到新服务器。" : "Original profile and history will be kept. Saving switches servers.")
+            Text(zh ? "保留原配置和历史，保存后可手动切换。" : "The original profile and history stay intact. Switch when ready.")
                 .foregroundStyle(LFGN.secondary)
         } else if !draft.host.isEmpty && !ready && !store.demoMode {
             Text(zh ? "请检查主机、端口、账号和绝对路径。" : "Check host, port, login and absolute paths.").foregroundStyle(LFGN.danger)

@@ -115,6 +115,7 @@ struct MemoryMetrics: Decodable {
 
 struct DiskMetrics: Decodable {
     let available: Bool?
+    let issue: String?
     let threshold: Double?
     let mount: String
     let totalGb: Double
@@ -126,12 +127,19 @@ struct DiskMetrics: Decodable {
     let changes: [String: Double?]?
 
     enum CodingKeys: String, CodingKey {
-        case mount, alert, changes, available, threshold
+        case mount, alert, changes, available, issue, threshold
         case totalGb = "total_gb"
         case usedGb = "used_gb"
         case freeGb = "free_gb"
         case usedPct = "used_pct"
         case freePct = "free_pct"
+    }
+
+    func unavailable(_ zh: Bool) -> String {
+        if issue == "missingTimeout" {
+            return zh ? "缺少 timeout，已跳过磁盘采样" : "Disk sampling requires timeout"
+        }
+        return zh ? "磁盘读数不可用" : "Storage reading unavailable"
     }
 }
 
@@ -580,11 +588,12 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     var title: String { name.isEmpty ? host : name }
     var scope: [String] { [host.lowercased(), port, login, user, mount, home] }
     var valid: Bool {
-        host.wholeMatch(of: #/[A-Za-z0-9_:][A-Za-z0-9_.:\-]*/#) != nil &&
+        let parts = home.split(separator: "/")
+        return host.wholeMatch(of: #/[A-Za-z0-9_:][A-Za-z0-9_.:\-]*/#) != nil &&
         (port.isEmpty || (1...65535).contains(Int(port) ?? 0)) &&
         [login,user].allSatisfy { $0.isEmpty || $0.wholeMatch(of: #/[A-Za-z0-9_][a-zA-Z0-9_.@\-]*/#) != nil } &&
-        [key,home,mount].allSatisfy { $0.isEmpty || ($0.hasPrefix("/") && !$0.contains("\n")) } &&
-        threshold >= 0 && home != "/"
+        [key,home,mount].allSatisfy { $0.isEmpty || ($0.hasPrefix("/") && $0.rangeOfCharacter(from: .controlCharacters) == nil) } &&
+        threshold >= 0 && (home.isEmpty || (!parts.contains("..") && parts.contains { $0 != "." }))
     }
     static func quoted(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -592,9 +601,39 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     var verifyCommand: String {
         var args = ["ssh", "-o", "StrictHostKeyChecking=ask", "-S", "none"]
         if !port.isEmpty { args += ["-p", port] }
-        if !login.isEmpty { args += ["-l", login] }
+        if !login.isEmpty { args += ["-l", Self.quoted(login)] }
         if !key.isEmpty { args += ["-i", Self.quoted(key)] }
-        return (args + [host]).joined(separator: " ")
+        return (args + ["--", Self.quoted(host)]).joined(separator: " ")
+    }
+
+    func terminalCommand(for error: String?) -> String? {
+        guard valid else { return nil }
+        switch error {
+        case "unknownHost": return verifyCommand
+        case "keyPermissions" where !key.isEmpty: return "chmod 600 " + Self.quoted(key)
+        case "key" where !key.isEmpty: return "ssh-add --apple-use-keychain " + Self.quoted(key)
+        default: return nil
+        }
+    }
+
+    static func aliases(in text: String) -> [String] {
+        var names = Set<String>()
+        for line in text.components(separatedBy: .newlines) {
+            let parts = line.split(maxSplits: 1) { $0.isWhitespace || $0 == "=" }
+            guard parts.count == 2, parts[0].lowercased() == "host" else { continue }
+            var tokens = [String](), token = ""
+            var quoted = false
+            for ch in parts[1] {
+                if ch == "#" && !quoted { break }
+                if ch == "\"" { quoted.toggle() }
+                else if !quoted && (ch.isWhitespace || ch == "=") {
+                    if !token.isEmpty { tokens.append(token); token = "" }
+                } else { token.append(ch) }
+            }
+            guard !quoted else { continue }
+            for host in tokens + [token] where ServerProfile(host: host).valid { names.insert(host) }
+        }
+        return names.sorted()
     }
 }
 
@@ -616,12 +655,58 @@ struct Preferences: Codable, Equatable {
     var events: Set<String> = ["completed", "failed", "online", "offline", "disk"]
     var cooldown = 600
     var active: ServerProfile? { profiles.first { $0.id == selected } }
+
+    mutating func saveProfile(_ draft: ServerProfile, asNew: Bool = false) -> ServerProfile {
+        var item = draft
+        if let index = profiles.firstIndex(where: { $0.id == item.id }) {
+            if !asNew && profiles[index].scope == item.scope {
+                item.legacy = profiles[index].legacy
+                profiles[index] = item
+                return item
+            }
+            item.id = UUID()
+            item.legacy = false
+            var n = 2
+            while profiles.contains(where: { $0.title == item.title }) {
+                item.name = draft.title + " (\(n))"
+                n += 1
+            }
+        }
+        if profiles.isEmpty { selected = item.id }
+        profiles.append(item)
+        return item
+    }
+
+    mutating func removeProfile(_ id: UUID) {
+        profiles.removeAll { $0.id == id }
+        if selected == id { selected = nil }
+    }
+
+    mutating func finishMigration(_ id: UUID) -> Bool {
+        guard let i = profiles.firstIndex(where: { $0.id == id && $0.legacy }) else { return false }
+        profiles[i].legacy = false
+        return true
+    }
+
+    func write(to file: URL) throws {
+        let data = try JSONEncoder().encode(self)
+        let tmp = file.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+        try handle.close()
+        guard rename(tmp.path, file.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
 }
 
 struct WorkerMessage: Decodable {
     let state: MonitorState?
     let history: HistoryResponse?
     let legacy: ServerProfile?
+    let migrated: UUID?
     let fatal, historyError, event, detail, key: String?
     let sampled, scanned: Bool?
 }
@@ -633,8 +718,11 @@ extension MonitorState {
         case "unknownHost": return zh ? "尚未信任主机。请在终端核对指纹。" : "Untrusted host. Verify the fingerprint in Terminal."
         case "changed": return zh ? "主机密钥已更改或撤销，已停止连接。请联系管理员。" : "Host key changed or revoked. Connection stopped. Contact the administrator."
         case "identity": return zh ? "主机、用户或挂载点已变更。请另存配置。" : "Host, user or volume changed. Save a new profile."
-        case "key": return zh ? "密钥认证失败。请检查密钥权限及 SSH Agent 解锁状态。" : "Key rejected. Check file permissions and unlock the key in your SSH agent."
-        case "auth": return zh ? "SSH 认证失败，请检查账号和密钥。" : "SSH authentication failed. Check login and identity."
+        case "keyPermissions": return zh ? "私钥权限过宽。请核对文件并将权限设为 600。" : "Private key permissions are too open. Check the file and set its mode to 600."
+        case "key": return zh ? "密钥认证失败。请检查账号，加密私钥需先用 ssh-add 解锁。" : "Key rejected. Check the login and unlock protected keys with ssh-add."
+        case "auth": return zh ? "请检查 SSH 账号和密钥。加密私钥需先用 ssh-add 加入代理。" : "Check your SSH login and key. Load protected keys into the agent with ssh-add."
+        case "dns": return zh ? "无法解析主机名，请检查 SSH 别名或网络。" : "Cannot resolve host. Check the SSH alias or network."
+        case "refused": return zh ? "连接被拒绝，请检查 SSH 端口。" : "Connection refused. Check the SSH port."
         case "timeout": return zh ? "采样超时" : "Probe timed out"
         default: return error
         }

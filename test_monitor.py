@@ -7,6 +7,9 @@ import sqlite3
 import subprocess
 import sys
 import json
+import os
+import select
+import threading
 import tempfile
 import unittest
 import time
@@ -264,10 +267,14 @@ Waiting for job...
         argv = server.ssh_command(dict(host="sample", login="reader", port="2022"))
         self.assertIn("-oStrictHostKeyChecking=yes", argv)
         self.assertIn("-oBatchMode=yes", argv)
-        self.assertEqual(argv[-1], "sample")
+        self.assertEqual(argv[-2:], ["--", "sample"])
         self.assertEqual(server.failure("REMOTE HOST IDENTIFICATION HAS CHANGED", {}), "changed")
         self.assertEqual(server.failure("Host key verification failed", {}), "unknownHost")
         self.assertEqual(server.failure("Permission denied", {"key":"path"}), "key")
+        self.assertEqual(server.failure("UNPROTECTED PRIVATE KEY FILE! Permission denied", {"key":"path"}), "keyPermissions")
+        self.assertEqual(server.failure("Load key: bad permissions", {}), "keyPermissions")
+        self.assertEqual(server.failure("Connection refused", {}), "refused")
+        self.assertEqual(server.failure("Could not resolve hostname", {}), "dns")
 
     def test_missing_disk_does_not_drop_cpu(self):
         raw = SAMPLE_PROBE_T1.replace("===DF===", "===GPU===") + "===GPU_STATUS===\ntimeout\n"
@@ -276,6 +283,8 @@ Waiting for job...
         self.assertFalse(snap["disk"]["alert"])
         self.assertEqual(snap["gpuStatus"], "timeout")
         self.assertEqual(snap["cpu"]["total_cores"], 96)
+        raw = raw.replace("nproc=", "tools=python3 du\nnproc=")
+        self.assertEqual(server.parse_probe_output(raw, "demo", {}, None)[0]["disk"]["issue"], "missingTimeout")
 
     def test_isolation_backoff_and_hold(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(server.LabMonitorService, "_run_ssh") as run:
@@ -323,6 +332,112 @@ Waiting for job...
         self.assertFalse(disk["alert"])
         self.assertEqual(disk["threshold"],2)
 
+    def test_automatic_threshold_tracks_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(server.LabMonitorService, "_run_ssh") as run:
+            db = Path(tmp)/"test.db"
+            server.HistoryStore(db).save(7, "threshold")
+            run.return_value.returncode = 0
+            for configured, expected in [(30, [30, 30]), (0, [10, 50])]:
+                svc = server.LabMonitorService("example", "demo", "/", "", 60, db,
+                                               profile=dict(host="example", threshold=configured))
+                for size, limit in zip([100, 500], expected):
+                    run.return_value.stdout = SAMPLE_PROBE_T1.replace(
+                        "180320000000000 179922710000000 397290000000",
+                        f"{size<<30} {(size-20)<<30} {20<<30}") + "===END===\n"
+                    disk = svc.poll_once()["snapshot"]["disk"]
+                    self.assertEqual(disk["threshold"], limit)
+                    self.assertEqual(disk["alert"], limit > 20)
+
+    def test_paths_sent_only_after_current_channel_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = server.LabMonitorService("example", "demo", "/", "", 60, Path(tmp)/"test.db")
+            svc._active = {"42": {"log_file": "/private/example.snakemake.log"}}
+            for host, login, mount, allowed in [("old", "reader", "/", False), ("new", "reader", "/", False),
+                                                 ("old", "other", "/", False), ("old", "reader", "/other", False),
+                                                 ("old", "reader", "/", True)]:
+                # Echo the bytes received after the public header, never execute them.
+                header = (f"echo '===META===\nhostname={host}\nwhoami={login}\n===DF===\n"
+                          f"/dev/vol 100 50 50 50% {mount}\n===IDENTITY_END==='\nexec cat\n")
+                with patch.object(svc, "_ssh_base_cmd", return_value=[]):
+                    result = svc._run_ssh(header, 3)
+                self.assertEqual("example.snakemake.log" in result.stdout, allowed)
+                svc.identity = dict(hostname="old", login="reader", user="demo", mount="/")
+
+    def test_saved_test_matches_monitor_without_writing_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "history"
+            root.mkdir()
+            key = str(server.uuid.uuid4())
+            db = server.HistoryStore(root / (key+".db"))
+            db.save({"hostname":"old-node"}, "identity")
+            msg = dict(mode="test", profile=dict(id=key, host="example", user="demo", mount="/", home=""),
+                       settings=dict(days=7, interval=60, scan=0))
+            program = """import sys,server,subprocess
+server.LabMonitorService._run_ssh = lambda *args: subprocess.CompletedProcess([],0,sys.argv[1])
+server.main()"""
+            with subprocess.Popen([sys.executable, "-B", "-c", program, SAMPLE_PROBE_T1+"===END===\n"],
+                                  cwd=tmp, env=dict(os.environ, PYTHONPATH=str(Path(server.__file__).parent)),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
+                # Resolve the worker's relative history path in the isolated directory.
+                worker.stdin.write(json.dumps(msg)+"\n")
+                worker.stdin.flush()
+                self.assertTrue(select.select([worker.stdout], [], [], 5)[0])
+                state = json.loads(worker.stdout.readline())["state"]
+                self.assertEqual(state["errorKind"], "identity")
+                self.assertTrue(state["paused"])
+                worker.wait(timeout=2)
+            self.assertEqual(db.load("identity"), {"hostname":"old-node"})
+            self.assertEqual(db.count(), 0)
+
+    def test_cancel_inflight_ssh(self):
+        program = """import signal,sys,server
+signal.signal(signal.SIGTERM, server.terminate)
+server.LabMonitorService._ssh_base_cmd = lambda self: [sys.executable, "-c",
+    "import os,time,pathlib;pathlib.Path('child').write_text(str(os.getpid()));time.sleep(20)"]
+server.main()"""
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp)/"child"
+            for mode, sigterm in [("test", False), ("run", False), ("run", True)]:
+                pidfile.unlink(missing_ok=True)
+                msg = dict(mode=mode, profile=dict(id=str(server.uuid.uuid4()), host="example", user="demo", mount="/", home=""),
+                           settings=dict(days=7, interval=60, scan=0))
+                with subprocess.Popen([sys.executable, "-B", "-c", program], cwd=tmp,
+                                      env=dict(os.environ, PYTHONPATH=str(Path(server.__file__).parent)),
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
+                    worker.stdin.write(json.dumps(msg)+"\n")
+                    worker.stdin.flush()
+                    for _ in range(200):
+                        if pidfile.exists() and pidfile.stat().st_size:
+                            break
+                        time.sleep(0.01)
+                    pid = int(pidfile.read_text())
+                    if sigterm:
+                        worker.terminate()
+                    else:
+                        worker.stdin.close()
+                    self.assertEqual(worker.wait(timeout=2), 0)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+
+    def test_refresh_during_sample_is_coalesced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entered, finish, emitted = threading.Event(), threading.Event(), threading.Event()
+            svc = server.LabMonitorService("example", "demo", "/", "", 60, Path(tmp)/"test.db",
+                                           emit=lambda **kw: emitted.set())
+            def sample():
+                entered.set()
+                finish.wait(2)
+                return {"ok": False}
+            def requests():
+                self.assertTrue(entered.wait(2))
+                yield '"refresh"'
+                finish.set()
+                self.assertTrue(emitted.wait(2))
+                self.assertFalse(svc._wake.is_set())
+            with patch.object(svc, "poll_once", side_effect=sample) as poll:
+                svc.run(requests())
+                self.assertEqual(poll.call_count, 1)
+
     def test_identity_change_stops_writes(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(server.LabMonitorService,"_run_ssh") as run:
             service = server.LabMonitorService("example","demo","/home","",60,Path(tmp)/"test.db")
@@ -360,11 +475,22 @@ Waiting for job...
                 db.execute("CREATE TABLE gpu_history(ts REAL, util0 REAL, util1 REAL, mib0 REAL, mib1 REAL)")
                 db.execute("INSERT INTO gpu_history VALUES (?, 0, 90, 20, 50)", (snap["timestamp"],))
             server.migrate(legacy,dest)
+            self.assertEqual(list(Path(tmp).glob("*migrating*")), [])
+            server.migrate(Path(tmp)/"missing.db",dest)
             migrated=server.HistoryStore(dest)
             self.assertEqual(migrated.count(),1)
             self.assertEqual(migrated.trends(6,60)["cards"], {})
             self.assertEqual(db.execute("SELECT count(*) FROM gpu_history").fetchone()[0],1)
             db.close()
+
+    def test_failed_migration_leaves_no_target_or_staging_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, dest = Path(tmp)/"old.db", Path(tmp)/"new.db"
+            server.HistoryStore(source)
+            with patch.object(server.HistoryStore, "count", return_value=99), self.assertRaises(ValueError):
+                server.migrate(source, dest)
+            self.assertFalse(dest.exists())
+            self.assertEqual(list(Path(tmp).glob("*migrating*")), [])
 
 if __name__ == "__main__":
     unittest.main()

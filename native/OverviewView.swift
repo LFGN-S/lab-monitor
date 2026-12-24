@@ -198,7 +198,7 @@ struct OverviewView: View {
     private func storageCard(_ disk: DiskMetrics) -> some View {
         if disk.available == false {
             NativeCard(fillHeight: true) {
-                Label(store.zh ? "磁盘读数不可用" : "Storage reading unavailable", systemImage: "internaldrive")
+                Label(disk.unavailable(store.zh), systemImage: "internaldrive")
                     .foregroundStyle(LFGN.danger)
             }
         } else { availableStorageCard(disk) }
@@ -276,6 +276,33 @@ struct OverviewView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(LFGN.label)
                 }
+            } else if gpus.count > 4 {
+                NativeCard(padding: 14) {
+                    VStack(spacing: 9) {
+                        ForEach(gpus) { gpu in
+                            if gpu.id != gpus.first?.id { Divider() }
+                            HStack(spacing: 12) {
+                                Text("GPU \(gpu.index)").fontWeight(.semibold)
+                                if width > 640 {
+                                    Text(gpu.shortName).foregroundStyle(LFGN.label).lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                                Text(Fmt.pct(gpu.utilPct)).frame(width: 54, alignment: .trailing)
+                                Text("\(Fmt.mib(gpu.usedMib)) / \(Fmt.mib(gpu.totalMib))")
+                                    .frame(width: 164, alignment: .trailing)
+                                if width > 410 {
+                                    Text(gpu.tempC.map { "\(Int($0.rounded())) °C" } ?? "—")
+                                        .frame(width: 52, alignment: .trailing)
+                                }
+                                if width > 540 {
+                                    Text(gpu.watts.map { "\(Int($0.rounded())) W" } ?? "—")
+                                        .frame(width: 62, alignment: .trailing)
+                                }
+                            }.font(.system(size: 13).monospacedDigit())
+                            gpuProcesses(gpu)
+                        }
+                    }
+                }
             } else if !gpus.isEmpty {
                 LazyVGrid(columns: monitorColumns(width, limit: 2), spacing: 14) {
                     ForEach(gpus) { gpu in
@@ -317,41 +344,45 @@ struct OverviewView: View {
                     let watts = gpu.watts.map { "\(Int($0.rounded())) W" } ?? "—"
                     Text(watts + (gpu.limitW.map { " / \(Int($0.rounded())) W" } ?? ""))
                 }.font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.secondary)
-                if let procs = gpu.processes {
-                    if !procs.isEmpty {
-                        Divider()
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(procs) { proc in
-                                HStack(spacing: 8) {
-                                    Text(proc.user ?? "—")
-                                        .font(.system(size: 12).weight(.medium))
-                                        .foregroundStyle(proc.isMe == true ? LFGN.ink : LFGN.secondary)
-                                    Text("PID \(String(proc.pid)) · \(proc.command ?? "—")")
-                                        .font(.system(size: 12).monospacedDigit())
-                                        .foregroundStyle(LFGN.label)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(Fmt.mib(proc.usedMib))
-                                        .font(.system(size: 12).monospacedDigit())
-                                        .foregroundStyle(LFGN.ink)
-                                }
-                                .padding(.leading, proc.isMe == true ? 8 : 0)
-                                .overlay(alignment: .leading) {
-                                    if proc.isMe == true {
-                                        Rectangle()
-                                            .fill(LFGN.gold)
-                                            .frame(width: 2)
-                                    }
-                                }
+                gpuProcesses(gpu)
+            }
+        }
+    }
+
+    @ViewBuilder private func gpuProcesses(_ gpu: GPUMetrics) -> some View {
+        if let procs = gpu.processes {
+            if !procs.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(procs) { proc in
+                        HStack(spacing: 8) {
+                            Text(proc.user ?? "—")
+                                .font(.system(size: 12).weight(.medium))
+                                .foregroundStyle(proc.isMe == true ? LFGN.ink : LFGN.secondary)
+                            Text("PID \(String(proc.pid)) · \(proc.command ?? "—")")
+                                .font(.system(size: 12).monospacedDigit())
+                                .foregroundStyle(LFGN.label)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(Fmt.mib(proc.usedMib))
+                                .font(.system(size: 12).monospacedDigit())
+                                .foregroundStyle(LFGN.ink)
+                        }
+                        .padding(.leading, proc.isMe == true ? 8 : 0)
+                        .overlay(alignment: .leading) {
+                            if proc.isMe == true {
+                                Rectangle()
+                                    .fill(LFGN.gold)
+                                    .frame(width: 2)
                             }
                         }
                     }
-                } else {
-                    Text(zh ? "计算进程信息不可用" : "Compute process list unavailable")
-                        .font(.system(size: 12))
-                        .foregroundStyle(LFGN.label)
                 }
             }
+        } else {
+            Text(store.zh ? "计算进程信息不可用" : "Compute process list unavailable")
+                .font(.system(size: 12))
+                .foregroundStyle(LFGN.label)
         }
     }
 

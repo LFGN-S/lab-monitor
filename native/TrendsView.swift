@@ -108,6 +108,9 @@ struct TrendsView: View {
                                   options: store.ranges.map { ($0, $0.label(zh: zh)) })
                 }
                 .onChange(of: store.selectedRange) { selectedDate = nil; selectedPair = 0 }
+                .onChange(of: gpuIDs.count) { _, count in
+                    selectedPair = min(selectedPair, max(0, count - 1) / 2)
+                }
 
                 if let err = store.historyError {
                     Text(err)
@@ -165,7 +168,7 @@ struct TrendsView: View {
                 if !ids.isEmpty {
                     let pair = min(selectedPair, (ids.count - 1) / 2)
                     if ids.count > 2 {
-                        Picker(zh ? "显卡组" : "Compare", selection: $selectedPair) {
+                        Picker(zh ? "显卡组" : "Compare", selection: Binding(get: { pair }, set: { selectedPair = $0 })) {
                             ForEach(0..<((ids.count + 1) / 2), id: \.self) { index in
                                 Text(ids.dropFirst(index * 2).prefix(2).map(label).joined(separator: "  /  ")).tag(index)
                             }

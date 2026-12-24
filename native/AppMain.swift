@@ -19,10 +19,13 @@ struct MainContentView: View {
                 let width = geo.size.width / zoom
                 Group {
                     if store.profile == nil && !store.isConnecting {
+                        let empty = store.preferences.profiles.isEmpty
                         ContentUnavailableView {
-                            Label(store.zh ? "添加服务器" : "Add a server", systemImage: "server.rack")
+                            Label(empty ? (store.zh ? "添加服务器" : "Add a server") :
+                                    (store.zh ? "选择服务器" : "Select a server"), systemImage: "server.rack")
                         } description: {
-                            Text(store.connectionError ?? (store.zh ? "通过 SSH 连接 Linux 主机" : "Connect to a Linux host over SSH"))
+                            Text(store.connectionError ?? (empty ? (store.zh ? "通过 SSH 连接 Linux 主机" : "Connect to a Linux host over SSH") :
+                                    (store.zh ? "在侧栏左下角选择要监控的服务器。" : "Choose a server at the bottom of the sidebar.")))
                         } actions: {
                             Button(store.zh ? "打开设置" : "Open Settings") { store.openSettings?() }
                         }
@@ -76,6 +79,8 @@ struct MainContentView: View {
                 return (zh ? "已断开" : "Offline", LFGN.danger, true)
             case .connecting:
                 return (zh ? "连接中" : "Connecting", LFGN.controlLine, false)
+            case .unconfigured:
+                return (zh ? "未选择服务器" : "No server selected", LFGN.controlLine, false)
             }
         }()
         return StatusIndicator(text: label, color: color, prominent: prominent)
@@ -257,7 +262,15 @@ final class MenuReadingsView: NSView {
         separator()
         let cards = snap.gpus ?? []
         if let issue = gpuIssue(snap.gpuStatus, zh) {
-            row("square.grid.2x2", "GPU", issue, warning: true)
+            label(issue, from: inset, to: right, color: .systemOrange)
+            y += 26
+        } else if cards.count > 4 {
+            let usage = cards.compactMap(\.utilPct)
+            let average = usage.isEmpty ? nil : usage.reduce(0, +) / Double(usage.count)
+            let memory = cards.compactMap(\.usedMib)
+            row("square.grid.2x2", zh ? "\(cards.count) 卡平均利用率" : "\(cards.count) GPUs · avg usage", Fmt.pct(average))
+            row("memorychip", zh ? "显存占用合计" : "Total VRAM used",
+                memory.count == cards.count ? Fmt.mib(memory.reduce(0, +)) : "—")
         } else {
             for card in cards {
                 let usage = card.utilPct.map { String(format: "%.0f%%", $0) } ?? "—"
@@ -277,7 +290,7 @@ final class MenuReadingsView: NSView {
 // MARK: - AppKit Delegate & Service Lifecycle
 
 @MainActor
-final class DesktopAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     let demoMode = CommandLine.arguments.contains("--demo")
     lazy var store = MonitorStore(demoMode: demoMode)
     var settingsWindow: NSWindow?
@@ -404,19 +417,28 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
         let menu = NSMenu()
         let summaryItem = NSMenuItem()
 
-        if let state, state.ok, let snap = state.snapshot {
+        if store.liveStatus == .online, let state, let snap = state.snapshot {
             let est = snap.cpu.estimated == true ? "~" : ""
             let cpuStr = est + String(format: "%.1f%%", snap.cpu.effectiveBusyPct)
             let low = snap.disk.alert
             statusItem.button?.toolTip = (state.demo ? "Demo · " : "") + "CPU " + cpuStr + (low ? (zh ? " · 磁盘空间不足" : " · Low disk space") : "")
             summaryItem.view = MenuReadingsView(snap, zh: zh, demo: state.demo)
         } else {
-            let stale = state?.stale == true
-            let message = stale ? (zh ? "数据过期" : "Stale data") : (zh ? "连接中断" : "Disconnected")
+            let message: String
+            switch store.liveStatus {
+            case .unconfigured:
+                message = store.preferences.profiles.isEmpty ? (zh ? "未配置服务器" : "No server configured") : (zh ? "未选择服务器" : "No server selected")
+            case .connecting: message = zh ? "正在连接…" : "Connecting…"
+            case .stale: message = zh ? "数据过期" : "Stale data"
+            default:
+                if state?.paused == true { message = zh ? "已暂停重试" : "Retries paused" }
+                else if state?.retry != nil { message = zh ? "连接中断，等待重试" : "Disconnected · Retry pending" }
+                else { message = zh ? "连接中断" : "Disconnected" }
+            }
             statusItem.button?.toolTip = message
             let field = NSTextField(labelWithString: "  " + message)
-            field.textColor = .systemRed
-            field.frame = NSRect(x: 0, y: 0, width: 210, height: 24)
+            field.textColor = store.liveStatus == .offline || store.liveStatus == .stale ? .systemRed : .secondaryLabelColor
+            field.frame = NSRect(x: 0, y: 0, width: 238, height: 24)
             summaryItem.view = field
         }
 
@@ -439,6 +461,10 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
 
     @objc private func settingsAction() { settings(servers: false) }
 
+    func windowWillClose(_ notification: Notification) {
+        if notification.object as? NSWindow === settingsWindow { store.cancelTest() }
+    }
+
     private func settings(servers: Bool) {
         if let settingsWindow, settingsWindow.isVisible {
             if servers { store.showServers = UUID() }
@@ -447,6 +473,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
             let root = SettingsView(store: store, servers: servers)
             let panel = NSWindow(contentViewController: NSHostingController(rootView: root))
             panel.styleMask = [.titled, .closable, .miniaturizable]
+            panel.delegate = self
             panel.isReleasedWhenClosed = false
             panel.title = store.zh ? "设置" : "Settings"
             panel.center()
