@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import Charts
 
 // MARK: - LFGN Adaptive Theme (Light & Dark)
 
@@ -29,6 +28,16 @@ enum LFGN {
     static let controlLine = dynamic(light: 0x8C8C87, dark: 0x91938F)
     static let gold        = dynamic(light: 0xA8834E, dark: 0xD7AF74)
     static let series      = dynamic(light: 0xA07437, dark: 0xE1AF67)
+    static let gpuBlue     = dynamic(light: 0x2B5F93, dark: 0x83BFFC)
+    static let gpuViolet   = dynamic(light: 0x8757AA, dark: 0xD6A4F4)
+    static func gpu(_ slot: Int) -> Color {
+        switch slot % 4 {
+        case 0: return gpuBlue
+        case 1: return gpuViolet
+        case 2: return dynamic(light: 0x187670, dark: 0x6ED8CE)
+        default: return dynamic(light: 0x5656AF, dark: 0xB6B5FF)
+        }
+    }
     static let online      = dynamic(light: 0x327458, dark: 0x83C7A2)
     static let danger      = dynamic(light: 0x9C4335, dark: 0xFF9985)
 }
@@ -151,79 +160,54 @@ struct SegmentedResourceBar: View {
 
 // MARK: - Gap-aware Sparkline
 
-struct SparkPoint: Identifiable {
-    let id: String
-    let segment: Int
-    let date: Date
-    let value: Double
-}
-
 struct MiniSparkline: View {
     let points: [HistoryPoint]
     let extractor: (HistoryPoint) -> Double?
-    let color: Color
-    var minY: Double? = 0
-    var maxY: Double? = nil
-
-    private var seriesPoints: [SparkPoint] {
-        var result: [SparkPoint] = []
-        var segment = 0
-        var prevMissing = false
-        for p in points {
-            guard let v = extractor(p), v.isFinite else {
-                prevMissing = true
-                continue
-            }
-            if prevMissing || p.gap == true {
-                segment += 1
-                prevMissing = false
-            }
-            result.append(SparkPoint(id: "\(segment)-\(p.ts)", segment: segment, date: p.date, value: v))
-        }
-        return result
-    }
-
-    private func domain(_ data: [SparkPoint]) -> ClosedRange<Double> {
-        let vals = data.map(\.value)
-        let lo = minY ?? max(0, (vals.min() ?? 0) * 0.98)
-        let rawHi = max(maxY ?? 0, vals.max() ?? 1)
-        let hi = max(lo + 1, rawHi * 1.05)
-        return lo...hi
-    }
+    let end: Double
+    let capacity: Double?
+    let threshold: Double?
 
     var body: some View {
-        let data = seriesPoints
-        if data.count >= 2 {
-            let yDomain = domain(data)
-            Chart(data) { pt in
-                AreaMark(
-                    x: .value("Time", pt.date),
-                    yStart: .value("Base", yDomain.lowerBound),
-                    yEnd: .value("Val", pt.value),
-                    series: .value("Seg", pt.segment)
-                )
-                .interpolationMethod(.linear)
-                .foregroundStyle(color.opacity(0.08))
-
-                LineMark(
-                    x: .value("Time", pt.date),
-                    y: .value("Val", pt.value),
-                    series: .value("Seg", pt.segment)
-                )
-                .interpolationMethod(.linear)
-                .lineStyle(StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
-                .foregroundStyle(color)
+        Canvas { ctx, size in
+            let start = end - 6 * 3600
+            let rows = points.filter { $0.ts >= start && $0.ts <= end }
+            let values = rows.compactMap(extractor).filter(\.isFinite)
+            guard let high = values.max(), let low = values.min() else { return }
+            let range = capacity.map { 0...max(1, $0, high) } ?? TrendValue.diskRange(low, high)
+            let color = capacity == nil ? LFGN.ink : LFGN.series
+            func y(_ value: Double) -> CGFloat {
+                1 + (size.height-2) * (range.upperBound-value) / (range.upperBound-range.lowerBound)
             }
-            .chartXAxis(.hidden)
-            .chartYAxis(.hidden)
-            .chartYScale(domain: yDomain)
-            .chartLegend(.hidden)
-            .frame(height: 30)
-        } else {
-            Rectangle()
-                .fill(LFGN.paper)
-                .frame(height: 30)
+            var line = Path(), fill = Path(), previous: CGFloat?
+            func finish() {
+                guard let x = previous else { return }
+                fill.addLine(to: CGPoint(x: x, y: size.height))
+                fill.closeSubpath()
+                previous = nil
+            }
+            for row in rows {
+                if row.gap == true { finish() }
+                guard let value = extractor(row), value.isFinite else { finish(); continue }
+                let p = CGPoint(x: (row.ts-start)/(end-start) * (size.width-2)+1, y: y(value))
+                if previous == nil {
+                    line.move(to: p)
+                    fill.move(to: CGPoint(x: p.x, y: size.height))
+                }
+                line.addLine(to: p)
+                fill.addLine(to: p)
+                previous = p.x
+            }
+            finish()
+            ctx.fill(fill, with: .color(color.opacity(0.08)))
+            let stroke = StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round)
+            ctx.stroke(line, with: .color(color), style: stroke)
+            if let threshold, low < threshold {
+                let top = max(0, y(threshold))
+                ctx.clip(to: Path(CGRect(x: 0, y: top, width: size.width, height: size.height-top)))
+                ctx.stroke(line, with: .color(LFGN.danger), style: stroke)
+            }
         }
+        .frame(height: 30)
     }
 }
 
@@ -282,7 +266,7 @@ struct StatusBanner: View {
                     ? (zh ? "数据过期 · \(Fmt.stamp(store.snapshot?.timestamp))" : "Stale · \(Fmt.stamp(store.snapshot?.timestamp))")
                     : (zh ? "连接中断" : "Disconnected"),
                 message: err + (store.state?.paused == true ? (zh ? " · 已暂停重试" : " · Retries paused") :
-                    (store.state?.retry.map { zh ? " · \($0) 秒后重试" : " · Retry in \($0)s" } ?? ""))
+                    (store.state?.retry != nil ? (zh ? " · 等待重试" : " · Retry pending") : ""))
             )
         } else if store.isStale {
             let ref = store.state?.received ?? store.snapshot?.timestamp ?? 0
@@ -292,6 +276,9 @@ struct StatusBanner: View {
                 title: zh ? "数据过期 · \(Fmt.stamp(store.snapshot?.timestamp))" : "Stale · \(Fmt.stamp(store.snapshot?.timestamp))",
                 message: Fmt.ago(age, zh: zh)
             )
+        } else if store.liveStatus == .offline {
+            bannerView(color: LFGN.danger, title: zh ? "连接中断" : "Disconnected",
+                       message: zh ? "暂时无法获取采样。" : "No live readings available.")
         } else if store.state?.demo == true {
             bannerView(
                 color: LFGN.gold,
@@ -304,14 +291,24 @@ struct StatusBanner: View {
     private func bannerView(color: Color, title: String, message: String) -> some View {
         NativeCard(leftAccent: color, padding: 11) {
             HStack(spacing: 10) {
-                Text(title)
-                    .font(.system(size: 13).weight(.semibold))
-                    .foregroundStyle(color == LFGN.danger ? LFGN.danger : LFGN.ink)
-                Text(message)
-                    .font(.system(size: 13))
-                    .foregroundStyle(color == LFGN.danger ? LFGN.danger : LFGN.secondary)
-                    .lineLimit(2)
+                ViewThatFits(in: .horizontal) {
+                    HStack { Text(title).fontWeight(.semibold); Text(message) }.fixedSize()
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(title).fontWeight(.semibold)
+                        Text(message).fixedSize(horizontal: false, vertical: true)
+                    }
+                }.font(.system(size: 13)).foregroundStyle(color == LFGN.danger ? LFGN.danger : LFGN.secondary)
                 Spacer(minLength: 0)
+                if color == LFGN.danger {
+                    let configuration = ["unknownHost", "changed", "identity", "keyPermissions", "key", "auth", "refused"]
+                    if store.state?.paused == true || configuration.contains(store.state?.errorKind ?? "") {
+                        Button(store.zh ? "服务器设置…" : "Server Settings…") { store.openSettings?(.servers) }
+                            .fixedSize()
+                    } else {
+                        Button(store.zh ? "立即重试" : "Retry now") { Task { await store.manualRefresh() } }
+                            .fixedSize().disabled(store.isConnecting || store.isRefreshing)
+                    }
+                }
             }
         }
     }
@@ -360,6 +357,7 @@ struct DiskChange: View {
     let hours: Int
     let zh: Bool
     var alignment: HorizontalAlignment = .trailing
+    var emphasized = false
 
     var body: some View {
         let key = String(hours)
@@ -378,13 +376,14 @@ struct DiskChange: View {
         } ?? (value == nil ? (zh ? "没有接近目标时间的有效磁盘读数。" : "No valid disk reading near the target time.")
                            : (zh ? "剩余空间变化" : "Change in free space"))
         MicroStat(label: zh ? "\(label)变化" : "\(label) change",
-                  value: Fmt.deltaGib(value), alignment: alignment).help(detail)
+                  value: Fmt.deltaGib(value), alignment: alignment, emphasized: emphasized).help(detail)
     }
 }
 
 struct MonitorPicker<Value: Hashable>: View {
     @Binding var selection: Value
     let options: [(Value, String)]
+    var expanded = false
     @FocusState private var focusedOption: Value?
     @State private var keyboardFocus = false
 
@@ -404,7 +403,8 @@ struct MonitorPicker<Value: Hashable>: View {
                     .font(.system(size: 13))
                     .lineLimit(1)
                     .foregroundStyle(active ? LFGN.ink : LFGN.secondary)
-                    .padding(.horizontal, 10).frame(height: 26)
+                    .padding(.horizontal, expanded ? 3 : 10).frame(height: 26)
+                    .frame(maxWidth: expanded ? .infinity : nil)
                     .background(active ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                     .contentShape(Rectangle())
                 }
@@ -424,7 +424,7 @@ struct MonitorPicker<Value: Hashable>: View {
             let event = NSApp.currentEvent
             keyboardFocus = focusedOption != nil && event?.type == .keyDown && event?.modifierFlags.contains(.command) == false
         }
-        .fixedSize()
+        .fixedSize(horizontal: !expanded, vertical: true)
         .padding(3)
         .background(LFGN.surface, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(LFGN.line))
@@ -450,11 +450,17 @@ struct CalendarFields: View {
     let zh: Bool
 
     var body: some View {
-        CalendarDayField(label: zh ? "从" : "From", date: $dates.first)
-        CalendarDayField(label: zh ? "至" : "Through", date: $dates.last)
-        if !dates.valid {
-            Text(zh ? "结束日期早于开始日期。" : "End date is before start date.")
-                .foregroundStyle(LFGN.danger)
+        let start = CalendarDayField(label: zh ? "从" : "From", date: $dates.first)
+        let end = CalendarDayField(label: zh ? "至" : "Through", date: $dates.last)
+        VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 18) { start; end }.fixedSize()
+                VStack(alignment: .leading, spacing: 10) { start; end }
+            }
+            if !dates.valid {
+                Text(zh ? "结束日期早于开始日期。" : "End date is before start date.")
+                    .foregroundStyle(LFGN.danger).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

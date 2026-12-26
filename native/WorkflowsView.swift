@@ -23,7 +23,7 @@ struct WorkflowsView: View {
                         Text(store.zh ? "无活跃进程" : "No active processes").foregroundStyle(LFGN.label)
                     }
                     if !others.isEmpty { otherProcessesSection(others) }
-                } else if (store.workflowPage?.total ?? 0) == 0 {
+                } else if store.isConnecting && (store.workflowPage?.total ?? 0) == 0 {
                     ContentUnavailableView(store.zh ? "等待数据" : "Waiting for Telemetry",
                                            systemImage: "point.3.connected.trianglepath.dotted")
                         .frame(maxWidth: .infinity, minHeight: 320)
@@ -317,60 +317,81 @@ struct ProcessListTable: View {
 
             Divider().overlay(LFGN.line)
 
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, proc in
-                        layout {
-                            HStack(spacing: 10) {
-                                Text(String(proc.pid))
-                                    .font(.system(size: 13).monospacedDigit())
-                                    .foregroundStyle(LFGN.label)
-                                    .frame(width: 64, alignment: .leading)
-                                if compact { Spacer(minLength: 0) }
+            if rows.count > 5 {
+                ScrollView {
+                    LazyVStack(spacing: 0) { processRows(layout) }
+                }.frame(maxHeight: 280)
+            } else {
+                processRows(layout)
+            }
+        }
+    }
 
-                                Text(Fmt.cores(proc.cores))
-                                    .font(.system(size: 13).monospacedDigit().weight(.medium))
-                                    .foregroundStyle(LFGN.ink)
-                                    .frame(width: 64, alignment: .trailing)
+    private func processRows(_ layout: AnyLayout) -> some View {
+        ForEach(Array(rows.enumerated()), id: \.element.id) { idx, proc in
+            layout {
+                HStack(spacing: 10) {
+                    Text(String(proc.pid))
+                        .font(.system(size: 13).monospacedDigit())
+                        .foregroundStyle(LFGN.label)
+                        .frame(width: 64, alignment: .leading)
+                    if compact { Spacer(minLength: 0) }
 
-                                Text(Fmt.gib(proc.rssGb))
-                                    .font(.system(size: 13).monospacedDigit())
-                                    .foregroundStyle(LFGN.ink)
-                                    .frame(width: 72, alignment: .trailing)
-
-                                Text(Fmt.duration(Double(proc.etimes), zh: zh, compact: true))
-                                    .font(.system(size: 13).monospacedDigit())
-                                    .foregroundStyle(LFGN.label)
-                                    .frame(width: 70, alignment: .trailing)
-                            }
-
-                            HStack(alignment: .top, spacing: 10) {
-                                Text(fullCommand ? proc.args : proc.displayShortCmd)
-                                    .font(.system(size: 13, design: .monospaced))
-                                    .foregroundStyle(LFGN.secondary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                                Button {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(proc.args, forType: .string)
-                                } label: {
-                                    Image(systemName: "doc.on.doc")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(LFGN.controlLine)
-                                }
-                                .buttonStyle(.plain)
-                                .help(zh ? "复制完整命令" : "Copy full command")
-                            }
-                        }
-                        .padding(.horizontal, 8)
+                    Text(Fmt.cores(proc.cores))
+                        .font(.system(size: 13).monospacedDigit().weight(.medium))
                         .foregroundStyle(LFGN.ink)
-                        .padding(.vertical, 9)
-                        .background(idx.isMultiple(of: 2) ? Color.clear : LFGN.paper.opacity(0.6))
-                    }
+                        .frame(width: 64, alignment: .trailing)
+
+                    Text(Fmt.gib(proc.rssGb))
+                        .font(.system(size: 13).monospacedDigit())
+                        .foregroundStyle(LFGN.ink)
+                        .frame(width: 72, alignment: .trailing)
+
+                    Text(Fmt.duration(Double(proc.etimes), zh: zh, compact: true))
+                        .font(.system(size: 13).monospacedDigit())
+                        .foregroundStyle(LFGN.label)
+                        .frame(width: 70, alignment: .trailing)
+                }
+
+                HStack(alignment: .top, spacing: 10) {
+                    Text(fullCommand ? proc.args : proc.displayShortCmd)
+                        .font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(LFGN.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    CopyCommand(command: proc.args, zh: zh)
                 }
             }
-            .frame(maxHeight: 280)
+            .padding(.horizontal, 8)
+            .foregroundStyle(LFGN.ink)
+            .padding(.vertical, 9)
+            .background(idx.isMultiple(of: 2) ? Color.clear : LFGN.paper.opacity(0.6))
+        }
+    }
+}
+
+private struct CopyCommand: View {
+    let command: String
+    let zh: Bool
+    @State private var copied: UUID?
+
+    var body: some View {
+        let title = copied == nil ? (zh ? "复制完整命令" : "Copy full command") : (zh ? "已复制" : "Copied")
+        Button {
+            NSPasteboard.general.clearContents()
+            copied = NSPasteboard.general.setString(command, forType: .string) ? UUID() : nil
+        } label: {
+            Image(systemName: copied == nil ? "doc.on.doc" : "checkmark")
+                .font(.system(size: 12))
+                .foregroundStyle(copied == nil ? LFGN.controlLine : LFGN.online)
+                .frame(width: 18, height: 16)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title).help(title)
+        .task(id: copied) {
+            guard copied != nil else { return }
+            do { try await Task.sleep(for: .seconds(1.4)); copied = nil } catch {}
         }
     }
 }

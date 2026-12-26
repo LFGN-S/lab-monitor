@@ -203,7 +203,7 @@ struct SettingsView: View {
                 }
             }
         }
-        group(zh ? "历史归档" : "History") {
+        group(zh ? "历史记录" : "History") {
             HStack(spacing: 12) {
                 if let profile = store.profile {
                     Text(profile.title).lineLimit(1)
@@ -214,7 +214,7 @@ struct SettingsView: View {
                     Text(zh ? "未选择服务器" : "No server selected").foregroundStyle(LFGN.label)
                     Spacer()
                 }
-                Button(zh ? "管理归档…" : "Manage Archive…") { showArchive = true }
+                Button(zh ? "管理历史…" : "Manage History…") { showArchive = true }
                     .disabled(store.demoMode || store.preferences.profiles.isEmpty)
             }
         }
@@ -442,10 +442,10 @@ struct SettingsView: View {
 private extension ArchivePolicy {
     func summary(_ zh: Bool) -> String {
         switch mode {
-        case .original: return zh ? "永久保留原始数据" : "Keep originals forever"
+        case .original: return zh ? "永久保留原始数据" : "Keep all samples forever"
         case .compact5, .compact15:
             let minutes = mode == .compact5 ? 5 : 15
-            return zh ? "\(days) 天原始数据 · \(minutes) 分钟归档" : "\(days)d raw · \(minutes) min archive"
+            return zh ? "\(days) 天原始数据 · \(minutes) 分钟汇总" : "\(days)d raw · \(minutes) min summaries"
         case .rolling: return zh ? "仅保留 \(days) 天" : "Keep \(days)d only"
         }
     }
@@ -505,7 +505,8 @@ struct ArchivePanel: View {
     @Environment(\.dismiss) private var dismiss
     @State private var client = ArchiveClient()
     @State private var profileID: UUID
-    @State private var policy = ArchivePolicy()
+    @State private var draft = ArchivePolicy.Draft()
+    private var policy: ArchivePolicy { draft.policy(from: saved) }
     @State private var dataset = "resources"
     @State private var dates = CalendarRange(first: Calendar.current.date(byAdding: .day, value: -6, to: Date())!, last: Date())
     @State private var cutoff = Calendar.current.date(byAdding: .day, value: -90, to: Date())!
@@ -522,7 +523,7 @@ struct ArchivePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(zh ? "历史归档" : "History Archive").font(.system(size: 21, design: .serif))
+                Text(zh ? "历史保留" : "History retention").font(.system(size: 21, design: .serif))
                 Spacer()
                 if store.preferences.profiles.count > 1 {
                     Picker(zh ? "服务器" : "Server", selection: $profileID) {
@@ -534,84 +535,126 @@ struct ArchivePanel: View {
                 }
             }
             if let profile {
-                overview
-                NativeCard(padding: 14) {
-                    VStack(spacing: 10) {
-                        HStack {
-                            Text(zh ? "保存策略" : "Retention")
-                            Spacer()
-                            Picker(zh ? "保存策略" : "Retention", selection: $policy.mode) {
-                                Text(zh ? "永久保留原始数据" : "Keep originals forever").tag(ArchivePolicy.Mode.original)
-                                Text(zh ? "长期归档 · 5 分钟" : "Archive · 5 min").tag(ArchivePolicy.Mode.compact5)
-                                Text(zh ? "长期归档 · 15 分钟" : "Archive · 15 min").tag(ArchivePolicy.Mode.compact15)
-                                Text(zh ? "到期自动清理" : "Auto-delete").tag(ArchivePolicy.Mode.rolling)
-                            }.labelsHidden().fixedSize()
-                        }
-                        if policy.mode != .original {
-                            HStack {
-                                Text(zh ? "近期原始数据" : "Keep full resolution")
-                                Spacer()
-                                MonitorPicker(selection: $policy.days, options: [1,3,7].map { ($0,"\($0)d") })
-                            }
-                        }
-                        if saved != policy {
-                            HStack {
-                                Spacer()
-                                Button(zh ? "还原" : "Revert") { policy = saved }
-                                Button(zh ? "应用" : "Apply") { apply(profile) }.buttonStyle(.borderedProminent)
-                            }
-                        }
+                ScrollView {
+                    VStack(spacing: 14) {
+                        overview
+                        retention
+                        if saved == policy { historyActions(profile) }
                     }
-                }.disabled(client.busy)
-                NativeCard(padding: 14) {
-                    VStack(spacing: 12) {
-                        HStack {
-                            MonitorPicker(selection: $dataset, options: [
-                                ("resources", zh ? "资源采样" : "Resources"), ("workflows", zh ? "任务结果" : "Workflows")
-                            ])
-                            Spacer()
-                            Button(zh ? "导出 CSV…" : "Export CSV…") { export(profile) }
-                                .disabled(!dates.valid || client.info?.first == nil)
-                        }
-                        HStack(spacing: 18) { CalendarFields(dates: $dates, zh: zh) }
-                    }
-                }.disabled(client.busy || saved != policy)
-                Divider()
-                HStack {
-                    CalendarDayField(label: zh ? "清理此日期之前的数据" : "Delete records before", date: $cutoff)
-                    Spacer()
-                    let canDelete = !client.busy && saved == policy && (client.info?.first ?? .infinity) < cutoffDay.timeIntervalSince1970
-                    Button(role: .destructive) { purge(profile) } label: {
-                        Label(zh ? "清理…" : "Delete…", systemImage: "trash")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(canDelete ? LFGN.danger : LFGN.controlLine)
-                            .padding(.horizontal, 12).padding(.vertical, 5)
-                            .background((canDelete ? LFGN.danger : LFGN.controlLine).opacity(0.09),
-                                        in: RoundedRectangle(cornerRadius: 6))
-                    }
-                    .buttonStyle(.plain).disabled(!canDelete)
-                }.disabled(client.busy || saved != policy)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .disabled(client.busy)
             }
             Divider()
             HStack {
-                if client.busy { ProgressView().controlSize(.small) }
-                if let error = client.error {
-                    Text(error).foregroundStyle(LFGN.danger).lineLimit(2).help(error)
-                } else if let note = client.note {
-                    Text(note).foregroundStyle(LFGN.online)
+                if saved == policy {
+                    if client.busy { ProgressView().controlSize(.small) }
+                    if let error = client.error {
+                        Text(error).foregroundStyle(LFGN.danger).lineLimit(2).help(error)
+                    } else if let note = client.note {
+                        Text(note).foregroundStyle(LFGN.online)
+                    }
+                    Spacer()
+                    Button(zh ? "完成" : "Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                } else {
+                    Button(zh ? "取消" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Spacer()
+                    if let profile {
+                        Button((zh ? "应用" : "Apply") + (draft.choice == .all ? "" : "…")) {
+                            apply(profile)
+                        }.buttonStyle(.borderedProminent)
+                    }
                 }
-                Spacer()
-                Button(zh ? "完成" : "Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction).disabled(client.busy || saved != policy)
-            }
+            }.disabled(client.busy)
         }
-        .padding(22).frame(width: 550)
+        .padding(22).frame(width: 550, height: 518)
         .background(LFGN.paper).tint(LFGN.series)
         .environment(\.locale, Locale(identifier: zh ? "zh_CN" : "en_US"))
-        .interactiveDismissDisabled(client.busy || saved != policy)
+        .interactiveDismissDisabled(client.busy)
         .onChange(of: profileID, initial: true) { _, _ in
-            policy = saved
+            draft = ArchivePolicy.Draft(saved)
             if let profile { client.perform(ArchiveOperation(kind: "info"), profile: profile, store: store) }
+        }
+    }
+
+    private var retention: some View {
+        NativeCard(padding: 14) {
+            VStack(spacing: 12) {
+                MonitorPicker(selection: $draft.choice, options: [
+                    (.all, zh ? "全部保留" : "Keep all samples"),
+                    (.summarize, zh ? "汇总旧记录" : "Summarize older data"),
+                    (.delete, zh ? "到期删除" : "Auto-delete")
+                ], expanded: true)
+                if draft.choice == .all {
+                    Text(zh ? "永久保留原始采样和任务结果。" : "Keep original readings and workflow results forever.")
+                        .foregroundStyle(LFGN.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack {
+                        Text(zh ? "保留原始记录" : "Keep full detail for")
+                        Spacer()
+                        MonitorPicker(selection: $draft.days, options: [1,3,7].map {
+                            ($0, zh ? "\($0) 天" : ($0 == 1 ? "1 day" : "\($0) days"))
+                        })
+                    }
+                    if draft.choice == .summarize {
+                        HStack {
+                            Text(zh ? "旧记录汇总间隔" : "Summarize older samples every")
+                            Spacer()
+                            MonitorPicker(selection: $draft.minutes, options: [5,15].map {
+                                ($0, zh ? "\($0) 分钟" : "\($0) min")
+                            })
+                        }
+                    }
+                    Divider()
+                    Label {
+                        Text(consequence).foregroundStyle(LFGN.secondary).fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle")
+                            .foregroundStyle(draft.choice == .delete ? LFGN.danger : LFGN.series)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private var consequence: String {
+        let days = draft.days == 1 ? "1 day" : "\(draft.days) days"
+        if draft.choice == .delete {
+            return zh ? "超过 \(draft.days) 天的采样、汇总和任务结果将被删除。" :
+                "Readings, summaries and workflow results older than \(days) will be deleted."
+        }
+        return zh ? "超过 \(draft.days) 天的原始采样将替换为 \(draft.minutes) 分钟汇总，任务结果保留。" :
+            "After \(days), \(draft.minutes)-minute summaries replace individual readings. Workflow results are kept."
+    }
+
+    @ViewBuilder private func historyActions(_ profile: ServerProfile) -> some View {
+        NativeCard(padding: 14) {
+            VStack(spacing: 12) {
+                HStack {
+                    MonitorPicker(selection: $dataset, options: [
+                        ("resources", zh ? "资源采样" : "Resources"), ("workflows", zh ? "任务结果" : "Workflows")
+                    ])
+                    Spacer()
+                    Button(zh ? "导出 CSV…" : "Export CSV…") { export(profile) }
+                        .disabled(!dates.valid || client.info?.first == nil)
+                }
+                CalendarFields(dates: $dates, zh: zh)
+            }
+        }
+        Divider()
+        HStack {
+            CalendarDayField(label: zh ? "清理此日期之前的数据" : "Delete records before", date: $cutoff)
+            Spacer()
+            let canDelete = (client.info?.first ?? .infinity) < cutoffDay.timeIntervalSince1970
+            Button(role: .destructive) { purge(profile) } label: {
+                Label(zh ? "清理…" : "Delete…", systemImage: "trash")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(canDelete ? LFGN.danger : LFGN.controlLine)
+                    .padding(.horizontal, 12).padding(.vertical, 5)
+                    .background((canDelete ? LFGN.danger : LFGN.controlLine).opacity(0.09),
+                                in: RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain).disabled(!canDelete)
         }
     }
 
@@ -657,11 +700,8 @@ struct ArchivePanel: View {
     private func apply(_ server: ServerProfile) {
         guard let index = store.preferences.profiles.firstIndex(where: { $0.id == server.id }) else { return }
         if policy.mode != .original {
-            let detail = policy.mode == .rolling
-                ? (zh ? "下次采样将删除超过 \(policy.days) 天的原始采样、归档和任务结果。此操作不可撤销。"
-                      : "The next sample deletes raw data, archives and workflow results older than \(policy.days) days. This cannot be undone.")
-                : (zh ? "超过 \(policy.days) 天的原始数据将转为分时统计，无法还原逐次采样。任务结果会保留。"
-                      : "Older samples will be replaced by summaries after \(policy.days) days. Original readings cannot be restored. Workflow outcomes are kept.")
+            let detail = consequence + (zh ? " 下次成功采样时生效，无法撤销。" :
+                " This takes effect on the next successful sample and cannot be undone.")
             guard confirm(zh ? "更改 \(server.title) 的保存策略？" : "Change retention for \(server.title)?",
                           detail, zh ? "确认更改" : "Change Retention") else { return }
         }

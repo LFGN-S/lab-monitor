@@ -376,7 +376,7 @@ final class MonitorStore {
             if msg.sampled == true { isRefreshing = false }
             if msg.scanned == true { isScanningDisk = false }
             onStateUpdated?(data)
-            if msg.sampled == true && data.ok && (selectedSection == .trends || selectedSection == .workflows) {
+            if msg.sampled == true && data.ok && (displayWindow != nil || selectedSection == .workflows) {
                 requestRange()
             }
         }
@@ -384,8 +384,8 @@ final class MonitorStore {
         if let id = msg.requestID, id == requestID {
             loadingHistory = false
             historyError = msg.historyError
-            if let data = msg.history {
-                plots[trendWindow] = CachedPlot(data: data, sampledAt: snapshot?.timestamp, pixels: pixels)
+            if let data = msg.history, let window = displayWindow {
+                plots[window] = CachedPlot(data: data, sampledAt: snapshot?.timestamp, pixels: pixels)
                 plot = data
             }
             if let page = msg.workflows {
@@ -427,6 +427,21 @@ final class MonitorStore {
         requestRange()
     }
 
+    // Storage shares the 24h cache without changing the user's Trends selection.
+    private var displayWindow: TrendWindow? {
+        switch selectedSection {
+        case .trends: return trendWindow
+        case .storage: return .preset(.hours24)
+        default: return nil
+        }
+    }
+
+    var diskThreshold: Double? {
+        if let limit = snapshot?.disk.threshold { return limit }
+        guard let limit = profile?.threshold, limit > 0 else { return nil }
+        return Double(limit)
+    }
+
     private func requestRange() {
         guard let worker else { return }
         let pending = requestID != nil && loadingHistory
@@ -434,14 +449,14 @@ final class MonitorStore {
         historyError = nil
         loadingHistory = false
         var request: HistoryRequest?
-        if dashboardVisible && selectedSection == .trends {
-            let cached = plots[trendWindow]
+        if dashboardVisible, let window = displayWindow {
+            let cached = plots[window]
             if plot?.id != cached?.data.id { plot = cached?.data }
             let fixedPast: Bool
-            if case .dates(_, let end) = trendWindow { fixedPast = end < Date() }
+            if case .dates(_, let end) = window { fixedPast = end < Date() }
             else { fixedPast = false }
             if cached == nil || cached?.pixels != pixels || (!fixedPast && cached?.sampledAt != snapshot?.timestamp) {
-                request = trendWindow.request(pixels: pixels)
+                request = window.request(pixels: pixels)
             }
         } else if dashboardVisible && selectedSection == .workflows {
             request = HistoryRequest(kind: "tasks", page: taskPageIndex, status: taskFilter)

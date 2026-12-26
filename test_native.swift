@@ -32,6 +32,16 @@ enum NativeChecks {
         // A 3.0 profile has no archive field, regardless of its old rolling window.
         let original = try JSONDecoder().decode(ServerProfile.self, from: JSONEncoder().encode(profile))
         precondition((original.archive ?? ArchivePolicy(days: 1)).mode == .original)
+        for mode in [ArchivePolicy.Mode.original, .compact5, .compact15, .rolling] {
+            let saved = ArchivePolicy(mode: mode, days: 3)
+            var draft = ArchivePolicy.Draft(saved)
+            precondition(draft.policy(from: saved) == saved)
+            draft.choice = .summarize
+            draft.days = 1
+            precondition(draft.policy(from: saved) == ArchivePolicy(mode: mode == .compact15 ? .compact15 : .compact5, days: 1))
+            draft.choice = .all
+            precondition(draft.policy(from: saved) == ArchivePolicy(days: 3))
+        }
         var compact = original
         compact.archive = ArchivePolicy(mode: .compact15, days: 3)
         var managed = Preferences(profiles: [compact], selected: compact.id)
@@ -55,6 +65,16 @@ enum NativeChecks {
         precondition(plot.series["sample_pct"]?[0]?.mean == 0 && plot.series["sample_pct"]?[1]?.high == 100)
         precondition(plot.index(at: 1200) == nil && plot.index(at: 3301) == 1 && plot.index(at: 9) == 0)
         precondition(plot.index(at: 4100) == nil && plot.series["disk_free_gb"]?[0] == nil)
+        precondition(TrendValue.diskRange(99_950, 100_000) == 99_945...100_005)
+        precondition(TrendValue.diskRange(0, 0) == 0...2)
+        precondition(TrendValue.diskRange(480, 480) == 479...481)
+        let devices = try JSONDecoder().decode([GPUMetrics].self, from: Data("""
+        [{"index":0,"name":"GPU","util_pct":0,"used_mib":32000,"total_mib":32000},
+         {"index":1,"name":"GPU","used_mib":0,"total_mib":32000},
+         {"index":2,"name":"GPU","used_mib":0}]
+        """.utf8))
+        precondition(devices[0].utilPct == 0 && devices[0].vramPct == 100)
+        precondition(devices[1].vramPct == 0 && devices[2].vramPct == nil)
 
         // Inspection must preserve order, use new measurements and drop a reused PID.
         func task(_ pid: Int, _ start: String, _ cores: Double) throws -> WorkflowInfo {
@@ -142,7 +162,8 @@ enum NativeChecks {
           case "$command" in
             *trends*)
               echo '{"requestID":"00000000-0000-0000-0000-000000000000","historyError":"stale"}'
-              echo '{"requestID":"'"$id"'","history":{"start":0,"end":600,"points":[],"cards":{},"stats":{}}}'
+              hours=$(printf '%s' "$command" | sed -n 's/.*"hours":\\([0-9]*\\).*/\\1/p')
+              echo '{"requestID":"'"$id"'","history":{"start":0,"end":'"$((hours * 3600))"',"points":[],"cards":{},"stats":{}}}'
               ;;
             *tasks*)
               echo '{"requestID":"'"$id"'","workflows":{"status":"all","rows":[],"total":147,"page":0,"limit":20}}'
@@ -179,6 +200,13 @@ enum NativeChecks {
         }
         precondition(store.plot != nil && store.historyError == nil)
         let cached = store.plot?.id
+        precondition(store.plot?.end == 90 * 86400)
+        store.selectedSection = .storage
+        for _ in 0..<200 {
+            if store.plot != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(store.plot?.end == 86400 && store.trendWindow == .preset(.days90))
         store.selectedSection = .workflows
         for _ in 0..<200 {
             if store.workflowPage != nil { break }

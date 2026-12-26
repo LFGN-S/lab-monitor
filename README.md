@@ -1,4 +1,4 @@
-# Lab Monitor 3.1.1
+# Lab Monitor 3.1.2
 
 A read-only native macOS dashboard for Linux servers over the system OpenSSH client. The SwiftUI app owns a bundled Python worker. They exchange JSON over inherited private pipes. There is no web server, browser dashboard, local TCP port or separate background installation.
 
@@ -9,22 +9,25 @@ Open Lab Monitor.app. The sidebar gear and `⌘,` open the same Settings window.
 Settings opens centered over the dashboard, adjusting at display edges to stay visible. If the dashboard is hidden or minimized, Settings uses the center of the active display's usable area. Bringing an open Settings window forward preserves its position.
 
 - **Servers** activates the first profile. Saving another leaves monitoring on the current server. Switch with **Use Server** or the lower-left selector. Switching pauses sampling and alerts on the previous host. Remote work continues. A connection test uses a fresh session, checks any saved identity and skips directory scans. Closing settings or changing the draft cancels the test.
-- **General** controls language, theme, detail zoom, landing page, launch at login and menu bar. System language selects Simplified Chinese for Chinese locales and English otherwise. Zoom shortcuts are ⌘+, ⌘− and ⌘0.
+- **General** controls language, theme, detail zoom, landing page, launch at login and menu bar. System language selects Simplified Chinese for Chinese locales and English otherwise. Zoom shortcuts are ⌘+ or ⌘=, ⌘− and ⌘0. The Edit menu routes standard editing shortcuts to the focused field.
 - **Launch at login** is optional. Enable it in General to start monitoring with just the menu bar icon after login. Choose **Open Dashboard** or open the app manually to bring up the window and Dock icon. If you usually hide the menu bar icon, it remains available until you open the dashboard. The switch reflects macOS login item status. If approval is needed, use the System Settings button. Demo mode cannot change login items.
 - **Monitoring** offers 15, 30, 60, 120 or 300 second samples, manual or periodic directory scans, per-server history and notification preferences. Apply sampling changes explicitly. Notification delivery depends on macOS permission and Focus.
-- **Overview** shows six-hour resource sparklines and one row per active Snakemake workflow. Select a row to open its details in **Processes**. **View all** opens the full list. The sidebar badge counts active workflows.
+- **Overview** shows the last six hours, leaving gaps where readings are missing. Memory usage represents the whole host. Personal RSS is reported separately because processes can share pages. Each GPU has separate utilization and VRAM meters. Select a workflow to open its details in **Processes**. **View all** opens the full list. The sidebar badge counts active workflows.
 - **Processes** keeps the workflow order stable while details are open. New samples update the figures and new jobs appear at the end. Expand a task to see its PID, directory, log timing and child processes. Workflow History filters outcomes and loads 20 per page. Sampling can miss short jobs. Restricted process visibility limits attribution. RSS can count shared pages more than once.
 - **Trends** covers 6 hours to 90 days, plus custom local calendar dates. The selected range controls what you see and has no effect on retention. Hover or drag to compare the plots at one time. The shared header shows the selected time and the sample count for averages. A refresh keeps the selected instant while it remains available. Missing data breaks the curve. GPU comparisons use device UUIDs to distinguish cards that reuse a slot.
+- **GPU charts** show GPU 0 in solid blue and GPU 1 in dashed violet. Both colors match Overview. The black and gold pair compares personal and total CPU or memory.
+- **Storage** reuses the local 24-hour trend. Red sections show free space below the current limit. Historical thresholds were never recorded. The personal directory table uses a separate scan time and reports each directory's share of the personal total. It lists the largest entries returned by the scan. Older cached sizes rounded to zero appear as <0.01 GiB.
 - **Overview** and **Storage** compare free space with the nearest valid reading around one hour or one day ago. If the usual sampling tolerance is exceeded, the label shows the actual elapsed time. A dash means there was no usable comparison within 10 minutes of the hourly target or 30 minutes of the daily target.
+- **Connection status** directs you to server settings for configuration problems or offers a retry for temporary failures. The menu bar labels the last known readings with their time and a stale indicator when the connection drops.
 
 ## History and export
 
-**Keep originals forever** is the default for existing and new profiles. Upgrading from 3.0 preserves existing preferences and stops automatic expiry of raw resource samples, GPU readings and workflow outcomes. Local disk usage grows with sampling frequency and the number of devices.
+**Keep all samples** retains original resource samples, GPU readings and workflow outcomes indefinitely. This is the default for new profiles and existing profiles without an explicit policy. The app preserves prior choices. Short error excerpts expire separately. Local disk usage grows with sampling frequency and the number of devices.
 
-Open **Settings → Monitoring → Manage Archive** to see the recorded dates, counts and estimated space in use. With multiple saved servers you can choose any profile without connecting to it. Under permanent retention, the summary count appears only if summaries exist. Archive actions are local and are unavailable in demo mode.
+Open **Settings → Monitoring → Manage History** to see the recorded dates, counts and estimated space in use. With multiple saved servers you can choose any profile without connecting to it. Under permanent retention, the summary count appears only if summaries exist. Cancel or press Esc to discard an unapplied change. History management is local and unavailable in demo mode.
 
 - **Export CSV** writes resources or workflow outcomes for the inclusive dates you choose. Timestamps use UTC. Raw resource exports have one row per sample. Exports containing summaries include the observation counts, time bounds, means and extrema. Blank values indicate missing readings. Device UUIDs and workflow names can identify sensitive work. Keep exports private.
-- **Archive · 5 min** and **Archive · 15 min** keep 1, 3 or 7 days of raw readings and replace earlier complete UTC hours with permanent summaries. Summaries split at sampling gaps or device and metric changes. Workflow outcomes are retained.
+- **Summarize older data** keeps 1, 3 or 7 days of raw readings and replaces earlier complete UTC hours with permanent 5- or 15-minute summaries. Summaries split at sampling gaps or device and metric changes. Workflow outcomes are retained.
 - **Auto-delete** keeps only the selected 1, 3 or 7 days of readings, summaries and outcomes. Both automatic policies require confirmation and run on subsequent successful samples for that profile. Inactive servers are untouched.
 - **Delete records before** clears history before the start of the selected local day after confirmation. A summary that spans the cutoff is kept intact. SQLite can reuse freed pages without immediately shrinking its file. Changing back to permanent retention cannot restore deleted or compacted originals.
 
@@ -54,7 +57,7 @@ Version 3.1 migrates the existing 3.0 workflow cache once per database. It never
 
 ## Build and checks
 
-Use a current macOS SDK with SwiftUI, Charts and Observation support, Xcode command line tools, librsvg, CPython 3.13 and PyInstaller 6.22.3. Build to a fresh destination, quit the old app and replace it after verifying the signature. The worker shares a signed runtime inside the app to avoid unpacking on every launch. Local builds are ad hoc signed for the build machine, with no Developer ID notarization.
+Use a current macOS SDK with SwiftUI and Observation support, Xcode command line tools, librsvg, CPython 3.13 and PyInstaller 6.22.3. Build to a fresh destination, quit the old app and replace it after verifying the signature. The worker shares a signed runtime inside the app to avoid unpacking on every launch. Local builds are ad hoc signed for the build machine, with no Developer ID notarization.
 
 ```sh
 python3 -m venv .venv
@@ -65,6 +68,23 @@ open -n "dist/Lab Monitor.app" --args --demo
 ```
 
 Demo mode uses simulated data, isolated temporary history and no SSH or notifications. The build runs the Python suite and a standalone Swift test executable in a temporary directory. Tests cover migration, saved identities, cancellation, malformed messages, EOF, profile changes, SSH alias parsing, retry timing, sampling, GPU identities, retention and workflow tracking.
+
+### 3.1.2 verification
+
+All 34 Python tests and the native Swift checks passed. They cover small directory sizes, disk scale bounds, missing VRAM readings, policy round trips and the separate Storage and Trends time selections. Native previews used simulated data in English and Chinese, both appearances and multiple window widths. Checks included the busy scan button, a six-digit disk scale, a five-digit hover count, short sparklines, stale readings, small and large process tables, retention labels and reversed dates. An isolated AppKit menu matched cut, paste, undo, redo and both zoom-in shortcuts without accessing the user's clipboard.
+
+The same optimized offscreen harness replayed 66 cursor moves after four warm-ups per run at 986 × 756 points. Each row reports the two run medians in milliseconds per version, rounded to one decimal. The order was 3.1.1, 3.1.2, 3.1.2, 3.1.1. No cursor move redrew the static curves.
+
+| Synthetic series | 3.1.1 | 3.1.2 |
+| --- | --- | --- |
+| 24 hours, English, light | 2.9 / 3.9 | 3.1 / 3.2 |
+| 24 hours, Chinese, dark | 3.5 / 3.2 | 3.2 / 3.3 |
+| 7 days, English, light | 3.4 / 5.5 | 5.3 / 5.6 |
+| 7 days, Chinese, dark | 7.3 / 5.9 | 6.1 / 5.0 |
+
+The seven-day light runs were slower on average in 3.1.2. Run times varied in both versions. These measurements include layout, drawing and layer submission, excluding physical display latency.
+
+The installed app and extracted ZIP passed strict signature checks. The packaged worker returned dual-GPU and disk history across range changes in demo mode. After relaunch, the live Storage page was online and Manage History still showed Keep all samples. The configuration matched byte for byte, the pre-upgrade sample and device rows matched, SQLite integrity checks passed and new readings arrived for both GPUs.
 
 ### 3.1.1 verification
 

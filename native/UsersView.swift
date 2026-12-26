@@ -118,7 +118,7 @@ struct UsersView: View {
                     }
 
                     .help(zh ? "占比按整机容量计算，RSS 可能重复统计共享内存。" : "Shares use host capacity. RSS may count shared pages twice.")
-                } else {
+                } else if store.isConnecting {
                     ContentUnavailableView(
                         zh ? "等待数据" : "Waiting for Telemetry",
                         systemImage: "person.2"

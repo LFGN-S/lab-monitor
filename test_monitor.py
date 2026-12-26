@@ -256,6 +256,15 @@ Waiting for job...
             self.assertGreater(len(scan_direct["entries"]), 0)
 
 
+    def test_directory_scan_preserves_small_sizes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(server.LabMonitorService, "_run_ssh") as run:
+            svc = server.LabMonitorService(ssh_host="example", target_user="demo", home_dir="/home/demo",
+                                           mount_point="/home", interval_s=60, db_path=Path(tmp) / "test.db")
+            svc._latest_snapshot = {"timestamp": time.time()}
+            run.return_value = subprocess.CompletedProcess([], 0, "4096\t/home/demo\n4096\t/home/demo/cache\n")
+            data = svc.scan_home_disk()
+            self.assertEqual(data["entries"][1], {"name": "cache", "gb": 4096 / 1024**3})
+
     def test_private_pipe(self):
         msg = dict(mode="demo", profile=dict(id=str(server.uuid.uuid4()), host="sample",
                    user="demo", home="/home/demo", mount="/home"), settings=dict(interval=60, scan=0, days=7))

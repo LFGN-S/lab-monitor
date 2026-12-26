@@ -177,8 +177,8 @@ struct GPUMetrics: Decodable, Identifiable {
         name.replacingOccurrences(of: "NVIDIA ", with: "")
     }
 
-    var vramPct: Double {
-        guard let usedMib, let totalMib, totalMib > 0 else { return 0 }
+    var vramPct: Double? {
+        guard let usedMib, let totalMib, totalMib > 0 else { return nil }
         return min(100, (usedMib / totalMib) * 100.0)
     }
 
@@ -410,6 +410,13 @@ struct HistoryPoint: Decodable, Identifiable {
 
 struct TrendValue {
     let mean, low, high: Double
+
+    // Disk headroom varies with the observed swing, not the size of the volume.
+    static func diskRange(_ low: Double, _ high: Double) -> ClosedRange<Double> {
+        let margin = max(0.5, (high - low) * 0.1)
+        let bottom = max(0, floor(low - margin))
+        return bottom...max(bottom + 2, ceil(high + margin))
+    }
 }
 
 struct HistoryResponse: Decodable, Identifiable {
@@ -480,6 +487,32 @@ struct ArchivePolicy: Codable, Equatable {
     enum Mode: String, Codable { case original, compact5, compact15, rolling }
     var mode: Mode = .original
     var days = 7
+
+    // Keep presentation choices separate from the persisted worker protocol.
+    struct Draft {
+        enum Choice { case all, summarize, delete }
+        var choice: Choice
+        var days: Int
+        var minutes: Int
+
+        init(_ saved: ArchivePolicy = ArchivePolicy()) {
+            switch saved.mode {
+            case .original: choice = .all
+            case .compact5, .compact15: choice = .summarize
+            case .rolling: choice = .delete
+            }
+            days = saved.days
+            minutes = saved.mode == .compact15 ? 15 : 5
+        }
+
+        func policy(from saved: ArchivePolicy) -> ArchivePolicy {
+            switch choice {
+            case .all: return ArchivePolicy(days: saved.days)
+            case .summarize: return ArchivePolicy(mode: minutes == 15 ? .compact15 : .compact5, days: days)
+            case .delete: return ArchivePolicy(mode: .rolling, days: days)
+            }
+        }
+    }
 }
 
 struct ArchiveInfo: Decodable {

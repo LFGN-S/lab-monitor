@@ -252,11 +252,14 @@ final class MenuReadingsView: NSView {
         y += 11
     }
 
-    init(_ snap: Snapshot, zh: Bool, demo: Bool) {
+    init(_ snap: Snapshot, zh: Bool, demo: Bool, profile: String?, stale: Bool) {
         super.init(frame: NSRect(x: 0, y: 0, width: 304, height: 1))
-        let host = (demo ? "Demo · " : "") + snap.hostname
-        label(host, from: inset, to: 192, weight: .semibold)
-        label(Fmt.clock(snap.timestamp), from: 192, to: right, trailing: true, color: .secondaryLabelColor, size: 12)
+        let host = (demo ? "Demo · " : "") + (profile ?? snap.hostname)
+        let split: CGFloat = stale ? 138 : 192
+        label(host, from: inset, to: split, weight: .semibold)
+        let timestamp = stale ? (zh ? "过期 · " : "Stale · ") + Fmt.stamp(snap.timestamp) : Fmt.clock(snap.timestamp)
+        label(timestamp, from: split, to: right, trailing: true,
+              color: stale ? .systemRed : .secondaryLabelColor, size: 12)
         y += 24
         separator()
         let cpuVal = (snap.cpu.estimated == true ? "~" : "") + String(format: "%.1f%%", snap.cpu.effectiveBusyPct)
@@ -358,6 +361,10 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                     menu.addItem(.separator())
                 } else {
                     let item = menu.addItem(withTitle: label, action: action, keyEquivalent: key)
+                    if key == "=" {
+                        item.isHidden = true
+                        item.allowsKeyEquivalentWhenHidden = true
+                    }
                     if action == #selector(settingsAction) || action == #selector(larger) || action == #selector(smaller) || action == #selector(actualSize) ||
                        action == #selector(refreshAction) ||
                        action == #selector(selectOverview) || action == #selector(selectWorkflows) ||
@@ -374,11 +381,17 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             (zh ? "退出 Lab Monitor" : "Quit Lab Monitor", #selector(NSApplication.terminate(_:)), "q")
         ])
         addMenu(zh ? "编辑" : "Edit", [
+            (zh ? "撤销" : "Undo", Selector(("undo:")), "z"),
+            (zh ? "重做" : "Redo", Selector(("redo:")), "Z"),
+            ("---", nil, ""),
+            (zh ? "剪切" : "Cut", #selector(NSText.cut(_:)), "x"),
             (zh ? "复制" : "Copy", #selector(NSText.copy(_:)), "c"),
+            (zh ? "粘贴" : "Paste", #selector(NSText.paste(_:)), "v"),
             (zh ? "全选" : "Select All", #selector(NSText.selectAll(_:)), "a")
         ])
         addMenu(zh ? "显示" : "View", [
             (zh ? "放大" : "Zoom In", #selector(larger), "+"),
+            (zh ? "放大" : "Zoom In", #selector(larger), "="),
             (zh ? "缩小" : "Zoom Out", #selector(smaller), "-"),
             (zh ? "实际大小" : "Actual Size", #selector(actualSize), "0"),
             ("---", nil, ""),
@@ -443,12 +456,16 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let menu = NSMenu()
         let summaryItem = NSMenuItem()
 
-        if store.liveStatus == .online, let state, let snap = state.snapshot {
+        if let snap = store.snapshot {
+            let stale = store.liveStatus != .online
+            let demo = store.state?.demo == true
             let est = snap.cpu.estimated == true ? "~" : ""
             let cpuStr = est + String(format: "%.1f%%", snap.cpu.effectiveBusyPct)
             let low = snap.disk.alert
-            statusItem.button?.toolTip = (state.demo ? "Demo · " : "") + "CPU " + cpuStr + (low ? (zh ? " · 磁盘空间不足" : " · Low disk space") : "")
-            summaryItem.view = MenuReadingsView(snap, zh: zh, demo: state.demo)
+            statusItem.button?.toolTip = stale
+                ? (zh ? "数据过期 · " : "Stale · ") + Fmt.stamp(snap.timestamp)
+                : (demo ? "Demo · " : "") + "CPU " + cpuStr + (low ? (zh ? " · 磁盘空间不足" : " · Low disk space") : "")
+            summaryItem.view = MenuReadingsView(snap, zh: zh, demo: demo, profile: store.profile?.title, stale: stale)
         } else {
             let message: String
             switch store.liveStatus {

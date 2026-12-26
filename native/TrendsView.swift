@@ -71,13 +71,24 @@ private struct TrendTimestamp: NSViewRepresentable {
             let time = NSAttributedString(string: Fmt.stamp(point.ts), attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium),
                 .foregroundColor: NSColor(LFGN.secondary)])
-            time.draw(at: CGPoint(x: 0, y: 3))
+            var y = (bounds.height - time.size().height) / 2
             if let count = point.count {
-                let caption = model.zh ? "\(count) 次均值" : "Avg · \(count) samples"
-                NSAttributedString(string: caption, attributes: [
-                    .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor(LFGN.label)
-                ]).draw(at: CGPoint(x: time.size().width+8, y: 4))
+                func caption(_ string: String) -> NSAttributedString {
+                    NSAttributedString(string: string, attributes: [
+                        .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor(LFGN.label)])
+                }
+                let x = time.size().width + 8
+                let full = caption(model.zh ? "\(count) 次均值" : "Avg · \(count) samples")
+                let text = x + full.size().width <= bounds.width ? full :
+                    caption(model.zh ? "均值 · \(count)" : "Avg · \(count)")
+                if x + text.size().width <= bounds.width {
+                    text.draw(at: CGPoint(x: x, y: y + 1))
+                } else {
+                    y = 0
+                    text.draw(at: CGPoint(x: 0, y: 16))
+                }
             }
+            time.draw(at: CGPoint(x: 0, y: y))
         }
     }
 }
@@ -140,16 +151,15 @@ struct TrendsView: View {
     @ViewBuilder private var heading: some View {
         let title = HStack(spacing: 14) {
             Text(zh ? "历史趋势" : "Resource Trends")
-                .font(.system(size: 23, design: .serif)).foregroundStyle(LFGN.ink)
+                .font(.system(size: 23, design: .serif)).foregroundStyle(LFGN.ink).fixedSize()
             TrendTimestamp(cursor: cursor, plot: store.plot, zh: zh)
-                .frame(width: 222, height: 22)
+                .frame(minWidth: 116, maxWidth: .infinity, minHeight: 32, maxHeight: 32)
         }
         let periods = MonitorPicker(selection: Bindable(store).trendWindow,
                                     options: HistoryRange.allCases.map { (.preset($0), $0.label(zh: zh)) })
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) {
-                title.fixedSize()
-                Spacer(minLength: 6)
+                title
                 periods
                 calendarButton.fixedSize()
             }
@@ -204,7 +214,7 @@ struct TrendsView: View {
         let disk = TrendCard(data: data, cursor: cursor, zh: zh,
                              title: zh ? "剩余空间（GiB）" : "Disk free (GiB)",
                              primary: "disk_free_gb", primaryLabel: zh ? "剩余" : "Free",
-                             alert: store.diskAlertActive && data.end >= Date().timeIntervalSince1970 - 3600)
+                             threshold: store.diskThreshold)
         row {
             TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "CPU（核）" : "CPU (cores)",
                       primary: "mine_cores", primaryLabel: zh ? "我的" : "Mine",
@@ -237,10 +247,10 @@ struct TrendsView: View {
             row {
                 TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "GPU 利用率（%）" : "GPU usage (%)",
                           primary: a+"_pct", primaryLabel: label(a), secondary: b.map { $0+"_pct" },
-                          secondaryLabel: b.map(label), capacity: 100, dashed: true)
+                          secondaryLabel: b.map(label), capacity: 100, gpuSlots: group.compactMap { data.cards[$0] })
                 TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "显存（GiB）" : "VRAM (GiB)",
                           primary: a+"_gib", primaryLabel: label(a), secondary: b.map { $0+"_gib" },
-                          secondaryLabel: b.map(label), capacity: ceil(capacity), dashed: true)
+                          secondaryLabel: b.map(label), capacity: ceil(capacity), gpuSlots: group.compactMap { data.cards[$0] })
             }
         }
     }
@@ -255,21 +265,26 @@ private struct TrendCard: View {
     var secondary: String? = nil
     var secondaryLabel: String? = nil
     var capacity: Double = 0
-    var dashed = false
-    var alert = false
+    var gpuSlots: [Int] = []
+    var threshold: Double?
 
     var body: some View {
         let stats = [data.stats[primary], secondary.flatMap { data.stats[$0] }].compactMap { $0 }
         let minValue = stats.compactMap(\.first).min() ?? 0
         let maxValue = stats.compactMap(\.last).max() ?? 0
-        let low = primary == "disk_free_gb" ? max(0, floor(minValue - max(1, maxValue-minValue)*0.1)) : 0
-        let high = max(low+1, capacity, maxValue <= capacity ? capacity : ceil(maxValue*1.05))
-        let bounds = TrendScale(low: low, high: high, start: data.start, end: data.end)
-        let style = TrendStyle(primary: primary, secondary: secondary, dashed: dashed, alert: alert, zh: zh)
+        let range = primary == "disk_free_gb" ? TrendValue.diskRange(minValue, maxValue) :
+            0...max(1, capacity, maxValue <= capacity ? capacity : ceil(maxValue*1.05))
+        let bounds = TrendScale(range, data: data)
+        let style = TrendStyle(primary: primary, secondary: secondary, gpuSlots: gpuSlots, threshold: threshold, zh: zh)
         NativeCard(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(LFGN.ink)
-                    .lineLimit(1).frame(height: 17)
+                HStack {
+                    Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(LFGN.ink)
+                    if let threshold, threshold > minValue, !stats.isEmpty {
+                        Spacer(minLength: 2)
+                        ThresholdLabel(limit: threshold, zh: zh)
+                    }
+                }.lineLimit(1).frame(height: 17)
                 if stats.isEmpty {
                     Text(zh ? "暂无读数" : "No readings").foregroundStyle(LFGN.label)
                         .frame(maxWidth: .infinity, minHeight: 230)
@@ -305,20 +320,72 @@ private struct TrendCard: View {
     }
 }
 
+private struct ThresholdLabel: View {
+    let limit: Double
+    let zh: Bool
+    var body: some View {
+        HStack(spacing: 4) {
+            HStack(spacing: 2) { ForEach(0..<3, id: \.self) { _ in Rectangle().frame(width: 4, height: 1) } }
+            Text(zh ? "当前阈值 \(Fmt.cores(limit))" : "Current limit \(Fmt.cores(limit))")
+        }.font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.danger)
+            .help(zh ? "按当前阈值标记低于此值的读数。" : "Readings below the current threshold are marked in red.")
+    }
+}
+
+struct StorageTrend: View {
+    let data: HistoryResponse
+    let threshold: Double?
+    let zh: Bool
+
+    var body: some View {
+        let key = "disk_free_gb"
+        let stats = data.stats[key]
+        let range = TrendValue.diskRange(stats?.first ?? 0, stats?.last ?? 0)
+        let scale = TrendScale(range, data: data, compact: true)
+        let style = TrendStyle(primary: key, threshold: threshold, zh: zh)
+        StaticCurves(data: data, scale: scale, style: style).equatable()
+    }
+}
+
 private struct TrendStyle: Equatable {
     let primary: String
-    let secondary: String?
-    let dashed: Bool
-    let alert: Bool
+    var secondary: String?
+    var gpuSlots: [Int] = []
+    var threshold: Double?
     let zh: Bool
-    var ink: Color { alert ? LFGN.danger : LFGN.ink }
+
+    // A lone odd-numbered card keeps its violet dashed line. UUID remains
+    // the series key even when two historical cards have shared a slot.
+    var primaryDashed: Bool { gpuSlots.first.map { !$0.isMultiple(of: 2) } ?? false }
+    var secondaryDashed: Bool { !gpuSlots.isEmpty && !primaryDashed }
+    var ink: Color { gpuSlots.first.map(LFGN.gpu) ?? LFGN.ink }
+    var other: Color { gpuSlots.dropFirst().first.map(LFGN.gpu) ?? LFGN.series }
 }
 
 private struct TrendScale: Equatable {
     let low, high, start, end: Double
+    let ticks: [Double]
+    let left: CGFloat
+    let compact: Bool
+
+    init(_ range: ClosedRange<Double>, data: HistoryResponse, compact: Bool = false) {
+        low = range.lowerBound
+        high = range.upperBound
+        start = data.start
+        end = data.end
+        self.compact = compact
+        let step = (high - low) / 4
+        let magnitude = pow(10.0, floor(log10(step)))
+        let tick = ([1.0, 2.0, 2.5, 5.0, 10.0].first { $0 * magnitude >= step } ?? 10) * magnitude
+        ticks = Array(stride(from: ceil(low / tick) * tick, through: high + tick * 0.001, by: tick))
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        let widest = ticks.map { (Fmt.cores($0) as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+        left = compact ? 3 : max(40, ceil(widest) + 9)
+    }
+
     func rect(_ size: CGSize) -> CGRect {
-        let left: CGFloat = high >= 10000 ? 49 : 40
-        return CGRect(x: left, y: 9, width: max(1, size.width - left - 4), height: max(1, size.height - 33))
+        let top: CGFloat = compact ? 21 : 9
+        return CGRect(x: left, y: top, width: max(1, size.width - left - 4), height: max(1, size.height - top - 24))
     }
     func x(_ ts: Double, in rect: CGRect) -> CGFloat {
         rect.minX + (ts-start)/max(end-start, 1) * rect.width
@@ -342,30 +409,52 @@ private struct StaticCurves: View, Equatable {
         Canvas { context, size in
             let rect = scale.rect(size)
             axes(&context, rect)
-            if let key = style.secondary, !style.dashed {
-                draw(key, color: LFGN.series, dashed: false, context: &context, rect: rect)
+            if let limit = style.threshold, limit > scale.low, limit < scale.high {
+                let y = scale.y(limit, in: rect)
+                var line = Path()
+                line.move(to: CGPoint(x: rect.minX, y: y))
+                line.addLine(to: CGPoint(x: rect.maxX, y: y))
+                context.stroke(line, with: .color(LFGN.danger.opacity(0.55)),
+                               style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
             }
-            draw(style.primary, color: style.ink, dashed: false, context: &context, rect: rect)
-            if let key = style.secondary, style.dashed {
-                // Draw the dashed GPU last, so both cards remain visible at equal usage.
-                draw(key, color: LFGN.series, dashed: true, context: &context, rect: rect)
+            if let key = style.secondary, !style.secondaryDashed {
+                draw(key, color: style.other, dashed: false, context: &context, rect: rect)
+            }
+            draw(style.primary, color: style.ink, dashed: style.primaryDashed, context: &context, rect: rect)
+            if let key = style.secondary, style.secondaryDashed {
+                draw(key, color: style.other, dashed: true, context: &context, rect: rect)
             }
         }
     }
 
     private func axes(_ ctx: inout GraphicsContext, _ r: CGRect) {
-        let step = (scale.high - scale.low) / 4
-        let magnitude = pow(10.0, floor(log10(step)))
-        let tick = ([1.0, 2.0, 2.5, 5.0, 10.0].first { $0 * magnitude >= step } ?? 10) * magnitude
-        let first = ceil(scale.low / tick) * tick
-        for value in stride(from: first, through: scale.high + tick*0.001, by: tick) {
+        for value in scale.ticks {
             let y = scale.y(value, in: r)
             var grid = Path()
             grid.move(to: CGPoint(x: r.minX,y: y))
             grid.addLine(to: CGPoint(x: r.maxX,y: y))
             ctx.stroke(grid, with: .color(LFGN.line), lineWidth: 0.6)
-            let label = Text(Fmt.cores(value)).font(.system(size: 12).monospacedDigit()).foregroundColor(LFGN.label)
-            ctx.draw(label, at: CGPoint(x: r.minX-6, y: y), anchor: .trailing)
+            if !scale.compact {
+                let label = Text(Fmt.cores(value)).font(.system(size: 12).monospacedDigit()).foregroundColor(LFGN.label)
+                ctx.draw(label, at: CGPoint(x: r.minX-6, y: y), anchor: .trailing)
+            }
+        }
+        if scale.compact {
+            let y = r.maxY + 16
+            let end = Date(timeIntervalSince1970: scale.end)
+            let recent = abs(end.timeIntervalSinceNow) < 120
+            let labels = recent ? (style.zh ? ["24 小时前", "12 小时前", "现在"] : ["24h ago", "12h ago", "Now"]) :
+                [-86400, -43200, 0].map { Fmt.shortClock(end.addingTimeInterval($0)) }
+            ctx.draw(text(labels[0]), at: CGPoint(x: r.minX, y: y), anchor: .leading)
+            ctx.draw(text(labels[1]), at: CGPoint(x: r.midX, y: y))
+            ctx.draw(text(labels[2]), at: CGPoint(x: r.maxX, y: y), anchor: .trailing)
+            ctx.draw(text((style.zh ? "最高 " : "Peak ") + Fmt.cores(data.stats[style.primary]?.last) + " GiB"),
+                     at: CGPoint(x: r.minX, y: 8), anchor: .leading)
+            if let limit = style.threshold {
+                let caption = style.zh ? "当前阈值 \(Fmt.cores(limit)) GiB" : "\(Fmt.cores(limit)) GiB threshold"
+                ctx.draw(text(caption), at: CGPoint(x: r.maxX, y: 8), anchor: .trailing)
+            }
+            return
         }
         let span = scale.end - scale.start
         let start = Date(timeIntervalSince1970: scale.start)
@@ -461,13 +550,33 @@ private struct StaticCurves: View, Equatable {
             }
             previous = pt
         }
+        if scale.compact, let pt = previous {
+            dots.addEllipse(in: CGRect(x: pt.x - 3, y: pt.y - 3, width: 6, height: 6))
+        }
         finishLine()
-        context.fill(fill, with: .color(color.opacity(0.075)))
+        if style.gpuSlots.isEmpty { context.fill(fill, with: .color(color.opacity(0.065))) }
         let opacity = Double(spikesCount) > rect.width*0.4 ? 0.24 : 0.82
-        context.stroke(spikes, with: .color(color.opacity(opacity)), lineWidth: 1.05)
-        context.stroke(line, with: .color(color),
-                       style: StrokeStyle(lineWidth: 1.55, lineCap: .round, lineJoin: .round, dash: dashed ? [5,5] : []))
-        context.fill(dots, with: .color(color))
+        let stroke = StrokeStyle(lineWidth: dashed ? 1.9 : 1.6, lineCap: dashed ? .butt : .round,
+                                 lineJoin: .round, dash: dashed ? [6, 4] : [])
+        if dashed {
+            var separator = stroke
+            separator.lineWidth += 1.2
+            context.stroke(line, with: .color(LFGN.surface), style: separator)
+        }
+        func paint(_ ctx: inout GraphicsContext, _ tint: Color) {
+            ctx.stroke(spikes, with: .color(tint.opacity(opacity)), lineWidth: 1.05)
+            ctx.stroke(line, with: .color(tint), style: stroke)
+            ctx.fill(dots, with: .color(tint))
+        }
+        paint(&context, color)
+        // Clip the actual path (including the min/max envelope), never a whole
+        // time range based on the current alarm state.
+        if let limit = style.threshold, limit > scale.low {
+            let edge = scale.y(limit, in: rect)
+            var below = context
+            below.clip(to: Path(CGRect(x: rect.minX-4, y: edge, width: rect.width+8, height: rect.maxY-edge+4)))
+            paint(&below, LFGN.danger)
+        }
     }
 }
 
@@ -523,12 +632,12 @@ private final class ReadoutView: NSView {
             if let value {
                 let size: CGFloat = secondary ? 8 : 6
                 let y = model.scale.y(value, in: rect)
-                NSColor(color).setFill()
+                NSColor(value < (style.threshold ?? -.infinity) ? LFGN.danger : color).setFill()
                 NSBezierPath(ovalIn: CGRect(x: x-size/2, y: y-size/2, width: size, height: size)).fill()
             }
             let y = top + (style.secondary == nil ? 19 : (secondary ? 32 : 6))
             NSColor(color).setFill()
-            if secondary && style.dashed {
+            if secondary ? style.secondaryDashed : style.primaryDashed {
                 CGRect(x: 0, y: y+6.5, width: 6, height: 2).fill()
                 CGRect(x: 8, y: y+6.5, width: 6, height: 2).fill()
             } else {
@@ -544,7 +653,7 @@ private final class ReadoutView: NSView {
         }
 
         if let label = model.secondaryLabel, let key = style.secondary {
-            row(key, label, LFGN.series, true)
+            row(key, label, style.other, true)
         }
         row(style.primary, model.primaryLabel, style.ink, false)
     }
@@ -571,9 +680,9 @@ private struct TrendFooter: View {
                 Text(zh ? "平均" : "Avg")
                 Text(zh ? "最高" : "Max")
             }.foregroundStyle(LFGN.label)
-            row(primaryLabel, style.primary, style.ink, false)
+            row(primaryLabel, style.primary, style.ink, style.primaryDashed)
             if let label = secondaryLabel, let key = style.secondary {
-                row(label, key, LFGN.series, style.dashed)
+                row(label, key, style.other, style.secondaryDashed)
             }
         }
         .font(.system(size: 12).monospacedDigit())

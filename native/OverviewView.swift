@@ -31,8 +31,6 @@ struct OverviewView: View {
                     }
                 } else if store.isConnecting {
                     loadingPlaceholder
-                } else {
-                    Button(store.zh ? "服务器设置…" : "Server Settings…") { store.openSettings?(.servers) }
                 }
             }
             .padding(20)
@@ -87,8 +85,8 @@ struct OverviewView: View {
                 SegmentedResourceBar(segments: segments)
                 HStack(spacing: 8) {
                     MiniSparkline(points: store.sparklineHistory, extractor: { $0[keyPath: metric] },
-                                  color: alert ? LFGN.danger : (capacity == nil ? LFGN.ink : LFGN.series),
-                                  minY: capacity == nil ? nil : 0, maxY: capacity)
+                                  end: max(store.snapshot?.timestamp ?? 0, store.sparklineHistory.last?.ts ?? 0),
+                                  capacity: capacity, threshold: capacity == nil ? store.diskThreshold : nil)
                     Text(store.zh ? "6 小时" : "6h")
                         .font(.system(size: 12)).foregroundStyle(LFGN.muted).fixedSize()
                 }
@@ -121,14 +119,12 @@ struct OverviewView: View {
     private func memoryCard(_ mem: MemoryMetrics) -> some View {
         let zh = store.zh
         let total = max(1, mem.totalGb)
-        let mine = min(1, mem.mineGb / total)
-        let others = max(0, min(1 - mine, (mem.effectiveUsedGb - mem.mineGb) / total))
         return resourceCard(zh ? "内存" : "Memory", summary: Fmt.pct(mem.usedPct),
                             value: Fmt.gib(mem.effectiveUsedGb), unit: "/ \(Fmt.gib(mem.totalGb))",
-                            segments: [BarSegment(fraction: mine, color: LFGN.ink),
-                                       BarSegment(fraction: others, color: LFGN.controlLine)],
+                            segments: [BarSegment(fraction: mem.effectiveUsedGb / total, color: LFGN.series)],
                             metric: \.memUsedGb, capacity: total) {
-            MicroStat(label: zh ? "我的 RSS" : "My RSS", value: Fmt.gib(mem.mineGb), swatchColor: LFGN.ink)
+            MicroStat(label: zh ? "我的 RSS" : "My RSS", value: Fmt.gib(mem.mineGb))
+                .help(zh ? "各进程的 RSS 可能重复计算共享内存。" : "Process RSS may count shared pages more than once.")
             Spacer(minLength: 0)
             MicroStat(label: zh ? "可用" : "Available", value: Fmt.gib(mem.freeGb))
             Spacer(minLength: 0)
@@ -181,9 +177,14 @@ struct OverviewView: View {
                                     Text(gpu.shortName).foregroundStyle(LFGN.label).lineLimit(1)
                                 }
                                 Spacer(minLength: 0)
-                                Text(Fmt.pct(gpu.utilPct)).frame(width: 54, alignment: .trailing)
-                                Text("\(Fmt.mib(gpu.usedMib)) / \(Fmt.mib(gpu.totalMib))")
-                                    .frame(width: 164, alignment: .trailing)
+                                VStack(alignment: .trailing, spacing: 4) {
+                                    Text(Fmt.pct(gpu.utilPct))
+                                    gpuMeter(gpu.utilPct, slot: gpu.index)
+                                }.frame(width: 54, alignment: .trailing)
+                                VStack(alignment: .trailing, spacing: 4) {
+                                    Text("\(Fmt.mib(gpu.usedMib)) / \(Fmt.mib(gpu.totalMib))")
+                                    gpuMeter(gpu.vramPct, slot: gpu.index)
+                                }.frame(width: 164, alignment: .trailing)
                                 if width > 410 {
                                     Text(gpu.tempC.map { "\(Int($0.rounded())) °C" } ?? "—")
                                         .frame(width: 52, alignment: .trailing)
@@ -207,9 +208,14 @@ struct OverviewView: View {
         }
     }
 
+    private func gpuMeter(_ percent: Double?, slot: Int) -> some View {
+        SegmentedResourceBar(segments: [BarSegment(fraction: min(1, (percent ?? 0) / 100),
+                                                   color: LFGN.gpu(slot))], height: 5)
+            .opacity(percent == nil ? 0 : 1)
+    }
+
     private func gpuCard(_ gpu: GPUMetrics) -> some View {
         let zh = store.zh
-        let util = gpu.utilPct ?? 0
 
         return NativeCard(padding: 14, fillHeight: true) {
             VStack(alignment: .leading, spacing: 10) {
@@ -230,8 +236,10 @@ struct OverviewView: View {
                     Spacer()
                     Text(zh ? "显存" : "VRAM")
                 }.font(.system(size: 12)).foregroundStyle(LFGN.label)
-                SegmentedResourceBar(segments: [BarSegment(fraction: min(1, util / 100), color: LFGN.ink)], height: 5)
-                    .opacity(gpu.utilPct == nil ? 0 : 1)
+                HStack(spacing: 20) {
+                    gpuMeter(gpu.utilPct, slot: gpu.index)
+                    gpuMeter(gpu.vramPct, slot: gpu.index)
+                }
                 HStack {
                     Text(gpu.tempC.map { "\(Int($0.rounded())) °C" } ?? "—")
                     Spacer()

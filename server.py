@@ -1266,7 +1266,7 @@ class LabMonitorService:
                         name = p[len(home_norm) + 1:]
                     else:
                         name = p
-                    entries.append({"name": name, "gb": round(size_b / (1024 ** 3), 2)})
+                    entries.append({"name": name, "gb": size_b / (1024 ** 3)})
                 if not entries:
                     raise ValueError("No disk scan results")
                 data = {
