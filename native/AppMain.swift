@@ -295,23 +295,41 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     lazy var store = MonitorStore(demoMode: demoMode)
     var settingsWindow: NSWindow?
     private var lastNotice: [String: Date] = [:]
-    var window: NSWindow!
+    private lazy var window = makeWindow()
+    private var menuOnly = false
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+
     func showWindow() {
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        if menuOnly {
+            menuOnly = false
+            applyPreferences()
+        }
+        let firstOpen = !window.isVisible
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
+        if firstOpen {
+            DispatchQueue.main.async { [weak window] in
+                guard let window, !(window.firstResponder is NSTextView) else { return }
+                window.makeFirstResponder(nil)
+            }
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        setupStatusBar()
-        setupWindow()
-        showWindow()
-        // Start with neutral focus while preserving explicit keyboard navigation.
-        DispatchQueue.main.async { [weak self] in
-            guard let window = self?.window, !(window.firstResponder is NSTextView) else { return }
-            window.makeFirstResponder(nil)
+        // Read the launch event here, before AppKit handles another event.
+        if let event = NSAppleEventManager.shared().currentAppleEvent, event.eventID == kAEOpenApplication {
+            let reason = event.paramDescriptor(forKeyword: keyAEPropData)
+            menuOnly = reason?.enumCodeValue == keyAELaunchedAsLogInItem ||
+                event.paramDescriptor(forKeyword: keyAELaunchedAsLogInItem)?.booleanValue == true
         }
-        store.openSettings = { [weak self] in self?.settings(servers: true) }
+        setupStatusBar()
+        if !menuOnly { showWindow() }
+        store.openSettings = { [weak self] in
+            guard let self, !self.menuOnly else { return }
+            self.settings(servers: true)
+        }
         store.onPreferences = { [weak self] in self?.applyPreferences() }
         store.onEvent = { [weak self] message in self?.notify(message) }
         applyPreferences()
@@ -381,7 +399,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
     }
 
-    private func setupWindow() {
+    private func makeWindow() -> NSWindow {
         let hosting = NSHostingController(rootView: MainContentView(store: store))
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
@@ -401,7 +419,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         win.center()
         win.setFrameAutosaveName(demoMode ? "NativeDemo" : "NativeDashboard")
-        self.window = win
+        return win
     }
 
     @objc func openDashboardAction() { showWindow() }
@@ -507,12 +525,13 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             NSAppearance(named: prefs.appearance == "dark" ? .darkAqua : .aqua)
         setupMainMenu()
         settingsWindow?.title = store.zh ? "设置" : "Settings"
-        statusItem.isVisible = prefs.menu
+        // Keep a way to open the dashboard until the user brings it forward.
+        statusItem.isVisible = menuOnly || prefs.menu
         updateStatusMenu(store.state)
         if prefs.notify && !demoMode {
             let center = UNUserNotificationCenter.current()
             center.delegate = self
-            center.requestAuthorization(options: [.alert]) { _, _ in }
+            if !menuOnly { center.requestAuthorization(options: [.alert]) { _, _ in } }
         }
     }
 
@@ -570,7 +589,6 @@ enum LabMonitorNativeApp {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
         let delegate = DesktopAppDelegate()
         app.delegate = delegate
         withExtendedLifetime(delegate) {
