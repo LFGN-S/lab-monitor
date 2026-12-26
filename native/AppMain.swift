@@ -104,7 +104,7 @@ struct MainContentView: View {
                             sidebarRow(section, zh: zh)
                                 .font(.system(size: 14, weight: selected ? .semibold : .regular))
                                 .foregroundStyle(selected ? LFGN.ink : LFGN.secondary)
-                                .padding(.horizontal, 11)
+                                .padding(.horizontal, 9)
                                 .frame(height: 38)
                                 .background(selected ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                                 .contentShape(Rectangle())
@@ -126,19 +126,22 @@ struct MainContentView: View {
     }
 
     private func sidebarRow(_ section: SidebarSection, zh: Bool) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 0) {
             Image(systemName: section.symbol)
                 .foregroundStyle(section == store.selectedSection || focusedSection == section ? LFGN.series : LFGN.label)
                 .frame(width: 20)
+                .padding(.trailing, 7)
             Text(section.title(zh: zh))
-            Spacer()
+                .lineLimit(1).allowsTightening(true).minimumScaleFactor(0.9)
+            Spacer(minLength: 4)
             switch section {
             case .workflows:
                 if store.activeWorkflowCount > 0 {
-                    Text("\(store.activeWorkflowCount)")
+                    Text(String(store.activeWorkflowCount))
                         .font(.system(size: 12).weight(.semibold).monospacedDigit())
                         .foregroundStyle(store.hasWorkflowError ? .white : LFGN.secondary)
-                        .padding(.horizontal, 6)
+                        .fixedSize()
+                        .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
                         .background(
                             store.hasWorkflowError ? LFGN.danger : LFGN.line,
@@ -308,6 +311,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let firstOpen = !window.isVisible
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
+        store.dashboardVisible = true
         NSApplication.shared.activate(ignoringOtherApps: true)
         if firstOpen {
             DispatchQueue.main.async { [weak window] in
@@ -325,6 +329,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 event.paramDescriptor(forKeyword: keyAELaunchedAsLogInItem)?.booleanValue == true
         }
         setupStatusBar()
+        store.dashboardVisible = !menuOnly
         if !menuOnly { showWindow() }
         store.openSettings = { [weak self] in
             guard let self, !self.menuOnly else { return }
@@ -408,6 +413,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             defer: false
         )
         win.contentViewController = hosting
+        win.delegate = self
         win.title = demoMode ? "Lab Monitor · Demo" : "Lab Monitor"
         win.toolbarStyle = .unified
         win.isReleasedWhenClosed = false
@@ -481,6 +487,15 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     func windowWillClose(_ notification: Notification) {
         if notification.object as? NSWindow === settingsWindow { store.cancelTest() }
+        else { store.dashboardVisible = false }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        if notification.object as? NSWindow !== settingsWindow { store.dashboardVisible = false }
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        if notification.object as? NSWindow !== settingsWindow { store.dashboardVisible = true }
     }
 
     private func settings(servers: Bool) {

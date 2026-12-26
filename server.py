@@ -22,6 +22,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from history import HistoryStore, migrate, read_only
+
 DISK_SCAN_INTERVAL_S = 2 * 3600
 DISK_ALERT_FREE_GB = 500.0
 
@@ -711,250 +713,6 @@ def parse_probe_output(
     return snapshot, curr_ticks, new_total_cpu
 
 
-class HistoryStore:
-    """Per-profile samples and scan cache. Version 3 keeps UUID-indexed GPU data."""
-
-    def __init__(self, db_path: Path, interval=60, days=7) -> None:
-        self.interval = interval
-        self.retention = days * 86400
-        self.db_path = db_path
-        self._lock = threading.Lock()
-        self._init_db()
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
-
-    def _init_db(self) -> None:
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    conn.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS samples (
-                            ts REAL PRIMARY KEY,
-                            total_cores INTEGER NOT NULL,
-                            mine_cores REAL NOT NULL,
-                            others_cores REAL NOT NULL,
-                            mem_total_gb REAL NOT NULL,
-                            mem_mine_gb REAL NOT NULL,
-                            mem_others_gb REAL NOT NULL,
-                            disk_free_gb REAL,
-                            load_1m REAL NOT NULL
-                        )
-                        """
-                    )
-                    conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);")
-                    cols = {row[1]: row for row in conn.execute("PRAGMA table_info(samples)")}
-                    if "interval_s" not in cols:
-                        conn.execute("ALTER TABLE samples ADD COLUMN interval_s INTEGER NOT NULL DEFAULT 60")
-                    if "disk_valid" not in cols:
-                        conn.execute("ALTER TABLE samples ADD COLUMN disk_valid INTEGER NOT NULL DEFAULT 1")
-                    conn.execute("""CREATE TABLE IF NOT EXISTS devices (
-                        ts REAL, uuid TEXT, card INTEGER, util REAL, mib REAL, total REAL, temp REAL, watts REAL,
-                        PRIMARY KEY(ts, uuid))""")
-                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gpu_history'").fetchone():
-                        # 2.x stored volatile slot numbers without device identities.
-                        conn.execute("DROP TABLE gpu_history")
-                    conn.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS kv_cache (
-                            key TEXT PRIMARY KEY,
-                            value TEXT NOT NULL
-                        )
-                        """
-                    )
-            finally:
-                conn.close()
-
-    def save(self, payload: Any, key="disk_scan") -> None:
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO kv_cache (key, value) VALUES (?, ?)",
-                        (key, json.dumps(payload, ensure_ascii=False)),
-                    )
-            finally:
-                conn.close()
-
-    def load(self, key="disk_scan") -> Any:
-        with self._lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    "SELECT value FROM kv_cache WHERE key = ?", (key,)
-                ).fetchone()
-                return json.loads(row[0]) if row else None
-            finally:
-                conn.close()
-
-    def insert(self, snap: dict[str, Any]) -> None:
-        cutoff = snap["timestamp"] - self.retention
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO samples (
-                            ts, total_cores, mine_cores, others_cores,
-                            mem_total_gb, mem_mine_gb, mem_others_gb,
-                            disk_free_gb, load_1m, interval_s, disk_valid
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            snap["timestamp"],
-                            snap["cpu"]["total_cores"],
-                            snap["cpu"]["mine_cores"],
-                            snap["cpu"]["others_cores"],
-                            snap["memory"]["total_gb"],
-                            snap["memory"]["mine_gb"],
-                            round(snap["memory"]["used_gb"] - snap["memory"]["mine_gb"], 1) if "used_gb" in snap["memory"] else snap["memory"]["others_gb"],
-                            snap["disk"]["free_gb"],
-                            snap["load_avg"][0] if snap["load_avg"] else 0.0,
-                            self.interval, int(snap["disk"].get("available", True)),
-                        ),
-                    )
-                    conn.execute("DELETE FROM devices WHERE ts=?", (snap["timestamp"],))
-                    for g in snap.get("gpus", []):
-                        conn.execute("INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                            (snap["timestamp"], g["uuid"], g["index"],
-                             g.get("util_pct"), g.get("used_mib"), g.get("total_mib"), g.get("temp_c"), g.get("watts")))
-                    conn.execute("DELETE FROM devices WHERE ts < ?", (cutoff,))
-                    conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
-            finally:
-                conn.close()
-
-    def query(self, hours: float) -> list[dict[str, Any]]:
-        since = time.time() - hours * 3600.0
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute(
-                    """
-                    SELECT ts, total_cores, mine_cores, others_cores,
-                           mem_total_gb, mem_mine_gb, mem_others_gb,
-                           disk_free_gb, load_1m, interval_s, disk_valid
-                    FROM samples
-                    WHERE ts >= ?
-                    ORDER BY ts ASC
-                    """,
-                    (since,),
-                ).fetchall()
-                devices = {}
-                for ts, uid, card, util, mib in conn.execute(
-                        "SELECT ts,uuid,card,util,mib FROM devices WHERE ts>=? ORDER BY ts", (since,)):
-                    devices.setdefault(ts, {})[uid] = dict(index=card, pct=util,
-                                                            gib=mib / 1024 if mib is not None else None)
-            finally:
-                conn.close()
-
-        if not rows:
-            return []
-
-        return [
-            {
-                "ts": r[0],
-                "total_cores": r[1],
-                "mine_cores": round(r[2], 2),
-                "others_cores": round(r[3], 2),
-                "total_used_cores": round(r[2] + r[3], 2),
-                "mem_total_gb": round(r[4], 1),
-                "mem_mine_gb": round(r[5], 1),
-                "mem_used_gb": round(r[5] + r[6], 1),
-                "disk_free_gb": round(r[7], 1) if r[10] else None,
-                "load_1m": round(r[8], 2),
-                "interval": r[9],
-                "devices": devices.get(r[0], {}),
-            }
-            for r in rows
-        ]
-
-    def trends(self, hours, interval):
-        rows = self.query(hours)
-        stats = {}
-        keep = set()
-        cards = {uid: g["index"] for row in rows for uid, g in row["devices"].items()}
-        fields = {uid+"_"+field: (uid, field) for uid in cards for field in ("pct","gib")}
-        keys = ("total_used_cores", "mine_cores", "mem_used_gb", "mem_mine_gb", "disk_free_gb", *fields)
-        for row in rows:
-            for key, (uid, field) in fields.items():
-                row[key] = row["devices"].get(uid, {}).get(field)
-        for k in keys:
-            vals = [r[k] for r in rows if r[k] is not None]
-            if vals:
-                stats[k] = [min(vals), sum(vals) / len(vals), max(vals)]
-        for i in range(1, len(rows)):
-            if any((rows[i][k] is None) != (rows[i-1][k] is None) for k in (*fields, "disk_free_gb")):
-                keep.update((i-1, i))
-            if rows[i]["ts"] - rows[i-1]["ts"] > max(rows[i]["interval"], rows[i-1]["interval"]) * 1.8 + 5:
-                rows[i]["gap"] = True
-                keep.update((i-1, i))
-        width = max(1, math.ceil(len(rows)/240))
-        for i in range(0, len(rows), width):
-            group = range(i, min(i+width, len(rows)))
-            keep.update((group[0], group[-1]))
-            for k in keys:
-                valid = [j for j in group if rows[j][k] is not None]
-                if valid:
-                    keep.update((min(valid, key=lambda j: rows[j][k]), max(valid, key=lambda j: rows[j][k])))
-        points = [rows[j] for j in sorted(keep)]
-        for row in points:
-            for key in fields:
-                del row[key]
-        return dict(hours=hours, stats=stats, cards=cards, points=points)
-
-    def changes(self, snap, interval):
-        result = {}
-        with self._lock:
-            conn = self._connect()
-            try:
-                for hours in (1, 24):
-                    target = snap["timestamp"] - hours * 3600
-                    tolerance = min(300, interval * 1.5)
-                    row = conn.execute("SELECT disk_free_gb FROM samples WHERE disk_valid=1 AND ts BETWEEN ? AND ? ORDER BY abs(ts-?) LIMIT 1",
-                                       (target-tolerance, target+tolerance, target)).fetchone()
-                    result[str(hours)] = round(snap["disk"]["free_gb"] - row[0], 1) if row else None
-            finally:
-                conn.close()
-        return result
-
-    def count(self) -> int:
-        with self._lock:
-            conn = self._connect()
-            try:
-                return int(conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0])
-            finally:
-                conn.close()
-
-
-def migrate(source: Path, target: Path):
-    """Copy a WAL-consistent snapshot, verify it, then publish it atomically."""
-    if target.exists():
-        return
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".migrating-") as staging:
-        tmp = Path(staging) / target.name
-        with closing(read_only(source)) as src, closing(sqlite3.connect(tmp)) as dst:
-            src.backup(dst)
-            before = dst.execute("SELECT count(*) FROM samples").fetchone()[0]
-        if HistoryStore(tmp).count() != before:
-            raise ValueError("History verification failed")
-        with closing(sqlite3.connect(tmp)) as check:
-            if (check.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",)
-                    or check.execute("PRAGMA integrity_check").fetchone() != ("ok",)):
-                raise ValueError("Legacy database integrity check failed")
-        # Atomic publication without replacing a database another worker already created.
-        os.link(tmp, target)
-
-
-def read_only(path):
-    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-
-
 def ssh_command(profile, socket=None):
     host = profile["host"]
     if not re.fullmatch(r"[A-Za-z0-9_:][A-Za-z0-9_.:-]*", host):
@@ -1041,7 +799,9 @@ class LabMonitorService:
         self._scan = threading.Event()
         self._manual = False
         self.demo = demo
-        self.store = HistoryStore(db_path, 600 if demo else self.interval_s, days)
+        archive = self.profile.get("archive") or {}
+        self.store = HistoryStore(db_path, 600 if demo else self.interval_s, archive.get("days", days),
+                                  archive.get("mode", "original"))
 
         self._lock = threading.Lock()
         self._poll_lock = threading.Lock()
@@ -1061,7 +821,6 @@ class LabMonitorService:
         self._runs_key = f"runs:{ssh_host}:{target_user}"
         runs = self.store.load(self._runs_key) or {}
         self._active = runs.get("active", {})
-        self._recent = runs.get("recent", [])
         self._failures = 0
         self._low = self.store.load("low") or False
         self.threshold = self.profile.get("threshold", 0)
@@ -1118,7 +877,12 @@ class LabMonitorService:
 
     def _run_ssh(self, script, timeout, *, scan=False):
         # Keep handles to local clients so a server switch cancels an in-flight scan.
-        command = self._ssh_base_cmd() + ["bash", "-s"]
+        try:
+            command = self._ssh_base_cmd() + ["bash", "-s"]
+        except ValueError:
+            if not scan:
+                self.error_kind = "configuration"
+            raise
         with self._lock:
             if self._stop_event.is_set():
                 raise InterruptedError("Closed session")
@@ -1336,7 +1100,7 @@ class LabMonitorService:
             for key in ("cores", "rss_gb"):
                 record["peak_"+key] = max(old.get("peak_"+key, 0), wf[key])
             current[pid] = record
-        recent = [r for r in self._recent if now - r["ended"] < self.store.retention]
+        finished = []
         for pid, old in self._active.items():
             if pid in current and current[pid]["started"] == old["started"]:
                 continue
@@ -1345,14 +1109,14 @@ class LabMonitorService:
             row = dict(old, ended=now, status=result, error_summary=tail["error_summary"] or old.get("error_summary"))
             if tail["total_steps"] and "steps" in final.get(pid, ""):
                 row.update({k: tail[k] for k in ("finished_steps", "total_steps", "progress_pct")})
-            recent.insert(0, row)
-            if result != "unknown":
-                self._notify(result, old["name"], f"{pid}-{old['started']}")
-        self.store.save(dict(active=current, recent=recent[:100]), self._runs_key)
-        self._active, self._recent = current, recent[:100]
+            finished.append(row)
         if snap["disk"].get("available", True):
-            snap["disk"]["changes"] = self.store.changes(snap, self.interval_s)
-        self.store.insert(snap)
+            snap["disk"]["changes"], snap["disk"]["changeAges"] = self.store.changes(snap, self.interval_s)
+        self.store.insert(snap, runs_key=self._runs_key, active=current, finished=finished)
+        self._active = current
+        for row in finished:
+            if row["status"] != "unknown":
+                self._notify(row["status"], row["name"], f"{row['pid']}-{row['started']}")
 
     def _notify(self, kind, detail="", key=""):
         if not self.demo and not self.testing:
@@ -1434,7 +1198,7 @@ class LabMonitorService:
                     self._last_probe_ms = probe_ms
             if self._last_error:
                 self._failures += 1
-                self.paused = self.error_kind in ("changed", "unknownHost", "auth", "key", "keyPermissions", "identity")
+                self.paused = self.error_kind in ("changed", "unknownHost", "auth", "key", "keyPermissions", "identity", "configuration")
                 self.retry = None if self.paused else max(self.interval_s, (0, 0, 120, 300, 900)[min(self._failures, 4)])
                 if self._failures == 2 or self.paused and self._failures == 1:
                     self._notify("offline")
@@ -1537,7 +1301,6 @@ class LabMonitorService:
                 "stale": stale,
                 "received": self._received,
                 "home": self.home_dir,
-                "recent": self._recent,
                 "errorKind": self.error_kind, "retry": self.retry, "paused": self.paused,
                 "disk_error": self._scan_error,
                 "error": self._last_error,
@@ -1553,17 +1316,37 @@ class LabMonitorService:
 
     def run(self, requests):
         """One worker per selection. EOF from the parent ends the session."""
-        self.range_hours = 0
-        history_lock = threading.Lock()
+        changed = threading.Event()
+        latest = None
 
-        def history(hours):
-            if not hours:
-                return
-            with history_lock:
+        def history():
+            # A single reader coalesces rapid range changes and never blocks sampling.
+            while not self._stop_event.is_set():
+                changed.wait()
+                changed.clear()
+                request = latest
+                if self._stop_event.is_set():
+                    return
+                if not request:
+                    continue
+                def cancelled():
+                    return request is not latest or self._stop_event.is_set()
                 try:
-                    self.emit(history=self.store.trends(hours, self.store.interval))
+                    if request["kind"] == "tasks":
+                        result = dict(workflows=self.store.workflows(request["status"], request["page"]))
+                    else:
+                        hrs = request["hours"]
+                        if hrs not in (0,6,24,72,168,720,2160) or (not hrs and
+                                (request.get("start") is None or request.get("end") is None)):
+                            raise ValueError("Invalid history range")
+                        result = dict(history=self.store.trends(
+                            hrs, self.store.interval, start=request.get("start"), end=request.get("end"),
+                            pixels=request["pixels"], cancel=cancelled))
+                    if not cancelled():
+                        self.emit(requestID=request["id"], **result)
                 except Exception as exc:
-                    self.emit(historyError=str(exc))
+                    if not cancelled():
+                        self.emit(requestID=request.get("id"), historyError=str(exc))
 
         def poll():
             while not self._stop_event.is_set():
@@ -1580,9 +1363,10 @@ class LabMonitorService:
                 self.emit(state=state, sampled=True)
                 if state["ok"]:
                     self._scan.set()
-                    history(6)
-                    if self.range_hours != 6:
-                        history(self.range_hours)
+                    try:
+                        self.emit(sparkline=self.store.sparkline())
+                    except sqlite3.Error:
+                        self.emit(sparkline=[])
                 delay = self.retry or self.interval_s
                 self._wake.wait(None if self.paused else max(1, delay - (time.monotonic() - start)))
                 if self._wake.is_set():
@@ -1602,7 +1386,7 @@ class LabMonitorService:
                     if not self._stop_event.is_set():
                         self.emit(state=self.get_state(), scanned=True)
 
-        tasks = (poll,) if self.testing else (poll, scan)
+        tasks = (poll,) if self.testing else (poll, scan, history)
         threads = [threading.Thread(target=task, daemon=True) for task in tasks]
         try:
             for thread in threads:
@@ -1619,11 +1403,16 @@ class LabMonitorService:
                 elif command == "scan":
                     self._manual = True
                     self._scan.set()
-                elif type(command) is int and command in (0, 6, 24, 72, 168):
-                    self.range_hours = min(command, self.store.retention // 3600)
-                    history(self.range_hours)
+                elif command == "pruned":
+                    latest = None
+                    self.store.invalidate()
+                    self.emit(sparkline=self.store.sparkline())
+                elif isinstance(command, dict) and command.get("kind") in ("trends", "tasks", "cancel"):
+                    latest = None if command["kind"] == "cancel" else command
+                    changed.set()
         finally:
             self._stop_event.set()
+            changed.set()
             self._wake.set()
             self._scan.set()
             with self._lock:
@@ -1690,7 +1479,30 @@ def main():
         if settings["scan"] not in (0, 3600, 7200, 21600, 43200, 86400):
             raise ValueError("Invalid storage interval")
         key = str(uuid.UUID(profile["id"]))
-        if not demo:
+        if mode == "archive":
+            # Local-only operations work even for inactive or unreachable servers.
+            op = request["operation"]
+            path = Path("history") / (key + ".db")
+            if not path.is_file():
+                if op["kind"] != "info":
+                    raise ValueError("No saved history")
+                emit(archive=dict(samples=0, bins=0, tasks=0, size=0))
+                return
+            store = HistoryStore(path)
+            exported = None
+            if op["kind"] == "purge":
+                store.purge(op["end"])
+            elif op["kind"] == "export":
+                exported = store.export(Path(op["path"]), op["dataset"], op["start"], op["end"])
+            elif op["kind"] != "info":
+                raise ValueError("Invalid archive operation")
+            emit(archive=store.archive_info(), exported=exported)
+            return
+        if mode not in ("test", "demo", "run"):
+            raise ValueError("Unknown worker mode")
+        # Run mode validates before each SSH invocation, keeping local history
+        # accessible even if a previously configured private key has moved.
+        if testing:
             ssh_command(profile)
         with session_directory() as folder:
             socket = None if testing or demo else Path(folder) / "m"

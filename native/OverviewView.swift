@@ -245,9 +245,9 @@ struct OverviewView: View {
                 HStack {
                     MicroStat(label: zh ? "已用" : "Used", value: String(format: "%.2f%%", disk.usedPct))
                     Spacer()
-                    MicroStat(label: zh ? "1 小时" : "1h change", value: Fmt.deltaGib(disk.changes?["1"] ?? nil))
+                    DiskChange(disk: disk, hours: 1, zh: zh, alignment: .leading)
                     Spacer()
-                    MicroStat(label: zh ? "24 小时" : "24h change", value: Fmt.deltaGib(disk.changes?["24"] ?? nil), alignment: .trailing)
+                    DiskChange(disk: disk, hours: 24, zh: zh)
                 }
 
                 Divider().overlay(LFGN.line)

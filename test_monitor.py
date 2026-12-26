@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import json
+import csv
 import os
 import select
 import threading
@@ -207,10 +208,12 @@ Waiting for job...
             self.assertTrue(svc.store.trends(6,60)["points"][1]["gap"])
             second["workflows"] = []
             svc._record(second, "===FINAL===\nFINAL|1000\n40 of 40 steps (100%) done\n===END===\n")
-            self.assertEqual(svc.get_state()["recent"][0]["status"], "completed")
+            self.assertEqual(svc.store.workflows()["rows"][0]["status"], "completed")
             svc._record(first)
+            second["timestamp"] += 10
             svc._record(second)
-            self.assertEqual(svc.get_state()["recent"][0]["status"], "unknown")
+            self.assertEqual(svc.store.workflows()["rows"][0]["status"], "unknown")
+            self.assertEqual(svc.store.workflows()["total"], 2)
             self.assertEqual(server.parse_snakemake_log("WorkflowError: failed")["terminal"], "failed")
 
     def test_probe_stale_and_system_totals(self):
@@ -246,7 +249,7 @@ Waiting for job...
             self.assertTrue(state["ok"])
             self.assertTrue(state["demo"])
             self.assertTrue(state["snapshot"]["disk"]["alert"])
-            self.assertGreaterEqual(len(svc.store.query(24)), 50)
+            self.assertGreaterEqual(len(svc.store.trends(24, 600)["points"]), 50)
 
             scan_direct = svc.scan_home_disk()
             self.assertTrue(scan_direct["ok"])
@@ -256,10 +259,26 @@ Waiting for job...
     def test_private_pipe(self):
         msg = dict(mode="demo", profile=dict(id=str(server.uuid.uuid4()), host="sample",
                    user="demo", home="/home/demo", mount="/home"), settings=dict(interval=60, scan=0, days=7))
-        result = subprocess.run([sys.executable, "-B", "server.py"], text=True, capture_output=True,
-                                input=json.dumps(msg)+"\n24\n", timeout=15, check=True)
-        replies = [json.loads(line) for line in result.stdout.splitlines()]
-        self.assertTrue(any(item.get("history", {}).get("hours") == 24 for item in replies))
+        with subprocess.Popen([sys.executable, "-B", "server.py"], text=True,
+                              stdin=subprocess.PIPE,stdout=subprocess.PIPE) as worker:
+            def send(payload):
+                worker.stdin.write(json.dumps(payload)+"\n")
+                worker.stdin.flush()
+            send(msg)
+            send(dict(kind="trends",hours=24,pixels=550,id="requested"))
+            for _ in range(5):
+                reply=json.loads(worker.stdout.readline())
+                if reply.get("requestID") == "requested":
+                    break
+            self.assertAlmostEqual(reply["history"]["hours"], 24, places=5)
+            send(dict(kind="tasks",page=0,status="all",id="page"))
+            for _ in range(5):
+                reply=json.loads(worker.stdout.readline())
+                if reply.get("requestID") == "page":
+                    break
+            self.assertEqual(reply["workflows"]["page"],0)
+            worker.stdin.close()
+            self.assertEqual(worker.wait(timeout=5), 0)
 
     def test_credentials_and_host_policy(self):
         with self.assertRaises(ValueError):
@@ -331,6 +350,28 @@ Waiting for job...
         disk = server.parse_probe_output(raw,"demo",{},None,threshold=0)[0]["disk"]
         self.assertFalse(disk["alert"])
         self.assertEqual(disk["threshold"],2)
+
+    def test_disk_change_shows_measured_duration_only_for_nearby_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s=server.HistoryStore(Path(tmp)/"test.db")
+            now=time.time()
+            snap=server.parse_probe_output(SAMPLE_PROBE_T1,"demo",{},None)[0]
+            current={"timestamp":now,"disk":{"free_gb":400.0}}
+            def add(age, free, valid=True):
+                snap["timestamp"]=now-age
+                snap["disk"].update(free_gb=free,available=valid)
+                s.insert(snap)
+            add(4400,600)
+            add(3600,0,False)
+            add(86400+1900,800)
+            self.assertEqual(s.changes(current,60),({"1":None,"24":None},{}))
+            add(3300,450.5)
+            add(4050,560)
+            add(86400+900,390)
+            self.assertEqual(s.changes(current,60),({"1":-50.5,"24":10.0},{"1":3300,"24":87300}))
+            add(3600-20,403)
+            add(86400,400)
+            self.assertEqual(s.changes(current,60),({"1":-3.0,"24":0.0},{}))
 
     def test_automatic_threshold_tracks_capacity(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(server.LabMonitorService, "_run_ssh") as run:
@@ -452,7 +493,7 @@ server.main()"""
 
     def test_missing_data_and_retention(self):
         with tempfile.TemporaryDirectory() as tmp:
-            store=server.HistoryStore(Path(tmp)/"test.db",15,1)
+            store=server.HistoryStore(Path(tmp)/"test.db",15,1,policy="rolling")
             snap=server.parse_probe_output(SAMPLE_PROBE_T1,"demo",{},None)[0]
             store.insert(snap)
             snap["timestamp"]=time.time()
@@ -491,6 +532,212 @@ server.main()"""
                 server.migrate(source, dest)
             self.assertFalse(dest.exists())
             self.assertEqual(list(Path(tmp).glob("*migrating*")), [])
+
+
+    def test_original_is_default_and_long_ranges_use_complete_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"old.db"
+            s = server.HistoryStore(path,60,1)
+            now = int(time.time()//3600)*3600
+            snap = server.parse_probe_output(SAMPLE_PROBE_T1,"demo",{},None)[0]
+            snap["gpus"] = [dict(index=0,uuid="test_a",util_pct=0,used_mib=15)]
+            for day in (89,29,0):
+                for i in range(8):
+                    snap["timestamp"] = now-day*86400+i*60
+                    snap["gpus"][0]["util_pct"] = 87 if i == 1 else 0
+                    s.insert(snap)
+            self.assertEqual(s.count(),24)
+            data=s.trends(2160,60,end=now+600)
+            self.assertEqual(data["stats"]["test_a_pct"], [0,87/8,87])
+            self.assertEqual(sum(bool(p.get("gap")) for p in data["points"]),2)
+            self.assertEqual(max(pt.get("bands",{}).get("test_a_pct",[0,0])[1] for pt in data["points"]),87)
+            custom=s.trends(0,60,start=now-89*86400,end=now-89*86400+120)
+            self.assertEqual(len(custom["points"]),2)
+            self.assertEqual(custom["stats"]["test_a_pct"],[0,43.5,87])
+            self.assertEqual(server.HistoryStore(path,60,1).count(),24)
+            with self.assertRaises(ValueError):
+                s.trends(0,60,start=now,end=now)
+            with self.assertRaises(ValueError):
+                server.HistoryStore(path,policy="invalid")
+
+    def test_compaction_preserves_weighted_stats_and_gpu_gaps(self):
+        for mode in ("compact5","compact15"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                s=server.HistoryStore(Path(tmp)/"compact.db",60,1,policy=mode)
+                now = int(time.time()//3600)*3600
+                old = now-5*86400
+                snap=server.parse_probe_output(SAMPLE_PROBE_T1,"demo",{},None)[0]
+                for i in range(23):
+                    snap["timestamp"]=old+i*60
+                    snap["gpus"]=[] if i==6 else [dict(index=1,uuid="device",util_pct=99 if i==2 else 0,used_mib=None)]
+                    s.insert(snap)
+                snap["timestamp"]=now
+                snap["gpus"]=[]
+                s.insert(snap)
+                info=s.archive_info()
+                self.assertEqual(info["samples"],1)
+                self.assertLess(info["bins"],23)
+                self.assertGreater(info["bins"],0)
+                data=s.trends(0,60,start=old,end=old+3600)
+                self.assertEqual(data["stats"]["device_pct"],[0,4.5,99])
+                self.assertEqual(sum(pt.get("count",1) for pt in data["points"]),23)
+                self.assertNotIn("device_gib",data["stats"])
+                self.assertTrue(any(not pt["devices"] for pt in data["points"]))
+                self.assertEqual(s.trends(2160,60,end=now+1)["stats"]["device_pct"],[0,4.5,99])
+                self.assertEqual(s.archive_info()["first"],old)
+                output=Path(tmp)/"summary.csv"
+                self.assertEqual(s.export(output,"resources",old,old+3600), info["bins"])
+                with output.open() as f:
+                    bins=list(csv.DictReader(f))
+                self.assertEqual(sum(int(row["samples"]) for row in bins),23)
+                self.assertEqual(max(float(row["gpu_1_util_pct_max"] or 0) for row in bins),99)
+                s.purge(old+3600)
+                self.assertEqual(s.archive_info()["bins"],0)
+                self.assertEqual(s.archive_info()["samples"],1)
+                self.assertNotIn("device_pct",s.trends(2160,60,end=now+1)["stats"])
+
+    def test_incremental_results_match_fresh_database_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"test.db"
+            s=server.HistoryStore(path)
+            end=int(time.time()//3600)*3600
+            snap=server.parse_probe_output(SAMPLE_PROBE_T1,"demo",{},None)[0]
+            for i in range(80):
+                snap["timestamp"]=end-4800+i*60
+                snap["disk"]["free_gb"]=i
+                s.insert(snap)
+            for span in (6,168,2160):
+                s.trends(span,60,end=end)
+                end+=60
+                snap["timestamp"]=end-1
+                snap["disk"]["free_gb"]=100
+                s.insert(snap)
+                cached=s.trends(span,60,end=end)
+                fresh=server.HistoryStore(path).trends(span,60,end=end)
+                self.assertEqual(cached,fresh)
+            # A calendar selection ending tonight must also pick up the next sample.
+            dates = dict(start=end-86400, end=end+36000)
+            s.trends(0,60,**dates)
+            snap["timestamp"] = end+59
+            snap["disk"]["free_gb"] = 123
+            s.insert(snap)
+            self.assertEqual(s.trends(0,60,**dates),server.HistoryStore(path).trends(0,60,**dates))
+            cutoff=s.archive_info()["first"]+11*60
+            s.purge(cutoff)
+            self.assertEqual(s.archive_info()["first"],cutoff)
+            self.assertEqual(s.trends(2160,60,end=end)["stats"]["disk_free_gb"][0],11)
+            with self.assertRaises(ValueError):
+                s.purge(time.time()+86400)
+
+    def test_paginated_results_export_and_private_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            now=time.time()-100
+            store=server.HistoryStore(root/"test.db")
+            cache=[dict(ended=now-i,started=now-i-5,pid=i,name="=demo",cwd="/private/path",args="do not export",
+                        log_file="hidden.log",status="failed" if i%2 else "completed",error_summary="sensitive")
+                   for i in range(147)]
+            store.save(dict(active={},recent=cache),"runs:demo:demo")
+            store=server.HistoryStore(root/"test.db")
+            self.assertEqual(store.workflows()["total"],147)
+            self.assertEqual(len(store.workflows("failed",3)["rows"]),13)
+            self.assertNotIn("recent",store.load("runs:demo:demo"))
+            self.assertNotIn("args",store.workflows()["rows"][0])
+            self.assertEqual(store.export(root/"tasks.csv","workflows",now-1,now+1),2)
+            content=(root/"tasks.csv").read_text()
+            self.assertIn("'=demo",content)
+            self.assertNotIn("sensitive",content)
+            self.assertNotIn("/private",content)
+            self.assertEqual((root/"tasks.csv").stat().st_mode & 0o777,0o600)
+            store.purge(now-1)
+            self.assertEqual(store.workflows()["total"],2)
+            self.assertEqual(server.HistoryStore(root/"test.db").workflows()["total"],2)
+
+    def test_archive_worker_uses_only_requested_local_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"history").mkdir()
+            profile=str(server.uuid.uuid4())
+            other=server.HistoryStore(root/"history"/(str(server.uuid.uuid4())+".db"))
+            db=server.HistoryStore(root/"history"/(profile+".db"))
+            snap=server.parse_probe_output(SAMPLE_PROBE_T1,"demo",{},None)[0]
+            snap["gpus"]=[dict(index=0,uuid="sample",util_pct=0,used_mib=1024)]
+            db.insert(snap)
+            other.insert(snap)
+            def send(op):
+                msg=dict(mode="archive",profile=dict(id=profile,host="-invalid"),
+                         settings=dict(interval=60,scan=0,days=7),operation=op)
+                result=subprocess.run([sys.executable,"-B",str(Path(server.__file__))],cwd=tmp,
+                                      input=json.dumps(msg)+"\n",capture_output=True,text=True,check=True,timeout=10)
+                return json.loads(result.stdout)
+            self.assertEqual(send(dict(kind="info"))["archive"]["samples"],1)
+            request=dict(kind="export",dataset="resources",start=snap["timestamp"],end=time.time())
+            self.assertIn("fatal",send(dict(request,path=str(root/"history"/"not.db"))))
+            reply=send(dict(request,path=str(root/"test.csv")))
+            self.assertGreater(reply["exported"],0)
+            with (root/"test.csv").open() as f:
+                rows=list(csv.DictReader(f))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(float(rows[0]["gpu_0_used_gib"]), 1)
+            self.assertEqual(rows[0]["gpu_0_uuid"], "sample")
+            self.assertEqual(send(dict(kind="purge",end=time.time()-1))["archive"]["samples"],0)
+            self.assertEqual(other.count(),1)
+
+    def test_compaction_rollback_and_irreversible_delete_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"test.db"
+            s=server.HistoryStore(path,60,1,policy="compact5")
+            now=int(time.time()//3600)*3600
+            start=now-2*86400
+            snap=server.parse_probe_output(SAMPLE_PROBE_T1,"demo",{},None)[0]
+            for j in range(3):
+                snap["timestamp"]=start+60*j
+                s.insert(snap)
+            snap["timestamp"]=now
+            with patch("history.write_blocks",side_effect=sqlite3.OperationalError("storage full")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    s.insert(snap)
+            self.assertEqual(s.count(),3)
+            self.assertEqual(s.archive_info()["bins"],0)
+            s.insert(snap)
+            s.purge(start+30)
+            self.assertEqual(s.archive_info()["bins"],1)  # preserve a bin crossing the cutoff
+            s.purge(start+121)
+            self.assertEqual(s.archive_info()["bins"],0)
+            self.assertEqual(s.count(),1)
+
+    def test_backdated_sample_invalidates_both_indexes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"index.db"
+            now=int(time.time()//3600)*3600
+            s=server.HistoryStore(path,60)
+            snap=server.parse_probe_output(SAMPLE_PROBE_T1,"demo",{},None)[0]
+            for j in (0,60,3600):
+                snap["timestamp"]=now-3600+j
+                s.insert(snap)
+            for span in (72,720):
+                s.trends(span,60,end=now+1)
+                snap["timestamp"]=now-3540
+                snap["disk"]["free_gb"]=span+1000
+                s.insert(snap)
+                data=s.trends(span,60,end=now+1)
+                self.assertEqual(sum(pt.get("count",1) for pt in data["points"]),3)
+                self.assertEqual(data["stats"]["disk_free_gb"][2],span+1000)
+            self.assertEqual(s.count(),3)
+
+    def test_archive_offline_profile_and_cancelled_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s=server.HistoryStore(Path(tmp)/"demo.db")
+            with self.assertRaises(InterruptedError):
+                s.trends(24,60,cancel=lambda:True)
+            snap=server.parse_probe_output(SAMPLE_PROBE_T1,"demo",{},None)[0]
+            snap["timestamp"]=time.time()-86400*400
+            s.insert(snap)
+            self.assertEqual(s.trends(24,60)["points"],[])
+            full=s.trends(0,60,start=snap["timestamp"],end=time.time())
+            self.assertEqual(len(full["points"]),1)
+            self.assertEqual(full["capacities"]["total_cores"],96)
+            self.assertEqual(s.count(),1)
 
 if __name__ == "__main__":
     unittest.main()

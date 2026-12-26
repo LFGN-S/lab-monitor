@@ -8,16 +8,12 @@ app="${1:-Lab Monitor.app}"
 [[ "$app" = *.app && ! -L "$app" ]] || exit 1
 mkdir -p "$(dirname "$app")"
 target="$tmp/Lab Monitor.app/Contents"
-mkdir -p "$target/MacOS" "$target/Resources" "$tmp/Logo.iconset"
+mkdir -p "$tmp/Logo.iconset"
 "${PYTHON:-python3}" -B test_monitor.py
 mkdir "$tmp/tests"
 swiftc -parse-as-library -module-cache-path "$tmp/modules" native/Models.swift native/MonitorStore.swift \
     test_native.swift -o "$tmp/tests/test-native"
 "$tmp/tests/test-native"
-cp native/Info.plist "$target/"
-export PYINSTALLER_CONFIG_DIR="$tmp/cache"
-"${PYTHON:-python3}" -m PyInstaller --onefile --log-level WARN --name monitor-service \
-    --workpath "$tmp/work" --specpath "$tmp" --distpath "$tmp" server.py
 swiftc -O -parse-as-library -module-cache-path "$tmp/modules" native/*.swift -o "$tmp/launch"
 cat > "$tmp/logo.svg" <<'SVG'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
@@ -31,9 +27,21 @@ for size in 16 32 128 256 512; do
   rsvg-convert -w "$size" -h "$size" "$tmp/logo.svg" > "$name.png"
   rsvg-convert -w "$((size*2))" -h "$((size*2))" "$tmp/logo.svg" > "$name@2x.png"
 done
-iconutil -c icns "$tmp/Logo.iconset" -o "$target/Resources/LabMonitor.icns"
+iconutil -c icns "$tmp/Logo.iconset" -o "$tmp/LabMonitor.icns"
+# Share the signed runtime inside the app. Single-file helpers unpack the
+# interpreter on every launch, including every local archive operation.
+cat > "$tmp/worker.spec" <<'PY'
+import os
+a = Analysis([os.environ["MONITOR_SOURCE"]])
+worker = EXE(PYZ(a.pure), a.scripts, [], exclude_binaries=True, name="monitor-service", console=True)
+app = BUNDLE(worker, a.binaries, a.datas, name="Lab Monitor.app",
+             icon=os.path.join(SPECPATH, "LabMonitor.icns"), bundle_identifier="top.lfgn.lab-monitor")
+PY
+PYINSTALLER_CONFIG_DIR="$tmp/cache" MONITOR_SOURCE="$PWD/server.py" \
+    "${PYTHON:-python3}" -m PyInstaller --log-level WARN --workpath "$tmp/work" --distpath "$tmp" "$tmp/worker.spec"
+cp native/Info.plist "$target/"
+mv "$tmp/launch" "$target/MacOS/launch"
 for bin in launch monitor-service; do
-  mv -f "$tmp/$bin" "$target/MacOS/$bin"
   codesign -fs - "$target/MacOS/$bin"
 done
 codesign -fs - "$target/.."

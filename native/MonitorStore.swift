@@ -7,6 +7,7 @@ struct StartWorker: Encodable {
     let profile: ServerProfile?
     let settings: Monitoring
     let source: String
+    var operation: ArchiveOperation?
 }
 
 @MainActor
@@ -98,28 +99,39 @@ final class MonitorStore {
     var zoomStep = min(3, max(-1, UserDefaults.standard.integer(forKey: "lm.zoom"))) {
         didSet { if !demoMode { UserDefaults.standard.set(zoomStep, forKey: "lm.zoom") } }
     }
-    var historyEnd = Date()
-    var history: [HistoryPoint] = []
-    var cards: [String: Int] = [:]
-    var historyStats: [String: [Double]] = [:]
+    private struct CachedPlot {
+        let data: HistoryResponse
+        let sampledAt: Double?
+        let pixels: Int
+    }
+    @ObservationIgnored private var plots: [TrendWindow: CachedPlot] = [:]
+    @ObservationIgnored private var requestID: UUID?
+    @ObservationIgnored private var pixels = 480
+    private(set) var plot: HistoryResponse?
+    private(set) var loadingHistory = false
+    private(set) var workflowPage: WorkflowPage?
+    private(set) var taskFilter = "all"
+    private var taskPageIndex = 0
+    @ObservationIgnored var dashboardVisible = true {
+        didSet { if dashboardVisible != oldValue { requestRange() } }
+    }
     var sparklineHistory: [HistoryPoint] = []
     var selectedSection: SidebarSection = .overview {
         didSet {
+            guard oldValue != selectedSection else { return }
             if !demoMode { UserDefaults.standard.set(selectedSection.rawValue, forKey: "lm.section") }
             requestRange()
         }
     }
-    var selectedRange: HistoryRange = .hours24 {
+    var trendWindow: TrendWindow = .preset(.hours24) {
         didSet {
-            history = []
-            historyStats = [:]
-            cards = [:]
-            if !demoMode { UserDefaults.standard.set(selectedRange.rawValue, forKey: "lm.range") }
+            guard oldValue != trendWindow else { return }
+            if case .dates = oldValue { plots[oldValue] = nil }
+            if case .preset(let range) = trendWindow, !demoMode {
+                UserDefaults.standard.set(range.rawValue, forKey: "lm.range")
+            }
             requestRange()
         }
-    }
-    var ranges: [HistoryRange] {
-        HistoryRange.allCases.filter { $0.rawValue <= preferences.monitoring.days * 24 }
     }
     var zh: Bool {
         preferences.language == "system" ? Locale.preferredLanguages.first.map {
@@ -167,7 +179,7 @@ final class MonitorStore {
         let landing = preferences.landing == "last" ? UserDefaults.standard.string(forKey: "lm.section") : preferences.landing
         selectedSection = SidebarSection(rawValue: landing ?? "") ?? .overview
         let saved = HistoryRange(rawValue: UserDefaults.standard.integer(forKey: "lm.range")) ?? .hours24
-        selectedRange = ranges.contains(saved) ? saved : .hours24
+        trendWindow = .preset(saved)
     }
 
     var snapshot: Snapshot? { state?.snapshot }
@@ -230,7 +242,6 @@ final class MonitorStore {
         do {
             if !demoMode { try next.write(to: config) }
             preferences = next
-            if !ranges.contains(selectedRange) { selectedRange = .hours24 }
             if restart { connect() }
             onPreferences?()
             return true
@@ -281,10 +292,14 @@ final class MonitorStore {
         worker?.close()
         worker = nil
         state = nil
-        history = []
-        historyStats = [:]
+        plots = [:]
+        plot = nil
+        requestID = nil
+        loadingHistory = false
+        workflowPage = nil
+        taskPageIndex = 0
+        taskFilter = "all"
         sparklineHistory = []
-        cards = [:]
         isRefreshing = false
         isScanningDisk = false
         connectionError = nil
@@ -334,11 +349,12 @@ final class MonitorStore {
                     self.isConnecting = false
                     self.isRefreshing = false
                     self.isScanningDisk = false
+                    self.loadingHistory = false
                     self.worker = nil
                     self.onStateUpdated?(nil)
                 }
             }
-            if !inspect && selectedSection == .trends { requestRange() }
+            if !inspect { requestRange() }
         } catch {
             connectionError = error.localizedDescription
             isConnecting = false
@@ -356,23 +372,82 @@ final class MonitorStore {
             if msg.sampled == true { isRefreshing = false }
             if msg.scanned == true { isScanningDisk = false }
             onStateUpdated?(data)
-        }
-        if let data = msg.history {
-            if data.hours == 6 { sparklineHistory = data.points }
-            if Int(data.hours) == selectedRange.rawValue {
-                historyEnd = Date()
-                history = data.points
-                historyStats = data.stats ?? [:]
-                cards = data.cards
-                historyError = nil
+            if msg.sampled == true && data.ok && (selectedSection == .trends || selectedSection == .workflows) {
+                requestRange()
             }
         }
-        if let error = msg.historyError { historyError = error }
+        if let points = msg.sparkline { sparklineHistory = points }
+        if let id = msg.requestID, id == requestID {
+            loadingHistory = false
+            historyError = msg.historyError
+            if let data = msg.history {
+                plots[trendWindow] = CachedPlot(data: data, sampledAt: snapshot?.timestamp, pixels: pixels)
+                plot = data
+            }
+            if let page = msg.workflows {
+                workflowPage = page
+                taskPageIndex = page.page
+            }
+        }
         if msg.event != nil { onEvent?(msg) }
     }
 
+    func chartWidth(_ width: CGFloat) {
+        // Avoid issuing a new query for every pixel during window resizing.
+        let next = min(800, max(320, Int(width / 160) * 160))
+        guard next != pixels else { return }
+        pixels = next
+        if selectedSection == .trends { requestRange() }
+    }
+
+    func tasks(status: String, page: Int = 0) {
+        if taskFilter != status { workflowPage = nil }
+        taskFilter = status
+        taskPageIndex = page
+        requestRange()
+    }
+
+    func historyWasPruned(_ id: UUID) {
+        guard id == profile?.id else { return }
+        plots = [:]
+        plot = nil
+        sparklineHistory = []
+        workflowPage = nil
+        taskPageIndex = 0
+        try? worker?.send("pruned")
+        requestRange()
+    }
+
     private func requestRange() {
-        try? worker?.send(selectedSection == .trends ? selectedRange.rawValue : 0)
+        guard let worker else { return }
+        let pending = requestID != nil && loadingHistory
+        requestID = nil
+        historyError = nil
+        loadingHistory = false
+        var request: HistoryRequest?
+        if dashboardVisible && selectedSection == .trends {
+            let cached = plots[trendWindow]
+            if plot?.id != cached?.data.id { plot = cached?.data }
+            let fixedPast: Bool
+            if case .dates(_, let end) = trendWindow { fixedPast = end < Date() }
+            else { fixedPast = false }
+            if cached == nil || cached?.pixels != pixels || (!fixedPast && cached?.sampledAt != snapshot?.timestamp) {
+                request = trendWindow.request(pixels: pixels)
+            }
+        } else if dashboardVisible && selectedSection == .workflows {
+            request = HistoryRequest(kind: "tasks", page: taskPageIndex, status: taskFilter)
+        }
+        guard let request else {
+            if pending { try? worker.send(HistoryRequest(kind: "cancel")) }
+            return
+        }
+        do {
+            try worker.send(request)
+            requestID = request.id
+            loadingHistory = true
+        } catch {
+            historyError = error.localizedDescription
+        }
     }
 
     func manualRefresh() async {

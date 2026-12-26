@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import ServiceManagement
+import UniformTypeIdentifiers
 
 func eventTitle(_ event: String, _ zh: Bool) -> String {
     switch event {
@@ -22,6 +23,7 @@ struct SettingsView: View {
     @State private var customThreshold: Int
     @State private var loginStatus: SMAppService.Status = .notRegistered
     @State private var loginError: String?
+    @State private var showArchive = false
     private var zh: Bool { store.zh }
     private var saved: ServerProfile? { store.preferences.profiles.first { $0.id == draft.id } }
     private var newScope: Bool { saved.map { $0.scope != draft.scope } ?? false }
@@ -71,6 +73,8 @@ struct SettingsView: View {
         .onChange(of: tab) { store.cancelTest() }
         .onDisappear { store.cancelTest() }
         .onChange(of: store.showServers) { tab = 1 }
+        .onChange(of: store.preferences.profiles) { draft.archive = saved?.archive }
+        .sheet(isPresented: $showArchive) { ArchivePanel(store: store) }
         .task(id: tab) {
             guard tab == 1, !store.demoMode else { return }
             // Discover only explicit aliases. OpenSSH evaluates the user's configuration.
@@ -188,14 +192,8 @@ struct SettingsView: View {
                 MonitorPicker(selection: $timing.scan, options: [(0,zh ? "手动" : "Manual"),(3600,"1h"),(7200,"2h"),
                     (21600,"6h"),(43200,"12h"),(86400,"24h")])
             }
-            row(zh ? "历史保留" : "Keep history") {
-                MonitorPicker(selection: $timing.days, options: [1,3,7].map { ($0, "\($0)d") })
-            }
             if timing != store.preferences.monitoring {
                 HStack {
-                    if timing.days < store.preferences.monitoring.days {
-                        Text(zh ? "缩短保留时间会清理较早的数据。" : "Shortening retention removes older samples.").foregroundStyle(LFGN.danger)
-                    }
                     Spacer()
                     Button(zh ? "应用" : "Apply") {
                         var next = store.preferences
@@ -203,6 +201,21 @@ struct SettingsView: View {
                         store.save(next)
                     }.buttonStyle(.borderedProminent)
                 }
+            }
+        }
+        group(zh ? "历史归档" : "History") {
+            HStack(spacing: 12) {
+                if let profile = store.profile {
+                    Text(profile.title).lineLimit(1)
+                    Spacer()
+                    Text((profile.archive ?? ArchivePolicy()).summary(zh))
+                        .foregroundStyle(LFGN.secondary).lineLimit(1)
+                } else {
+                    Text(zh ? "未选择服务器" : "No server selected").foregroundStyle(LFGN.label)
+                    Spacer()
+                }
+                Button(zh ? "管理归档…" : "Manage Archive…") { showArchive = true }
+                    .disabled(store.demoMode || store.preferences.profiles.isEmpty)
             }
         }
         group(zh ? "通知" : "Notifications") {
@@ -421,5 +434,242 @@ struct SettingsView: View {
         } else if !draft.host.isEmpty && !ready && !store.demoMode {
             Text(zh ? "请检查主机、端口、账号和绝对路径。" : "Check host, port, login and absolute paths.").foregroundStyle(LFGN.danger)
         }
+    }
+}
+
+// MARK: - Per-server history. All operations here are local, including for inactive profiles.
+
+private extension ArchivePolicy {
+    func summary(_ zh: Bool) -> String {
+        switch mode {
+        case .original: return zh ? "永久保留原始数据" : "Keep originals forever"
+        case .compact5, .compact15:
+            let minutes = mode == .compact5 ? 5 : 15
+            return zh ? "\(days) 天原始数据 · \(minutes) 分钟归档" : "\(days)d raw · \(minutes) min archive"
+        case .rolling: return zh ? "仅保留 \(days) 天" : "Keep \(days)d only"
+        }
+    }
+}
+
+@MainActor @Observable
+final class ArchiveClient {
+    private var worker: Worker?
+    var info: ArchiveInfo?
+    var error: String?
+    var note: String?
+    var busy: Bool { worker != nil }
+
+    func perform(_ op: ArchiveOperation, profile: ServerProfile, store: MonitorStore) {
+        guard !busy, !store.demoMode else { return }
+        error = nil
+        note = nil
+        if op.kind == "info" { info = nil }
+        let job = Worker()
+        worker = job
+        let start = StartWorker(mode: "archive", profile: profile, settings: store.preferences.monitoring,
+                                source: "", operation: op)
+        do {
+            try job.launch(start, in: store.folder) { [weak self, weak job] event in
+                guard let self, let job, self.worker === job else { return }
+                let zh = store.zh
+                switch event {
+                case .message(let message):
+                    if let info = message.archive {
+                        self.info = info
+                        if op.kind == "purge" {
+                            store.historyWasPruned(profile.id)
+                            self.note = zh ? "已清理所选日期之前的记录" : "Earlier records deleted"
+                        }
+                        if let rows = message.exported {
+                            self.note = zh ? "已导出 \(rows) 行" : "Exported \(rows) rows"
+                        }
+                    } else {
+                        self.error = message.fatal ?? (zh ? "无法读取归档" : "Unable to read history")
+                    }
+                case .decodeError: return
+                case .eof:
+                    self.error = zh ? "归档操作中断" : "Archive operation interrupted"
+                }
+                job.close()
+                self.worker = nil
+            }
+        } catch {
+            worker = nil
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+struct ArchivePanel: View {
+    let store: MonitorStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var client = ArchiveClient()
+    @State private var profileID: UUID
+    @State private var policy = ArchivePolicy()
+    @State private var dataset = "resources"
+    @State private var dates = CalendarRange(first: Calendar.current.date(byAdding: .day, value: -6, to: Date())!, last: Date())
+    @State private var cutoff = Calendar.current.date(byAdding: .day, value: -90, to: Date())!
+    private var zh: Bool { store.zh }
+    private var profile: ServerProfile? { store.preferences.profiles.first { $0.id == profileID } }
+    private var saved: ArchivePolicy { profile?.archive ?? ArchivePolicy(days: store.preferences.monitoring.days) }
+    private var cutoffDay: Date { Calendar.current.startOfDay(for: cutoff) }
+
+    init(store: MonitorStore) {
+        self.store = store
+        _profileID = State(initialValue: store.profile?.id ?? store.preferences.profiles.first?.id ?? UUID())
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(zh ? "历史归档" : "History Archive").font(.system(size: 21, design: .serif))
+                Spacer()
+                Picker(zh ? "服务器" : "Server", selection: $profileID) {
+                    ForEach(store.preferences.profiles) { Text($0.title).tag($0.id) }
+                }.labelsHidden().frame(maxWidth: 200).disabled(client.busy || saved != policy)
+            }
+            if let profile {
+                overview
+                NativeCard(padding: 14) {
+                    VStack(spacing: 10) {
+                        HStack {
+                            Text(zh ? "保存策略" : "Retention")
+                            Spacer()
+                            Picker(zh ? "保存策略" : "Retention", selection: $policy.mode) {
+                                Text(zh ? "永久保留原始数据" : "Keep originals forever").tag(ArchivePolicy.Mode.original)
+                                Text(zh ? "长期归档 · 5 分钟" : "Archive · 5 min").tag(ArchivePolicy.Mode.compact5)
+                                Text(zh ? "长期归档 · 15 分钟" : "Archive · 15 min").tag(ArchivePolicy.Mode.compact15)
+                                Text(zh ? "到期自动清理" : "Auto-delete").tag(ArchivePolicy.Mode.rolling)
+                            }.labelsHidden().fixedSize()
+                        }
+                        if policy.mode != .original {
+                            HStack {
+                                Text(zh ? "近期原始数据" : "Keep full resolution")
+                                Spacer()
+                                MonitorPicker(selection: $policy.days, options: [1,3,7].map { ($0,"\($0)d") })
+                            }
+                        }
+                        if saved != policy {
+                            HStack {
+                                Spacer()
+                                Button(zh ? "还原" : "Revert") { policy = saved }
+                                Button(zh ? "应用" : "Apply") { apply(profile) }.buttonStyle(.borderedProminent)
+                            }
+                        }
+                    }
+                }.disabled(client.busy)
+                NativeCard(padding: 14) {
+                    VStack(spacing: 12) {
+                        HStack {
+                            MonitorPicker(selection: $dataset, options: [
+                                ("resources", zh ? "资源采样" : "Resources"), ("workflows", zh ? "任务结果" : "Workflows")
+                            ])
+                            Spacer()
+                            Button(zh ? "导出 CSV…" : "Export CSV…") { export(profile) }
+                                .disabled(!dates.valid || client.info?.first == nil)
+                        }
+                        HStack(spacing: 18) { CalendarFields(dates: $dates, zh: zh) }
+                    }
+                }.disabled(client.busy || saved != policy)
+                HStack {
+                    DatePicker(zh ? "清理此日期之前的数据" : "Delete records before", selection: $cutoff,
+                               in: ...Date(), displayedComponents: .date)
+                    Spacer()
+                    Button(zh ? "清理…" : "Delete…", role: .destructive) { purge(profile) }
+                        .disabled((client.info?.first ?? .infinity) >= cutoffDay.timeIntervalSince1970)
+                }.disabled(client.busy || saved != policy)
+            }
+            Divider()
+            HStack {
+                if client.busy { ProgressView().controlSize(.small) }
+                if let error = client.error {
+                    Text(error).foregroundStyle(LFGN.danger).lineLimit(2).help(error)
+                } else if let note = client.note {
+                    Text(note).foregroundStyle(LFGN.online)
+                }
+                Spacer()
+                Button(zh ? "完成" : "Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction).disabled(client.busy || saved != policy)
+            }
+        }
+        .padding(22).frame(width: 550)
+        .background(LFGN.paper).tint(LFGN.series)
+        .environment(\.locale, Locale(identifier: zh ? "zh_CN" : "en_US"))
+        .interactiveDismissDisabled(client.busy || saved != policy)
+        .onChange(of: profileID, initial: true) { _, _ in
+            policy = saved
+            if let profile { client.perform(ArchiveOperation(kind: "info"), profile: profile, store: store) }
+        }
+    }
+
+    private var overview: some View {
+        NativeCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    if let start = client.info?.first, let end = client.info?.last {
+                        Text(Fmt.archiveDay(Date(timeIntervalSince1970: start), zh: zh)
+                             + " – " + Fmt.archiveDay(Date(timeIntervalSince1970: end), zh: zh))
+                    } else {
+                        Text(client.busy ? (zh ? "读取中…" : "Loading…") : (zh ? "暂无记录" : "No records"))
+                    }
+                    Spacer()
+                    Text(client.info.map {
+                        $0.size < 1_048_576 ? "\($0.size/1024) KiB" : Fmt.mib(Double($0.size)/1_048_576)
+                    } ?? "—")
+                        .fontWeight(.medium)
+                }
+                HStack {
+                    MicroStat(label: zh ? "原始采样" : "Raw samples", value: client.info?.samples.formatted() ?? "—")
+                    Spacer()
+                    MicroStat(label: zh ? "归档区间" : "Summary bins", value: client.info?.bins.formatted() ?? "—")
+                    Spacer()
+                    MicroStat(label: zh ? "任务结果" : "Workflows", value: client.info?.tasks.formatted() ?? "—", alignment: .trailing)
+                }
+            }
+        }
+    }
+
+    private func confirm(_ title: String, _ detail: String, _ action: String) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: zh ? "取消" : "Cancel")
+        alert.addButton(withTitle: action).hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    private func apply(_ server: ServerProfile) {
+        guard let index = store.preferences.profiles.firstIndex(where: { $0.id == server.id }) else { return }
+        if policy.mode != .original {
+            let detail = policy.mode == .rolling
+                ? (zh ? "下次采样将删除超过 \(policy.days) 天的原始采样、归档和任务结果。此操作不可撤销。"
+                      : "The next sample deletes raw data, archives and workflow results older than \(policy.days) days. This cannot be undone.")
+                : (zh ? "超过 \(policy.days) 天的原始数据将转为分时统计，无法还原逐次采样。任务结果会保留。"
+                      : "Older samples will be replaced by summaries after \(policy.days) days. Original readings cannot be restored. Workflow outcomes are kept.")
+            guard confirm(zh ? "更改 \(server.title) 的保存策略？" : "Change retention for \(server.title)?",
+                          detail, zh ? "确认更改" : "Change Retention") else { return }
+        }
+        var next = store.preferences
+        next.profiles[index].archive = policy
+        if store.save(next) { client.note = zh ? "已更新保存策略" : "Retention updated" }
+    }
+
+    private func export(_ server: ServerProfile) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.nameFieldStringValue = "Lab-Monitor-\(dataset).csv"
+        guard panel.runModal() == .OK, let path = panel.url?.path else { return }
+        client.perform(ArchiveOperation(kind: "export", dataset: dataset, start: dates.start.timeIntervalSince1970,
+                                        end: dates.end.timeIntervalSince1970, path: path), profile: server, store: store)
+    }
+
+    private func purge(_ server: ServerProfile) {
+        let date = Fmt.archiveDay(cutoffDay, zh: zh)
+        guard confirm(zh ? "清理 \(server.title) 的历史？" : "Delete history for \(server.title)?",
+                      zh ? "永久删除 \(date) 之前的资源采样、归档和任务结果。此操作不可撤销。"
+                         : "Permanently delete samples, archives and workflow results before \(date). This cannot be undone.",
+                      zh ? "永久删除" : "Delete Permanently") else { return }
+        client.perform(ArchiveOperation(kind: "purge", end: cutoffDay.timeIntervalSince1970), profile: server, store: store)
     }
 }

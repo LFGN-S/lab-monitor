@@ -29,6 +29,33 @@ enum NativeChecks {
             """)
         precondition(aliases == ["one", "third", "two"])
 
+        // A 3.0 profile has no archive field, regardless of its old rolling window.
+        let original = try JSONDecoder().decode(ServerProfile.self, from: JSONEncoder().encode(profile))
+        precondition((original.archive ?? ArchivePolicy(days: 1)).mode == .original)
+        var compact = original
+        compact.archive = ArchivePolicy(mode: .compact15, days: 3)
+        var managed = Preferences(profiles: [compact], selected: compact.id)
+        precondition(managed.saveProfile(original).archive == compact.archive)
+        precondition(managed.saveProfile(compact, asNew: true).archive == nil)
+        let from = Date(timeIntervalSince1970: 120)
+        let to = Date(timeIntervalSince1970: 86400)
+        let custom = TrendWindow.dates(from, to).request(pixels: 480)
+        precondition(custom.hours == 0 && custom.start == 120 && custom.end == 86400)
+        precondition(HistoryRange.days90.rawValue == 2160 && HistoryRange.days30.rawValue == 720)
+        let day = CalendarRange(first: from, last: from)
+        precondition(day.valid && day.start == Calendar.current.startOfDay(for: from) &&
+                     day.end == Calendar.current.date(byAdding: .day, value: 1, to: day.start))
+        let payload = #"""
+        {"history":{"start":0,"end":4000,"cards":{"sample":0},"stats":{"sample_pct":[0,20,100]},
+        "points":[{"ts":10,"interval":60,"devices":{"sample":{"pct":0}}},
+        {"ts":3600,"first":3300,"last":3900,"count":11,"interval":60,"gap":true,"devices":{"sample":{"pct":20}},
+         "bands":{"sample_pct":[0,100]}}]}}
+        """#
+        let plot = try JSONDecoder().decode(WorkerMessage.self, from: Data(payload.utf8)).history!
+        precondition(plot.series["sample_pct"]?[0]?.mean == 0 && plot.series["sample_pct"]?[1]?.high == 100)
+        precondition(plot.index(at: 1200) == nil && plot.index(at: 3301) == 1 && plot.index(at: 9) == 0)
+        precondition(plot.index(at: 4100) == nil && plot.series["disk_free_gb"]?[0] == nil)
+
         var prefs = Preferences()
         _ = prefs.saveProfile(profile)
         precondition(prefs.active == profile)
@@ -86,7 +113,19 @@ enum NativeChecks {
         echo '{"migrated":"\(profile.id.uuidString)"}'
         echo 'bad line'
         echo '{"state":{"demo":false,"ok":false,"stale":false,"error":"changed","errorKind":"identity","paused":true}}'
-        while read -r command; do echo '{"event":"still-live"}'; done
+        while read -r command; do
+          id=$(printf '%s' "$command" | sed -n 's/.*"id":"\\([^"]*\\)".*/\\1/p')
+          case "$command" in
+            *trends*)
+              echo '{"requestID":"00000000-0000-0000-0000-000000000000","historyError":"stale"}'
+              echo '{"requestID":"'"$id"'","history":{"start":0,"end":600,"points":[],"cards":{},"stats":{}}}'
+              ;;
+            *tasks*)
+              echo '{"requestID":"'"$id"'","workflows":{"status":"all","rows":[],"total":147,"page":0,"limit":20}}'
+              ;;
+            *) echo '{"event":"still-live"}';;
+          esac
+        done
         """
         try stream.write(to: service, atomically: false, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: service.path)
@@ -108,6 +147,25 @@ enum NativeChecks {
             try await Task.sleep(for: .milliseconds(10))
         }
         precondition(live)
+        store.selectedSection = .trends
+        store.trendWindow = .preset(.days90)
+        for _ in 0..<200 {
+            if store.plot != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(store.plot != nil && store.historyError == nil)
+        let cached = store.plot?.id
+        store.selectedSection = .workflows
+        for _ in 0..<200 {
+            if store.workflowPage != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(store.workflowPage?.pageCount == 8)
+        store.selectedSection = .trends
+        precondition(store.plot?.id == cached && !store.loadingHistory)
+        store.selectedSection = .overview
+        store.historyWasPruned(profile.id)
+        precondition(store.plot == nil && store.workflowPage == nil)
         let history = data.appendingPathComponent("history")
         try FileManager.default.createDirectory(at: history, withIntermediateDirectories: false)
         let db = history.appendingPathComponent(profile.id.uuidString.lowercased() + ".db")

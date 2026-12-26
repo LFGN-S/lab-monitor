@@ -7,7 +7,6 @@ struct WorkflowsView: View {
 
     @State private var expandedWorkflows: Set<String> = []
     @State private var showFullOtherCommands: Bool = false
-    @State private var recentFilter: String = "all"
 
     var body: some View {
         ScrollView {
@@ -25,16 +24,18 @@ struct WorkflowsView: View {
                         otherProcessesSection(others)
                     }
 
-                    let recent = store.state?.recent ?? []
-                    if !recent.isEmpty {
-                        recentSection(recent)
-                    }
-                } else {
+                } else if (store.workflowPage?.total ?? 0) == 0 {
                     ContentUnavailableView(
                         store.zh ? "等待数据" : "Waiting for Telemetry",
                         systemImage: "point.3.connected.trianglepath.dotted"
                     )
                     .frame(maxWidth: .infinity, minHeight: 320)
+                }
+                if let err = store.historyError {
+                    Text(err).foregroundStyle(LFGN.danger)
+                }
+                if let page = store.workflowPage, page.total > 0 || page.status != "all" {
+                    recentSection(page)
                 }
             }
             .padding(20)
@@ -240,20 +241,32 @@ struct WorkflowsView: View {
 
     // MARK: - Recent Workflows
 
-    private func recentSection(_ recent: [RecentWorkflow]) -> some View {
+    private func recentSection(_ page: WorkflowPage) -> some View {
         let zh = store.zh
-        let filtered = recent.filter { row in
-            recentFilter == "all" || row.status == recentFilter
-        }
+        let filtered = page.rows
         return VStack(alignment: .leading, spacing: 10) {
             SectionHeaderRow(
-                title: zh ? "最近结束的任务" : "Recent Workflows",
-                subtitle: "\(filtered.count)"
+                title: zh ? "任务历史" : "Workflow History",
+                subtitle: "\(page.total)"
             ) {
-                MonitorPicker(selection: $recentFilter, options: [
+                MonitorPicker(selection: Binding(get: { store.taskFilter }, set: { store.tasks(status: $0) }), options: [
                     ("all", zh ? "全部" : "All"), ("completed", zh ? "已完成" : "Completed"),
                     ("failed", zh ? "失败" : "Failed"), ("unknown", zh ? "未知" : "Unknown")
                 ])
+            }
+            if page.pageCount > 1 {
+                HStack(spacing: 12) {
+                    Spacer()
+                    Button { store.tasks(status: page.status, page: page.page - 1) } label: {
+                        Image(systemName: "chevron.left")
+                    }.disabled(page.page == 0 || store.loadingHistory)
+                        .accessibilityLabel(zh ? "上一页" : "Previous page")
+                    Text("\(page.page + 1) / \(page.pageCount)").monospacedDigit()
+                    Button { store.tasks(status: page.status, page: page.page + 1) } label: {
+                        Image(systemName: "chevron.right")
+                    }.disabled(page.page + 1 >= page.pageCount || store.loadingHistory)
+                        .accessibilityLabel(zh ? "下一页" : "Next page")
+                }.foregroundStyle(LFGN.secondary)
             }
 
             NativeCard(padding: 0) {

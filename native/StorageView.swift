@@ -52,8 +52,8 @@ struct StorageView: View {
                     MicroStat(label: zh ? "剩余" : "Free", value: Fmt.gib(disk.freeGb), valueColor: isAlert ? LFGN.danger : LFGN.ink)
                     MicroStat(label: zh ? "已用" : "Used", value: Fmt.gib(disk.usedGb))
                     MicroStat(label: zh ? "总容量" : "Total", value: Fmt.gib(disk.totalGb))
-                    MicroStat(label: zh ? "1 小时变化" : "1h change", value: Fmt.deltaGib(disk.changes?["1"] ?? nil), alignment: .trailing)
-                    MicroStat(label: zh ? "24 小时变化" : "24h change", value: Fmt.deltaGib(disk.changes?["24"] ?? nil), alignment: .trailing)
+                    DiskChange(disk: disk, hours: 1, zh: zh)
+                    DiskChange(disk: disk, hours: 24, zh: zh)
                 }
             }
         }

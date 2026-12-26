@@ -27,3 +27,8 @@ id_*
 *.local
 history/
 *.log.*
+Backups/
+*.csv
+*.png
+*.trace
+*.migrating*

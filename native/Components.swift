@@ -183,8 +183,8 @@ struct MiniSparkline: View {
         return result
     }
 
-    private var yDomain: ClosedRange<Double> {
-        let vals = seriesPoints.map(\.value)
+    private func domain(_ data: [SparkPoint]) -> ClosedRange<Double> {
+        let vals = data.map(\.value)
         let lo = minY ?? max(0, (vals.min() ?? 0) * 0.98)
         let rawHi = max(maxY ?? 0, vals.max() ?? 1)
         let hi = max(lo + 1, rawHi * 1.05)
@@ -194,6 +194,7 @@ struct MiniSparkline: View {
     var body: some View {
         let data = seriesPoints
         if data.count >= 2 {
+            let yDomain = domain(data)
             Chart(data) { pt in
                 AreaMark(
                     x: .value("Time", pt.date),
@@ -353,6 +354,33 @@ struct MicroStat: View {
     }
 }
 
+struct DiskChange: View {
+    let disk: DiskMetrics
+    let hours: Int
+    let zh: Bool
+    var alignment: HorizontalAlignment = .trailing
+
+    var body: some View {
+        let key = String(hours)
+        let value: Double? = disk.changes?[key] ?? nil
+        let age = disk.changeAges?[key]
+        let duration = age.map { seconds -> String in
+            let minutes = Int((seconds/60).rounded())
+            if hours == 1 { return zh ? "\(minutes) 分钟" : "\(minutes)m" }
+            return zh ? "\(minutes/60)时\(minutes%60)分" : "\(minutes/60)h \(minutes%60)m"
+        }
+        let nominal = zh ? "\(hours) 小时" : "\(hours)h"
+        let label = duration ?? nominal
+        let detail = duration.map {
+            zh ? "\(nominal)前缺少采样，按约 \($0) 的间隔计算剩余空间变化。" :
+                "No \(nominal) baseline. Free space compared with the reading \($0) ago."
+        } ?? (value == nil ? (zh ? "没有接近目标时间的有效磁盘读数。" : "No valid disk reading near the target time.")
+                           : (zh ? "剩余空间变化" : "Change in free space"))
+        MicroStat(label: zh ? "\(label)变化" : "\(label) change",
+                  value: Fmt.deltaGib(value), alignment: alignment).help(detail)
+    }
+}
+
 struct MonitorPicker<Value: Hashable>: View {
     @Binding var selection: Value
     let options: [(Value, String)]
@@ -399,6 +427,20 @@ struct MonitorPicker<Value: Hashable>: View {
         .padding(3)
         .background(LFGN.surface, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(LFGN.line))
+    }
+}
+
+struct CalendarFields: View {
+    @Binding var dates: CalendarRange
+    let zh: Bool
+
+    var body: some View {
+        DatePicker(zh ? "从" : "From", selection: $dates.first, in: ...Date(), displayedComponents: .date)
+        DatePicker(zh ? "至" : "Through", selection: $dates.last, in: ...Date(), displayedComponents: .date)
+        if !dates.valid {
+            Text(zh ? "结束日期早于开始日期。" : "End date is before start date.")
+                .foregroundStyle(LFGN.danger)
+        }
     }
 }
 

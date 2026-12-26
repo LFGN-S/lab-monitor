@@ -8,7 +8,6 @@ struct MonitorState: Decodable {
     let stale: Bool
     let received: Double?
     let home: String?
-    let recent: [RecentWorkflow]?
     let errorKind: String?
     let paused: Bool?
     let retry: Int?
@@ -23,7 +22,7 @@ struct MonitorState: Decodable {
     let diskScanning: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case ok, platform, stale, received, home, recent, errorKind, paused, retry, error, demo, snapshot
+        case ok, platform, stale, received, home, errorKind, paused, retry, error, demo, snapshot
         case diskError = "disk_error"
         case sshHost = "ssh_host"
         case intervalS = "interval_s"
@@ -125,9 +124,10 @@ struct DiskMetrics: Decodable {
     let freePct: Double
     let alert: Bool
     let changes: [String: Double?]?
+    let changeAges: [String: Double]?
 
     enum CodingKeys: String, CodingKey {
-        case mount, alert, changes, available, issue, threshold
+        case mount, alert, changes, changeAges, available, issue, threshold
         case totalGb = "total_gb"
         case usedGb = "used_gb"
         case freeGb = "free_gb"
@@ -356,15 +356,18 @@ struct HistoryPoint: Decodable, Identifiable {
     struct GPU: Decodable {
         let pct, gib: Double?
     }
-    let devices: [String: GPU]
+    let devices: [String: GPU]?
     let interval: Int?
     let gap: Bool?
+    let first, last: Double?
+    let count: Int?
+    let bands: [String: [Double]]?
 
     var id: Double { ts }
     var date: Date { Date(timeIntervalSince1970: ts) }
 
     enum CodingKeys: String, CodingKey {
-        case ts, gap
+        case ts, gap, first, last, count, bands
         case totalCores = "total_cores"
         case mineCores = "mine_cores"
         case othersCores = "others_cores"
@@ -378,11 +381,98 @@ struct HistoryPoint: Decodable, Identifiable {
     }
 }
 
-struct HistoryResponse: Decodable {
+struct TrendValue {
+    let mean, low, high: Double
+}
+
+struct HistoryResponse: Decodable, Identifiable {
+    let id = UUID()
     let cards: [String: Int]
-    let hours: Double
-    let stats: [String: [Double]]?
+    let start, end: Double
+    let stats: [String: [Double]]
+    let capacities: [String: Double]
     let points: [HistoryPoint]
+    let series: [String: [TrendValue?]]
+
+    private enum CodingKeys: String, CodingKey { case cards, start, end, stats, points, capacities }
+
+    // Build the display columns on the worker's decode queue, once per response.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cards = try c.decode([String: Int].self, forKey: .cards)
+        start = try c.decode(Double.self, forKey: .start)
+        end = try c.decode(Double.self, forKey: .end)
+        stats = try c.decode([String: [Double]].self, forKey: .stats)
+        capacities = try c.decodeIfPresent([String: Double].self, forKey: .capacities) ?? [:]
+        let rows = try c.decode([HistoryPoint].self, forKey: .points)
+        points = rows
+        var columns: [String: [TrendValue?]] = [:]
+        func column(_ key: String, _ read: (HistoryPoint) -> Double?) {
+            columns[key] = rows.map { point -> TrendValue? in
+                guard let value = read(point), value.isFinite else { return nil }
+                let band = point.bands?[key]
+                return TrendValue(mean: value, low: band?.first ?? value, high: band?.last ?? value)
+            }
+        }
+        column("mine_cores", { $0.mineCores })
+        column("total_used_cores", { $0.totalUsedCores })
+        column("mem_mine_gb", { $0.memMineGb })
+        column("mem_used_gb", { $0.memUsedGb })
+        column("disk_free_gb", { $0.diskFreeGb })
+        for uid in cards.keys {
+            column(uid + "_pct", { $0.devices?[uid]?.pct })
+            column(uid + "_gib", { $0.devices?[uid]?.gib })
+        }
+        series = columns
+    }
+
+    func index(at time: Double) -> Int? {
+        guard time >= start, time <= end, !points.isEmpty else { return nil }
+        var lower = 0, upper = points.count
+        while lower < upper {
+            let mid = (lower + upper) / 2
+            if points[mid].ts < time { lower = mid + 1 } else { upper = mid }
+        }
+        let left = max(0, lower - 1), right = min(points.count - 1, lower)
+        func distance(_ p: HistoryPoint) -> Double {
+            max(0, (p.first ?? p.ts) - time, time - (p.last ?? p.ts))
+        }
+        let best = distance(points[left]) < distance(points[right]) ? left : right
+        return distance(points[best]) <= 1.1 * Double(points[best].interval ?? 60) ? best : nil
+    }
+}
+
+struct WorkflowPage: Decodable {
+    let status: String
+    let page, limit, total: Int
+    let rows: [RecentWorkflow]
+    var pageCount: Int { max(1, (total + limit - 1) / limit) }
+}
+
+struct ArchivePolicy: Codable, Equatable {
+    enum Mode: String, Codable { case original, compact5, compact15, rolling }
+    var mode: Mode = .original
+    var days = 7
+}
+
+struct ArchiveInfo: Decodable {
+    let first, last: Double?
+    let samples, bins, tasks, size: Int
+}
+
+struct ArchiveOperation: Encodable {
+    let kind: String
+    var dataset: String?
+    var start, end: Double?
+    var path: String?
+}
+
+struct HistoryRequest: Encodable {
+    let kind: String
+    var id = UUID()
+    var hours, pixels, page: Int?
+    var start, end: Double?
+    var status: String?
 }
 
 // MARK: - App Navigation & Preferences
@@ -422,6 +512,8 @@ enum HistoryRange: Int, CaseIterable, Identifiable {
     case hours24 = 24
     case days3 = 72
     case days7 = 168
+    case days30 = 720
+    case days90 = 2160
 
     var id: Int { rawValue }
 
@@ -431,8 +523,32 @@ enum HistoryRange: Int, CaseIterable, Identifiable {
         case .hours24: return zh ? "24 小时" : "24h"
         case .days3: return zh ? "3 天" : "3d"
         case .days7: return zh ? "7 天" : "7d"
+        case .days30: return zh ? "30 天" : "30d"
+        case .days90: return zh ? "90 天" : "90d"
         }
     }
+}
+
+enum TrendWindow: Hashable {
+    case preset(HistoryRange)
+    case dates(Date, Date) // Local calendar days, exclusive upper bound.
+
+    func request(pixels: Int) -> HistoryRequest {
+        switch self {
+        case .preset(let range): return HistoryRequest(kind: "trends", hours: range.rawValue, pixels: pixels)
+        case let .dates(from, until):
+            return HistoryRequest(kind: "trends", hours: 0, pixels: pixels,
+                                  start: from.timeIntervalSince1970, end: until.timeIntervalSince1970)
+        }
+    }
+}
+
+struct CalendarRange {
+    var first: Date
+    var last: Date
+    var start: Date { Calendar.current.startOfDay(for: first) }
+    var end: Date { Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: last))! }
+    var valid: Bool { start < end }
 }
 
 enum UserSortColumn: String, CaseIterable {
@@ -548,6 +664,16 @@ enum Fmt {
         return df
     }()
 
+    private static let archiveFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yy/MM/dd HH:mm"
+        return df
+    }()
+
+    static func archiveDay(_ date: Date, zh: Bool) -> String {
+        date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: Locale(identifier: zh ? "zh_CN" : "en_US")))
+    }
+
     static func clock(_ ts: Double?) -> String {
         guard let ts, ts > 0 else { return "—" }
         return clockFormatter.string(from: Date(timeIntervalSince1970: ts))
@@ -563,12 +689,16 @@ enum Fmt {
         if Calendar.current.isDateInToday(date) {
             return clockFormatter.string(from: date)
         }
-        return stampFormatter.string(from: date)
+        return fullStamp(ts)
     }
 
     static func fullStamp(_ ts: Double?) -> String {
         guard let ts, ts > 0 else { return "—" }
-        return stampFormatter.string(from: Date(timeIntervalSince1970: ts))
+        let date = Date(timeIntervalSince1970: ts)
+        if !Calendar.current.isDate(date, equalTo: Date(), toGranularity: .year) {
+            return archiveFormatter.string(from: date)
+        }
+        return stampFormatter.string(from: date)
     }
 }
 
@@ -584,6 +714,7 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     var mount = ""
     var threshold = 0
     var legacy = false
+    var archive: ArchivePolicy?
 
     var title: String { name.isEmpty ? host : name }
     var scope: [String] { [host.lowercased(), port, login, user, mount, home] }
@@ -661,11 +792,13 @@ struct Preferences: Codable, Equatable {
         if let index = profiles.firstIndex(where: { $0.id == item.id }) {
             if !asNew && profiles[index].scope == item.scope {
                 item.legacy = profiles[index].legacy
+                item.archive = profiles[index].archive
                 profiles[index] = item
                 return item
             }
             item.id = UUID()
             item.legacy = false
+            item.archive = nil
             var n = 2
             while profiles.contains(where: { $0.title == item.title }) {
                 item.name = draft.title + " (\(n))"
@@ -705,6 +838,11 @@ struct Preferences: Codable, Equatable {
 struct WorkerMessage: Decodable {
     let state: MonitorState?
     let history: HistoryResponse?
+    let sparkline: [HistoryPoint]?
+    let requestID: UUID?
+    let workflows: WorkflowPage?
+    let archive: ArchiveInfo?
+    let exported: Int?
     let legacy: ServerProfile?
     let migrated: UUID?
     let fatal, historyError, event, detail, key: String?
