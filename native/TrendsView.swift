@@ -4,32 +4,81 @@ import AppKit
 // Only the readouts and the transparent cursor layer observe these properties.
 @MainActor
 final class TrendCursor {
-    fileprivate let observers = NSHashTable<ReadoutView>.weakObjects()
+    private let observers = NSHashTable<NSView>.weakObjects()
     private(set) var index: Int?
     private var owner: String?
+    private var timestamp: Double?
+
+    fileprivate func attach(_ view: NSView, replacing previous: TrendCursor?) {
+        if previous !== self {
+            previous?.observers.remove(view)
+            observers.add(view)
+        }
+        view.needsDisplay = true
+    }
 
     func move(_ x: CGFloat, width: CGFloat, source: String, data: HistoryResponse) {
         guard width > 0 else { return }
         owner = source
         let next = data.index(at: data.start + (data.end - data.start) * Double(x / width))
+        timestamp = next.map { data.points[$0].ts }
+        if index != next { index = next; invalidate() }
+    }
+
+    // A sliding time window can evict points at the beginning or re-bin them.
+    // Keep the inspected instant rather than the old array position.
+    func refresh(_ data: HistoryResponse?) {
+        guard let timestamp else { return }
+        guard let data, let next = data.index(at: timestamp) else { clear(); return }
         if index != next { index = next; invalidate() }
     }
 
     func clear(_ source: String? = nil) {
         if let source, source != owner { return }
         owner = nil
+        timestamp = nil
         if index != nil { index = nil; invalidate() }
     }
 
     private func invalidate() {
-        for view in observers.allObjects where view.model?.cursor === self {
-            view.needsDisplay = true
-        }
+        for view in observers.allObjects { view.needsDisplay = true }
     }
 
     func selection(_ data: HistoryResponse) -> Int? {
         guard let index, data.points.indices.contains(index) else { return nil }
         return index
+    }
+}
+
+// Keep pointer moves out of SwiftUI layout, including the shared time label.
+private struct TrendTimestamp: NSViewRepresentable {
+    let cursor: TrendCursor
+    let plot: HistoryResponse?
+    let zh: Bool
+
+    func makeNSView(context: Context) -> TimestampView { TimestampView(frame: .zero) }
+    func updateNSView(_ view: TimestampView, context: Context) {
+        cursor.attach(view, replacing: view.model?.cursor)
+        view.model = self
+    }
+
+    final class TimestampView: NSView {
+        var model: TrendTimestamp?
+        override var isFlipped: Bool { true }
+        override func draw(_ dirtyRect: NSRect) {
+            guard let model, let data = model.plot, let i = model.cursor.selection(data) else { return }
+            let point = data.points[i]
+            let time = NSAttributedString(string: Fmt.stamp(point.ts), attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium),
+                .foregroundColor: NSColor(LFGN.secondary)])
+            time.draw(at: CGPoint(x: 0, y: 3))
+            if let count = point.count {
+                let caption = model.zh ? "\(count) 次均值" : "Avg · \(count) samples"
+                NSAttributedString(string: caption, attributes: [
+                    .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor(LFGN.label)
+                ]).draw(at: CGPoint(x: time.size().width+8, y: 4))
+            }
+        }
     }
 }
 
@@ -64,7 +113,7 @@ struct TrendsView: View {
                 Image(systemName: "calendar")
                 if case .dates(let from, let to) = store.trendWindow {
                     let last = to.addingTimeInterval(-1)
-                    Text(from.formatted(date: .numeric, time: .omitted) + " – " + last.formatted(date: .numeric, time: .omitted))
+                    Text(Fmt.archiveDay(from) + " – " + Fmt.archiveDay(last))
                         .font(.system(size: 12).monospacedDigit())
                 }
             }.frame(minHeight: 23)
@@ -89,8 +138,12 @@ struct TrendsView: View {
     }
 
     @ViewBuilder private var heading: some View {
-        let title = Text(zh ? "历史趋势" : "Resource Trends")
-            .font(.system(size: 23, design: .serif)).foregroundStyle(LFGN.ink)
+        let title = HStack(spacing: 14) {
+            Text(zh ? "历史趋势" : "Resource Trends")
+                .font(.system(size: 23, design: .serif)).foregroundStyle(LFGN.ink)
+            TrendTimestamp(cursor: cursor, plot: store.plot, zh: zh)
+                .frame(width: 222, height: 22)
+        }
         let periods = MonitorPicker(selection: Bindable(store).trendWindow,
                                     options: HistoryRange.allCases.map { (.preset($0), $0.label(zh: zh)) })
         ViewThatFits(in: .horizontal) {
@@ -101,35 +154,48 @@ struct TrendsView: View {
                 calendarButton.fixedSize()
             }
             VStack(alignment: .leading, spacing: 10) {
-                HStack { title; Spacer(); calendarButton.fixedSize() }
-                periods
+                title
+                ViewThatFits(in: .horizontal) {
+                    HStack { periods; Spacer(minLength: 6); calendarButton.fixedSize() }
+                    VStack(alignment: .leading, spacing: 8) { periods; calendarButton.fixedSize() }
+                }
             }
         }
     }
 
     var body: some View {
-        ScrollView {
+        VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 16) {
                 StatusBanner(store: store)
                 heading
-                if let err = store.historyError {
-                    Text(err).font(.system(size: 13)).foregroundStyle(LFGN.danger)
-                }
-                if let data = store.plot, !data.points.isEmpty {
-                    charts(data)
-                } else if store.loadingHistory {
-                    ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 200)
-                } else if store.historyError == nil {
-                    ContentUnavailableView(zh ? "所选时段暂无数据" : "No samples in this range",
-                                           systemImage: "chart.xyaxis.line")
-                        .frame(maxWidth: .infinity, minHeight: 260)
-                }
-            }.padding(20)
+            }
+            .padding([.top, .horizontal], 20).padding(.bottom, 14)
+            ScrollView {
+                chartContent
+                    .padding(.horizontal, 20).padding(.bottom, 20)
+            }
         }
         .onChange(of: width, initial: true) { _, w in store.chartWidth(w / 2) }
         .onChange(of: store.trendWindow) { cursor.clear(); selectedPair = 0 }
-        .onChange(of: store.plot?.id) { cursor.clear() }
+        .onChange(of: store.plot?.id) { cursor.refresh(store.plot) }
         .onChange(of: gpuIDs.count) { _, count in selectedPair = min(selectedPair, max(0, count - 1) / 2) }
+    }
+
+    private var chartContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if let err = store.historyError {
+                Text(err).font(.system(size: 13)).foregroundStyle(LFGN.danger)
+            }
+            if let data = store.plot, !data.points.isEmpty {
+                charts(data)
+            } else if store.loadingHistory {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 200)
+            } else if store.historyError == nil {
+                ContentUnavailableView(zh ? "所选时段暂无数据" : "No samples in this range",
+                                       systemImage: "chart.xyaxis.line")
+                    .frame(maxWidth: .infinity, minHeight: 260)
+            }
+        }
     }
 
     @ViewBuilder private func charts(_ data: HistoryResponse) -> some View {
@@ -199,7 +265,7 @@ private struct TrendCard: View {
         let low = primary == "disk_free_gb" ? max(0, floor(minValue - max(1, maxValue-minValue)*0.1)) : 0
         let high = max(low+1, capacity, maxValue <= capacity ? capacity : ceil(maxValue*1.05))
         let bounds = TrendScale(low: low, high: high, start: data.start, end: data.end)
-        let style = TrendStyle(primary: primary, secondary: secondary, dashed: dashed, alert: alert)
+        let style = TrendStyle(primary: primary, secondary: secondary, dashed: dashed, alert: alert, zh: zh)
         NativeCard(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(LFGN.ink)
@@ -224,14 +290,14 @@ private struct TrendCard: View {
                             }.onEnded { _ in cursor.clear(primary) })
                     }.frame(height: 165)
                     TrendFooter(data: data, style: style, primaryLabel: primaryLabel,
-                                secondaryLabel: secondaryLabel, zh: zh)
+                                secondaryLabel: secondaryLabel)
                         .frame(height: 55, alignment: .top)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
                 .overlay {
                     if !stats.isEmpty {
                         Readout(data: data, cursor: cursor, scale: bounds, style: style,
-                                primaryLabel: primaryLabel, secondaryLabel: secondaryLabel, zh: zh)
+                                primaryLabel: primaryLabel, secondaryLabel: secondaryLabel)
                             .allowsHitTesting(false)
                     }
                 }
@@ -244,6 +310,7 @@ private struct TrendStyle: Equatable {
     let secondary: String?
     let dashed: Bool
     let alert: Bool
+    let zh: Bool
     var ink: Color { alert ? LFGN.danger : LFGN.ink }
 }
 
@@ -275,10 +342,14 @@ private struct StaticCurves: View, Equatable {
         Canvas { context, size in
             let rect = scale.rect(size)
             axes(&context, rect)
-            if let key = style.secondary {
-                draw(key, color: LFGN.series, dashed: style.dashed, context: &context, rect: rect)
+            if let key = style.secondary, !style.dashed {
+                draw(key, color: LFGN.series, dashed: false, context: &context, rect: rect)
             }
             draw(style.primary, color: style.ink, dashed: false, context: &context, rect: rect)
+            if let key = style.secondary, style.dashed {
+                // Draw the dashed GPU last, so both cards remain visible at equal usage.
+                draw(key, color: LFGN.series, dashed: true, context: &context, rect: rect)
+            }
         }
     }
 
@@ -297,15 +368,44 @@ private struct StaticCurves: View, Equatable {
             ctx.draw(label, at: CGPoint(x: r.minX-6, y: y), anchor: .trailing)
         }
         let span = scale.end - scale.start
-        let count = max(2, min(5, Int(r.width / (span > 86400 ? 82 : 66)) + 1))
+        let start = Date(timeIntervalSince1970: scale.start)
+        let calendar = Calendar.current
+        let end = Date(timeIntervalSince1970: scale.end)
+        let last = end == calendar.startOfDay(for: end) ? end.addingTimeInterval(-1) : end
+        let crossesDay = !calendar.isDate(start, inSameDayAs: last)
+        let clock = span <= 86400 || !crossesDay
         let format = DateFormatter()
-        format.dateFormat = span > 31536000 ? "yy/MM" : span > 86400 ? "MM/dd" : "HH:mm"
-        for i in 0..<count {
-            let f = Double(i) / Double(count-1)
-            let date = Date(timeIntervalSince1970: scale.start + span*f - (i == count-1 && span > 86400 ? 1 : 0))
-            let label = Text(format.string(from: date)).font(.system(size: 12).monospacedDigit()).foregroundColor(LFGN.label)
-            ctx.draw(label, at: CGPoint(x: r.minX+r.width*f,y: r.maxY+16),
-                     anchor: i == 0 ? .leading : i == count-1 ? .trailing : .center)
+        format.dateFormat = clock ? "HH:mm" : (span > 31536000 ? "yy/MM" : "MM/dd")
+        func label(_ date: Date, endpoint: Bool) -> String {
+            let value = format.string(from: date)
+            guard clock, crossesDay, endpoint else { return value }
+            if calendar.isDateInToday(date) { return (style.zh ? "今天 " : "Today ") + value }
+            if calendar.isDateInYesterday(date) { return (style.zh ? "昨天 " : "Yesterday ") + value }
+            let parts = calendar.dateComponents([.month, .day], from: date)
+            return String(format: "%02d/%02d ", parts.month ?? 0, parts.day ?? 0) + value
+        }
+        func text(_ value: String) -> Text {
+            Text(value).font(.system(size: 12).monospacedDigit()).foregroundColor(LFGN.label)
+        }
+        // Treat the first and last ticks as fixed, then fit intermediate labels
+        // between them. A narrow card still identifies both sides of midnight.
+        let left = label(start, endpoint: true), right = label(last, endpoint: true)
+        let y = r.maxY + 16
+        ctx.draw(text(left), at: CGPoint(x: r.minX, y: y), anchor: .leading)
+        ctx.draw(text(right), at: CGPoint(x: r.maxX, y: y), anchor: .trailing)
+        func width(_ value: String) -> CGFloat {
+            ctx.resolve(text(value)).measure(in: CGSize(width: 500, height: 20)).width
+        }
+        let middleWidth = width(clock ? "00:00" : "00/00")
+        let inset = max(width(left), width(right)) + middleWidth/2 + 6
+        let divisions = max(1, min(4, Int(r.width / inset)))
+        var previous = left
+        for i in 1..<divisions {
+            let f = Double(i) / Double(divisions)
+            let value = label(start.addingTimeInterval(f*span), endpoint: false)
+            guard value != previous, value != right else { continue }
+            ctx.draw(text(value), at: CGPoint(x: r.minX + r.width*f, y: y))
+            previous = value
         }
     }
 
@@ -366,12 +466,12 @@ private struct StaticCurves: View, Equatable {
         let opacity = Double(spikesCount) > rect.width*0.4 ? 0.24 : 0.82
         context.stroke(spikes, with: .color(color.opacity(opacity)), lineWidth: 1.05)
         context.stroke(line, with: .color(color),
-                       style: StrokeStyle(lineWidth: 1.55, lineCap: .round, lineJoin: .round, dash: dashed ? [5,3] : []))
+                       style: StrokeStyle(lineWidth: 1.55, lineCap: .round, lineJoin: .round, dash: dashed ? [5,5] : []))
         context.fill(dots, with: .color(color))
     }
 }
 
-// This transparent layer is the only part invalidated by pointer movement.
+// The card only invalidates its transparent layer on pointer movement.
 // Keep AppKit drawing separate from SwiftUI's layout and chart dependencies.
 private struct Readout: NSViewRepresentable {
     let data: HistoryResponse
@@ -380,19 +480,18 @@ private struct Readout: NSViewRepresentable {
     let style: TrendStyle
     let primaryLabel: String
     let secondaryLabel: String?
-    let zh: Bool
 
     func makeNSView(context: Context) -> ReadoutView { ReadoutView(frame: .zero) }
     func updateNSView(_ view: ReadoutView, context: Context) {
-        if view.model?.cursor !== cursor { cursor.observers.add(view) }
+        cursor.attach(view, replacing: view.model?.cursor)
         view.model = self
-        view.needsDisplay = true
     }
 }
 
 private final class ReadoutView: NSView {
     var model: Readout?
-    private let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    private let labelFont = NSFont.systemFont(ofSize: 13)
+    private let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -415,12 +514,9 @@ private final class ReadoutView: NSView {
         NSColor(LFGN.label).setStroke()
         rule.stroke()
 
-        text(Fmt.stamp(point.ts), y: 1, color: LFGN.secondary)
         let top = bounds.height - 55
         NSColor(LFGN.surface).setFill()
         NSRect(x: -1, y: top-2, width: bounds.width+2, height: 59).fill()
-        let caption = point.count.map { model.zh ? "\($0) 次均值" : "Avg · \($0) samples" }
-        text(caption ?? (model.zh ? "采样值" : "Reading"), y: top, color: LFGN.label)
 
         func row(_ key: String, _ label: String, _ color: Color, _ secondary: Bool) {
             let value = model.data.series[key]?[i]?.mean
@@ -430,7 +526,7 @@ private final class ReadoutView: NSView {
                 NSColor(color).setFill()
                 NSBezierPath(ovalIn: CGRect(x: x-size/2, y: y-size/2, width: size, height: size)).fill()
             }
-            let y = top + (secondary ? 40 : 20)
+            let y = top + (style.secondary == nil ? 19 : (secondary ? 32 : 6))
             NSColor(color).setFill()
             if secondary && style.dashed {
                 CGRect(x: 0, y: y+6.5, width: 6, height: 2).fill()
@@ -438,7 +534,7 @@ private final class ReadoutView: NSView {
             } else {
                 CGRect(x: 0, y: y+6.5, width: 12, height: 2).fill()
             }
-            text(label, y: y, x: 17)
+            text(label, y: y+1, x: 19)
             let reading: String
             if key.hasSuffix("_gib") { reading = Fmt.mib(value.map { $0 * 1024 }) }
             else if key.hasSuffix("_pct") { reading = Fmt.pct(value) }
@@ -453,8 +549,9 @@ private final class ReadoutView: NSView {
         row(style.primary, model.primaryLabel, style.ink, false)
     }
 
-    private func text(_ string: String, y: CGFloat, x: CGFloat? = nil, color: Color = LFGN.ink) {
-        let label = NSAttributedString(string: string, attributes: [.font: font, .foregroundColor: NSColor(color)])
+    private func text(_ string: String, y: CGFloat, x: CGFloat? = nil) {
+        let label = NSAttributedString(string: string, attributes: [
+            .font: x == nil ? valueFont : labelFont, .foregroundColor: NSColor(LFGN.ink)])
         label.draw(at: CGPoint(x: x ?? (bounds.width - label.size().width), y: y))
     }
 }
@@ -464,7 +561,7 @@ private struct TrendFooter: View {
     let style: TrendStyle
     let primaryLabel: String
     let secondaryLabel: String?
-    let zh: Bool
+    private var zh: Bool { style.zh }
 
     var body: some View {
         Grid(alignment: .trailing, horizontalSpacing: 8, verticalSpacing: 5) {

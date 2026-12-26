@@ -278,6 +278,33 @@ struct WorkflowInfo: Decodable, Identifiable {
     }
 }
 
+// Keep rows in place while details are open. Only retain IDs, never an old snapshot.
+struct WorkflowInspection {
+    private(set) var expanded: Set<String> = []
+    private var order: [String] = []
+
+    mutating func toggle(_ id: String, in ids: [String]) {
+        guard ids.contains(id) else { return }
+        if !expanded.insert(id).inserted { expanded.remove(id) }
+        refresh(ids)
+    }
+
+    mutating func refresh(_ ids: [String]) {
+        let live = Set(ids)
+        expanded.formIntersection(live)
+        guard !expanded.isEmpty else { order = []; return }
+        let known = Set(order)
+        order = order.filter(live.contains) + ids.filter { !known.contains($0) }
+    }
+
+    func rows(_ current: [WorkflowInfo]) -> [WorkflowInfo] {
+        guard !expanded.isEmpty else { return current }
+        var live = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+        let kept = order.compactMap { live.removeValue(forKey: $0) }
+        return kept + current.filter { live[$0.id] != nil }
+    }
+}
+
 struct RecentWorkflow: Decodable, Identifiable {
     let pid: Int?
     let name: String
@@ -670,8 +697,8 @@ enum Fmt {
         return df
     }()
 
-    static func archiveDay(_ date: Date, zh: Bool) -> String {
-        date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: Locale(identifier: zh ? "zh_CN" : "en_US")))
+    static func archiveDay(_ date: Date) -> String {
+        date.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits).locale(Locale(identifier: "en_CA")))
     }
 
     static func clock(_ ts: Double?) -> String {

@@ -116,9 +116,11 @@ final class MonitorStore {
         didSet { if dashboardVisible != oldValue { requestRange() } }
     }
     var sparklineHistory: [HistoryPoint] = []
+    private(set) var workflowTarget: WorkflowInfo.ID?
     var selectedSection: SidebarSection = .overview {
         didSet {
             guard oldValue != selectedSection else { return }
+            if selectedSection != .workflows { workflowTarget = nil }
             if !demoMode { UserDefaults.standard.set(selectedSection.rawValue, forKey: "lm.section") }
             requestRange()
         }
@@ -151,7 +153,8 @@ final class MonitorStore {
     var onPreferences: (() -> Void)?
     var onEvent: ((WorkerMessage) -> Void)?
     var showServers = UUID()
-    var openSettings: (() -> Void)?
+    enum SettingsDestination { case general, servers }
+    var openSettings: ((SettingsDestination) -> Void)?
     private var config: URL { folder.appendingPathComponent("config.json") }
     private var loadFailed = false
 
@@ -215,7 +218,7 @@ final class MonitorStore {
             connect(inspect: true)
         } else {
             connect()
-            if profile == nil { openSettings?() }
+            if profile == nil { openSettings?(.servers) }
         }
     }
 
@@ -297,6 +300,7 @@ final class MonitorStore {
         requestID = nil
         loadingHistory = false
         workflowPage = nil
+        workflowTarget = nil
         taskPageIndex = 0
         taskFilter = "all"
         sparklineHistory = []
@@ -398,6 +402,11 @@ final class MonitorStore {
         guard next != pixels else { return }
         pixels = next
         if selectedSection == .trends { requestRange() }
+    }
+
+    func openWorkflow(_ id: WorkflowInfo.ID) {
+        workflowTarget = id
+        selectedSection = .workflows
     }
 
     func tasks(status: String, page: Int = 0) {

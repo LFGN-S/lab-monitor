@@ -1,10 +1,10 @@
-# Lab Monitor 3.1.0
+# Lab Monitor 3.1.1
 
 A read-only native macOS dashboard for Linux servers over the system OpenSSH client. The SwiftUI app owns a bundled Python worker. They exchange JSON over inherited private pipes. There is no web server, browser dashboard, local TCP port or separate background installation.
 
 ## Use
 
-Open Lab Monitor.app. Choose **Settings** with ⌘, or the sidebar gear. Closing the dashboard keeps sampling active. Use the Dock or menu bar to reopen it and ⌘Q to stop.
+Open Lab Monitor.app. The sidebar gear and `⌘,` open the same Settings window. **Manage Servers** and connection setup open the Servers tab directly. Closing the dashboard keeps sampling active. Use the Dock or menu bar to reopen it and ⌘Q to stop.
 
 Settings opens centered over the dashboard, adjusting at display edges to stay visible. If the dashboard is hidden or minimized, Settings uses the center of the active display's usable area. Bringing an open Settings window forward preserves its position.
 
@@ -12,15 +12,16 @@ Settings opens centered over the dashboard, adjusting at display edges to stay v
 - **General** controls language, theme, detail zoom, landing page, launch at login and menu bar. System language selects Simplified Chinese for Chinese locales and English otherwise. Zoom shortcuts are ⌘+, ⌘− and ⌘0.
 - **Launch at login** is optional. Enable it in General to start monitoring with just the menu bar icon after login. Choose **Open Dashboard** or open the app manually to bring up the window and Dock icon. If you usually hide the menu bar icon, it remains available until you open the dashboard. The switch reflects macOS login item status. If approval is needed, use the System Settings button. Demo mode cannot change login items.
 - **Monitoring** offers 15, 30, 60, 120 or 300 second samples, manual or periodic directory scans, per-server history and notification preferences. Apply sampling changes explicitly. Notification delivery depends on macOS permission and Focus.
-- **Processes** shows active personal processes, Snakemake progress, expandable process details and commands. Workflow History filters outcomes and loads 20 per page without the former 100-result limit. Sampling can miss short jobs. Restricted process visibility limits attribution. RSS can count shared pages more than once.
-- **Trends** covers 6 hours to 90 days, plus custom local calendar dates. The selected range controls what you see and has no effect on retention. Hover or drag to compare the five plots at one time. Averages show their sample count. Missing data breaks the curve. GPU comparisons use device UUIDs to distinguish cards that reuse a slot.
+- **Overview** shows six-hour resource sparklines and one row per active Snakemake workflow. Select a row to open its details in **Processes**. **View all** opens the full list. The sidebar badge counts active workflows.
+- **Processes** keeps the workflow order stable while details are open. New samples update the figures and new jobs appear at the end. Expand a task to see its PID, directory, log timing and child processes. Workflow History filters outcomes and loads 20 per page. Sampling can miss short jobs. Restricted process visibility limits attribution. RSS can count shared pages more than once.
+- **Trends** covers 6 hours to 90 days, plus custom local calendar dates. The selected range controls what you see and has no effect on retention. Hover or drag to compare the plots at one time. The shared header shows the selected time and the sample count for averages. A refresh keeps the selected instant while it remains available. Missing data breaks the curve. GPU comparisons use device UUIDs to distinguish cards that reuse a slot.
 - **Overview** and **Storage** compare free space with the nearest valid reading around one hour or one day ago. If the usual sampling tolerance is exceeded, the label shows the actual elapsed time. A dash means there was no usable comparison within 10 minutes of the hourly target or 30 minutes of the daily target.
 
 ## History and export
 
 **Keep originals forever** is the default for existing and new profiles. Upgrading from 3.0 preserves existing preferences and stops automatic expiry of raw resource samples, GPU readings and workflow outcomes. Local disk usage grows with sampling frequency and the number of devices.
 
-Open **Settings → Monitoring → Manage Archive** to see the recorded dates, counts and estimated space in use. Choose any saved server without connecting to it. Archive actions are local and are unavailable in demo mode.
+Open **Settings → Monitoring → Manage Archive** to see the recorded dates, counts and estimated space in use. With multiple saved servers you can choose any profile without connecting to it. Under permanent retention, the summary count appears only if summaries exist. Archive actions are local and are unavailable in demo mode.
 
 - **Export CSV** writes resources or workflow outcomes for the inclusive dates you choose. Timestamps use UTC. Raw resource exports have one row per sample. Exports containing summaries include the observation counts, time bounds, means and extrema. Blank values indicate missing readings. Device UUIDs and workflow names can identify sensitive work. Keep exports private.
 - **Archive · 5 min** and **Archive · 15 min** keep 1, 3 or 7 days of raw readings and replace earlier complete UTC hours with permanent summaries. Summaries split at sampling gaps or device and metric changes. Workflow outcomes are retained.
@@ -65,7 +66,15 @@ open -n "dist/Lab Monitor.app" --args --demo
 
 Demo mode uses simulated data, isolated temporary history and no SSH or notifications. The build runs the Python suite and a standalone Swift test executable in a temporary directory. Tests cover migration, saved identities, cancellation, malformed messages, EOF, profile changes, SSH alias parsing, retry timing, sampling, GPU identities, retention and workflow tracking.
 
-### 3.1 verification
+### 3.1.1 verification
+
+All 33 Python tests and the Swift checks passed. Offscreen native window tests used English and Chinese, light and dark appearance and narrow and wide layouts. With 13 synthetic workflows, opening the ninth row showed its expanded details. Reversing the reported order and removing two earlier jobs left the selected card in place. Scrolling away and refreshing preserved the new reading position. Other checks covered PID reuse, zero-padded dates, archive controls and storage warnings.
+
+In optimized 24-hour trend replays, the median cursor update took 1.7 ms in the English light view and 2.8 ms in the Chinese dark view. Each run timed 66 moves after four warm-ups at 986 × 756 points. Cursor movement caused no static curve redraws. A one-sample shift kept the selected timestamp, and a data gap cleared the readout. These are offscreen measurements using synthetic samples.
+
+The installed app and extracted archive passed strict signature verification. After the local update the saved configuration matched byte for byte, the earliest sample remained intact, SQLite passed its integrity check and fresh resource and dual-GPU data arrived.
+
+### 3.1.0 verification
 
 All 33 Python tests and the native Swift checks passed. The signed worker was exercised offline with rapid range changes, date selection, filters, paging and CSV export. An interrupted compaction rolled back without losing raw data. An upgrade on a local installation preserved the configuration byte for byte. SQLite integrity checks and row comparisons against the available backups passed. Fresh CPU, disk and dual-GPU readings and workflow outcomes arrived after relaunch.
 

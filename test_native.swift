@@ -56,6 +56,30 @@ enum NativeChecks {
         precondition(plot.index(at: 1200) == nil && plot.index(at: 3301) == 1 && plot.index(at: 9) == 0)
         precondition(plot.index(at: 4100) == nil && plot.series["disk_free_gb"]?[0] == nil)
 
+        // Inspection must preserve order, use new measurements and drop a reused PID.
+        func task(_ pid: Int, _ start: String, _ cores: Double) throws -> WorkflowInfo {
+            let item = """
+            {"pid":\(pid),"start":"\(start)","name":"job","status":"running","cores":\(cores),"rss_gb":1,"elapsed_s":30}
+            """
+            return try JSONDecoder().decode(WorkflowInfo.self, from: Data(item.utf8))
+        }
+        let a = try task(100, "start-a", 8), b = try task(200, "start-b", 1)
+        let busy = try task(200, "start-b", 16), next = try task(300, "start-c", 2)
+        var inspection = WorkflowInspection()
+        inspection.toggle(b.id, in: [a.id, b.id])
+        let refreshed = [next, busy, a]
+        inspection.refresh(refreshed.map(\.id))
+        let visible = inspection.rows(refreshed)
+        precondition(visible.map(\.id) == [a.id, b.id, next.id] && visible[1].cores == 16)
+        inspection.toggle(a.id, in: refreshed.map(\.id))
+        inspection.toggle(b.id, in: refreshed.map(\.id))
+        precondition(inspection.expanded == [a.id] && inspection.rows(refreshed).first?.id == a.id)
+        let replacement = try task(a.pid, "new-start", 4)
+        inspection.refresh([next.id, replacement.id])
+        precondition(inspection.expanded.isEmpty && inspection.rows([next, replacement]).first?.id == next.id)
+        let oneDigitDay = Calendar.current.date(from: DateComponents(year: 2026, month: 2, day: 4))!
+        precondition(Fmt.archiveDay(oneDigitDay) == "2026-02-04")
+
         var prefs = Preferences()
         _ = prefs.saveProfile(profile)
         precondition(prefs.active == profile)
@@ -164,6 +188,10 @@ enum NativeChecks {
         store.selectedSection = .trends
         precondition(store.plot?.id == cached && !store.loadingHistory)
         store.selectedSection = .overview
+        store.openWorkflow(b.id)
+        precondition(store.selectedSection == .workflows && store.workflowTarget == b.id)
+        store.selectedSection = .overview
+        precondition(store.workflowTarget == nil)
         store.historyWasPruned(profile.id)
         precondition(store.plot == nil && store.workflowPage == nil)
         let history = data.appendingPathComponent("history")

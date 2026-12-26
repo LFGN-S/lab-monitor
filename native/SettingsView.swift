@@ -524,9 +524,14 @@ struct ArchivePanel: View {
             HStack {
                 Text(zh ? "历史归档" : "History Archive").font(.system(size: 21, design: .serif))
                 Spacer()
-                Picker(zh ? "服务器" : "Server", selection: $profileID) {
-                    ForEach(store.preferences.profiles) { Text($0.title).tag($0.id) }
-                }.labelsHidden().frame(maxWidth: 200).disabled(client.busy || saved != policy)
+                if store.preferences.profiles.count > 1 {
+                    Picker(zh ? "服务器" : "Server", selection: $profileID) {
+                        ForEach(store.preferences.profiles) { Text($0.title).tag($0.id) }
+                    }.labelsHidden().frame(maxWidth: 200).disabled(client.busy || saved != policy)
+                } else if let profile {
+                    Text(profile.title).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(LFGN.secondary).help(profile.title)
+                }
             }
             if let profile {
                 overview
@@ -571,12 +576,20 @@ struct ArchivePanel: View {
                         HStack(spacing: 18) { CalendarFields(dates: $dates, zh: zh) }
                     }
                 }.disabled(client.busy || saved != policy)
+                Divider()
                 HStack {
-                    DatePicker(zh ? "清理此日期之前的数据" : "Delete records before", selection: $cutoff,
-                               in: ...Date(), displayedComponents: .date)
+                    CalendarDayField(label: zh ? "清理此日期之前的数据" : "Delete records before", date: $cutoff)
                     Spacer()
-                    Button(zh ? "清理…" : "Delete…", role: .destructive) { purge(profile) }
-                        .disabled((client.info?.first ?? .infinity) >= cutoffDay.timeIntervalSince1970)
+                    let canDelete = !client.busy && saved == policy && (client.info?.first ?? .infinity) < cutoffDay.timeIntervalSince1970
+                    Button(role: .destructive) { purge(profile) } label: {
+                        Label(zh ? "清理…" : "Delete…", systemImage: "trash")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(canDelete ? LFGN.danger : LFGN.controlLine)
+                            .padding(.horizontal, 12).padding(.vertical, 5)
+                            .background((canDelete ? LFGN.danger : LFGN.controlLine).opacity(0.09),
+                                        in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain).disabled(!canDelete)
                 }.disabled(client.busy || saved != policy)
             }
             Divider()
@@ -607,8 +620,8 @@ struct ArchivePanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     if let start = client.info?.first, let end = client.info?.last {
-                        Text(Fmt.archiveDay(Date(timeIntervalSince1970: start), zh: zh)
-                             + " – " + Fmt.archiveDay(Date(timeIntervalSince1970: end), zh: zh))
+                        Text(Fmt.archiveDay(Date(timeIntervalSince1970: start))
+                             + " – " + Fmt.archiveDay(Date(timeIntervalSince1970: end))).monospacedDigit()
                     } else {
                         Text(client.busy ? (zh ? "读取中…" : "Loading…") : (zh ? "暂无记录" : "No records"))
                     }
@@ -621,8 +634,10 @@ struct ArchivePanel: View {
                 HStack {
                     MicroStat(label: zh ? "原始采样" : "Raw samples", value: client.info?.samples.formatted() ?? "—")
                     Spacer()
-                    MicroStat(label: zh ? "归档区间" : "Summary bins", value: client.info?.bins.formatted() ?? "—")
-                    Spacer()
+                    if saved.mode != .original || (client.info?.bins ?? 0) > 0 {
+                        MicroStat(label: zh ? "归档区间" : "Summary bins", value: client.info?.bins.formatted() ?? "—")
+                        Spacer()
+                    }
                     MicroStat(label: zh ? "任务结果" : "Workflows", value: client.info?.tasks.formatted() ?? "—", alignment: .trailing)
                 }
             }
@@ -665,7 +680,7 @@ struct ArchivePanel: View {
     }
 
     private func purge(_ server: ServerProfile) {
-        let date = Fmt.archiveDay(cutoffDay, zh: zh)
+        let date = Fmt.archiveDay(cutoffDay)
         guard confirm(zh ? "清理 \(server.title) 的历史？" : "Delete history for \(server.title)?",
                       zh ? "永久删除 \(date) 之前的资源采样、归档和任务结果。此操作不可撤销。"
                          : "Permanently delete samples, archives and workflow results before \(date). This cannot be undone.",

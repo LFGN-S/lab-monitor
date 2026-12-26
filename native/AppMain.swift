@@ -27,7 +27,7 @@ struct MainContentView: View {
                             Text(store.connectionError ?? (empty ? (store.zh ? "通过 SSH 连接 Linux 主机" : "Connect to a Linux host over SSH") :
                                     (store.zh ? "在侧栏左下角选择要监控的服务器。" : "Choose a server at the bottom of the sidebar.")))
                         } actions: {
-                            Button(store.zh ? "打开设置" : "Open Settings") { store.openSettings?() }
+                            Button(store.zh ? "打开设置" : "Open Settings") { store.openSettings?(.servers) }
                         }
                     } else {
                         detailView(width: max(0, width - 40)).id(store.session)
@@ -147,6 +147,8 @@ struct MainContentView: View {
                             store.hasWorkflowError ? LFGN.danger : LFGN.line,
                             in: Capsule()
                         )
+                        .help(zh ? "\(store.activeWorkflowCount) 个运行中的工作流" :
+                            "\(store.activeWorkflowCount) active \(store.activeWorkflowCount == 1 ? "workflow" : "workflows")")
                 }
             case .storage:
                 if store.diskAlertActive {
@@ -173,7 +175,7 @@ struct MainContentView: View {
                         }
                     }
                     Divider()
-                    Button(zh ? "管理服务器…" : "Manage Servers…") { store.openSettings?() }
+                    Button(zh ? "管理服务器…" : "Manage Servers…") { store.openSettings?(.servers) }
                 } label: {
                     Label(store.profile?.title ?? (zh ? "服务器" : "Servers"), systemImage: "server.rack")
                         .lineLimit(1)
@@ -184,7 +186,7 @@ struct MainContentView: View {
                 Text(store.snapshot.map { "\($0.user)@\($0.hostname)" } ?? store.profile?.host ?? "—")
                     .font(.system(size: 12)).foregroundStyle(LFGN.label).lineLimit(1).truncationMode(.middle)
             }.help(connectionInfo)
-            Button { store.openSettings?() } label: {
+            Button { store.openSettings?(.general) } label: {
                 Image(systemName: "gearshape").font(.system(size: 16)).frame(width: 28, height: 28)
             }.buttonStyle(.plain).help(zh ? "设置 (⌘,)" : "Settings (⌘,)")
                 .accessibilityLabel(zh ? "设置" : "Settings")
@@ -331,9 +333,9 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         setupStatusBar()
         store.dashboardVisible = !menuOnly
         if !menuOnly { showWindow() }
-        store.openSettings = { [weak self] in
+        store.openSettings = { [weak self] destination in
             guard let self, !self.menuOnly else { return }
-            self.settings(servers: true)
+            self.settings(servers: destination == .servers)
         }
         store.onPreferences = { [weak self] in self?.applyPreferences() }
         store.onEvent = { [weak self] message in self?.notify(message) }

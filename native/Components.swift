@@ -326,6 +326,7 @@ struct MicroStat: View {
     var swatchOutlined: Bool = false
     var alignment: HorizontalAlignment = .leading
     var valueColor: Color = LFGN.ink
+    var emphasized = false
 
     var body: some View {
         VStack(alignment: alignment, spacing: 2) {
@@ -347,9 +348,9 @@ struct MicroStat: View {
                     .lineLimit(1)
             }
             Text(value)
-                .font(.system(size: 13).monospacedDigit())
+                .font(.system(size: emphasized ? 17 : 13, weight: emphasized ? .semibold : .regular).monospacedDigit())
                 .foregroundStyle(valueColor)
-                .lineLimit(1)
+                .lineLimit(1).minimumScaleFactor(0.9)
         }
     }
 }
@@ -430,13 +431,27 @@ struct MonitorPicker<Value: Hashable>: View {
     }
 }
 
+struct CalendarDayField: View {
+    let label: String
+    @Binding var date: Date
+
+    var body: some View {
+        // The native ISO-style field zero-pads both month and day. Keep the
+        // user's time zone and the application's translated field label.
+        DatePicker(label, selection: $date, in: ...Date(), displayedComponents: .date)
+            .datePickerStyle(.stepperField)
+            .environment(\.locale, Locale(identifier: "en_CA"))
+            .monospacedDigit().fixedSize()
+    }
+}
+
 struct CalendarFields: View {
     @Binding var dates: CalendarRange
     let zh: Bool
 
     var body: some View {
-        DatePicker(zh ? "从" : "From", selection: $dates.first, in: ...Date(), displayedComponents: .date)
-        DatePicker(zh ? "至" : "Through", selection: $dates.last, in: ...Date(), displayedComponents: .date)
+        CalendarDayField(label: zh ? "从" : "From", date: $dates.first)
+        CalendarDayField(label: zh ? "至" : "Through", date: $dates.last)
         if !dates.valid {
             Text(zh ? "结束日期早于开始日期。" : "End date is before start date.")
                 .foregroundStyle(LFGN.danger)

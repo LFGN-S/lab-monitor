@@ -36,7 +36,8 @@ struct UsersView: View {
     }
 
     private var compact: Bool { width < 710 }
-    private var metricWidth: CGFloat { compact ? 92 : 134 }
+    private var metricWidth: CGFloat { compact ? 92 : 132 }
+    private var columnGap: CGFloat { compact ? 6 : 14 }
 
     private func toggleSort(_ col: UserSortColumn) {
         if sortColumn == col {
@@ -56,7 +57,7 @@ struct UsersView: View {
                 if let snap = store.snapshot {
                     let users = sortedUsers(snap.users ?? [])
 
-                    HStack(spacing: compact ? 6 : 18) {
+                    HStack(spacing: columnGap) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(zh ? "多用户占用分布" : "User Activity")
                                 .font(.system(size: 23, weight: .regular, design: .serif))
@@ -125,14 +126,16 @@ struct UsersView: View {
                     .frame(maxWidth: .infinity, minHeight: 320)
                 }
             }
+            .frame(maxWidth: 1040)
             .padding(20)
+            .frame(maxWidth: .infinity)
         }
     }
 
     private func headerRow(zh: Bool) -> some View {
-        HStack(spacing: compact ? 6 : 18) {
+        HStack(spacing: columnGap) {
             sortHeader(zh ? "用户" : "User", col: .user, alignment: .leading)
-                .frame(minWidth: 72, maxWidth: compact ? .infinity : 130, alignment: .leading)
+                .frame(minWidth: 72, maxWidth: compact ? .infinity : 120, alignment: .leading)
 
             if !compact {
                 Text(zh ? "主要进程" : "Top process")
@@ -179,20 +182,20 @@ struct UsersView: View {
         let cpuShare = snap.cpu.totalCores > 0 ? (u.cores / Double(snap.cpu.totalCores)) : 0
         let memShare = snap.memory.totalGb > 0 ? (u.rssGb / snap.memory.totalGb) : 0
 
-        return HStack(spacing: compact ? 6 : 18) {
+        return HStack(spacing: columnGap) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(u.user)
-                        .font(.system(size: 13).weight(u.isMe ? .semibold : .regular))
+                        .font(.system(size: 13))
                         .foregroundStyle(LFGN.ink)
-                        .lineLimit(1)
+                        .lineLimit(1).truncationMode(.middle).help(u.user)
                     if u.isMe {
-                        QuietBadge(text: zh ? "我" : "Me", color: LFGN.gold, tinted: true)
+                        QuietBadge(text: zh ? "我" : "Me", color: LFGN.series, tinted: true).fixedSize()
                     }
                 }
                 if compact { processName(u.topCmd) }
             }
-            .frame(minWidth: 72, maxWidth: compact ? .infinity : 130, alignment: .leading)
+            .frame(minWidth: 72, maxWidth: compact ? .infinity : 120, alignment: .leading)
             if !compact { processName(u.topCmd) }
 
             Text("\(u.activeProcs)")
@@ -214,31 +217,24 @@ struct UsersView: View {
         }
         .padding(.horizontal, 16)
         .frame(minHeight: compact ? 52 : 40)
-        .background(u.isMe ? LFGN.gold.opacity(0.08) : Color.clear)
-        .overlay(alignment: .leading) {
-            if u.isMe {
-                Rectangle()
-                    .fill(LFGN.gold)
-                    .frame(width: 2.5)
-            }
-        }
+        .background(u.isMe ? LFGN.gold.opacity(0.065) : Color.clear)
     }
 
     private func processName(_ name: String) -> some View {
-        Text(name).font(.system(size: 12, design: .monospaced))
+        Text(name).font(.system(size: 13, design: .monospaced))
             .foregroundStyle(LFGN.secondary).lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading).help(name)
     }
 
     private func metricCell(amount: String, share: Double) -> some View {
         let pct = share * 100
-        let layout = compact ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 3)) : AnyLayout(HStackLayout(spacing: 14))
+        let layout = compact ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 3)) : AnyLayout(HStackLayout(spacing: 10))
         return layout {
-            Text(amount).font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.ink)
+            Text(amount).font(.system(size: 13, weight: .medium).monospacedDigit()).foregroundStyle(LFGN.ink)
             Text(pct > 0 && pct < 0.1 ? "<0.1%" : Fmt.pct(pct))
-                .font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.label)
+                .font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.muted)
                 .frame(width: 50, alignment: .trailing)
-        }
+        }.lineLimit(1).minimumScaleFactor(0.9)
     }
 
     private func formatMetricAmount(_ val: Double) -> String {

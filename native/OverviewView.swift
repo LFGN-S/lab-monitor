@@ -32,7 +32,7 @@ struct OverviewView: View {
                 } else if store.isConnecting {
                     loadingPlaceholder
                 } else {
-                    Button(store.zh ? "服务器设置…" : "Server Settings…") { store.openSettings?() }
+                    Button(store.zh ? "服务器设置…" : "Server Settings…") { store.openSettings?(.servers) }
                 }
             }
             .padding(20)
@@ -44,223 +44,117 @@ struct OverviewView: View {
     private func hostSummaryStrip(_ snap: Snapshot) -> some View {
         let zh = store.zh
         let loadText = snap.loadAvg.map { String(format: "%.2f", $0) }.joined(separator: " / ")
-        let layout = width < 640 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(spacing: 12))
+        let layout = width < 710 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(spacing: 12))
         return layout {
             Text(zh ? "资源概览" : "Resource Overview")
                 .font(.system(size: 23, weight: .regular, design: .serif))
                 .foregroundStyle(LFGN.ink)
 
-            if width >= 640 { Spacer(minLength: 8) }
+            if width >= 710 { Spacer(minLength: 8) }
 
-            HStack(spacing: 16) {
+            HStack(spacing: width < 540 ? 10 : 16) {
                 Text("\(zh ? "更新于" : "Updated") \(Fmt.stamp(snap.timestamp))")
                 Text("\(zh ? "负载" : "Load") \(loadText)")
                 Text("\(zh ? "运行" : "Uptime") \(Fmt.duration(snap.uptimeS, zh: zh))")
             }
-            .font(.system(size: 12).monospacedDigit())
+            .font(.system(size: 12).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.9)
             .foregroundStyle(LFGN.secondary)
         }
     }
 
-    // MARK: - CPU Card
+    // MARK: - Resource cards
+
+    private func resourceCard<Stats: View>(
+        _ title: String, summary: String, value: String, unit: String,
+        segments: [BarSegment], metric: KeyPath<HistoryPoint, Double?>, capacity: Double?,
+        alert: Bool = false, @ViewBuilder stats: () -> Stats
+    ) -> some View {
+        let details = stats()
+        return NativeCard(accentBorder: alert ? LFGN.danger.opacity(0.6) : nil, fillHeight: true) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(title).font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1).truncationMode(.middle).help(title)
+                    Spacer(minLength: 0)
+                    Text(summary).font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(alert ? LFGN.danger : LFGN.secondary).fixedSize()
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(value).font(.system(size: 28, weight: .medium).monospacedDigit())
+                        .foregroundStyle(alert ? LFGN.danger : LFGN.ink)
+                    Text(unit).font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.label)
+                }.lineLimit(1).minimumScaleFactor(0.85)
+                SegmentedResourceBar(segments: segments)
+                HStack(spacing: 8) {
+                    MiniSparkline(points: store.sparklineHistory, extractor: { $0[keyPath: metric] },
+                                  color: alert ? LFGN.danger : (capacity == nil ? LFGN.ink : LFGN.series),
+                                  minY: capacity == nil ? nil : 0, maxY: capacity)
+                    Text(store.zh ? "6 小时" : "6h")
+                        .font(.system(size: 12)).foregroundStyle(LFGN.muted).fixedSize()
+                }
+                HStack(alignment: .top, spacing: 4) { details }
+            }
+            .foregroundStyle(LFGN.ink)
+        }
+    }
 
     private func cpuCard(_ cpu: CPUMetrics) -> some View {
         let zh = store.zh
         let total = max(1, Double(cpu.totalCores))
-        let mineFrac = cpu.mineCores / total
-        let othersFrac = cpu.othersCores / total
-        let pctLabel = (cpu.estimated == true ? (zh ? "估算 " : "Estimate ") : "") + Fmt.pct(cpu.effectiveBusyPct)
-
-        return NativeCard(fillHeight: true) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("CPU")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(LFGN.ink)
-                    Spacer()
-                    Text(pctLabel)
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(LFGN.secondary)
-                }
-
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(Fmt.cores(cpu.usedCores))
-                        .font(.system(size: 28, weight: .medium).monospacedDigit())
-                        .foregroundStyle(LFGN.ink)
-                    Text("/ \(cpu.totalCores) \(zh ? "核" : "cores")")
-                        .font(.system(size: 13).monospacedDigit())
-                        .foregroundStyle(LFGN.label)
-                }
-
-                SegmentedResourceBar(segments: [
-                    BarSegment(fraction: mineFrac, color: LFGN.ink),
-                    BarSegment(fraction: othersFrac, color: LFGN.controlLine)
-                ])
-
-                MiniSparkline(
-                    points: store.sparklineHistory,
-                    extractor: { $0.totalUsedCores },
-                    color: LFGN.series,
-                    minY: 0,
-                    maxY: Double(cpu.totalCores)
-                )
-
-                HStack {
-                    MicroStat(label: zh ? "我的" : "Mine", value: Fmt.cores(cpu.mineCores), swatchColor: LFGN.ink)
-                    Spacer()
-                    MicroStat(label: zh ? "其他及系统" : "Other + sys", value: Fmt.cores(cpu.othersCores), swatchColor: LFGN.controlLine)
-                    Spacer()
-                    MicroStat(label: zh ? "空闲" : "Idle", value: Fmt.cores(cpu.idleCores), swatchColor: LFGN.line, swatchOutlined: true, alignment: .trailing)
-                }
-
-                Divider().overlay(LFGN.line)
-
-                HStack {
-                    Text(zh ? "I/O 等待" : "I/O wait")
-                        .font(.system(size: 12))
-                        .foregroundStyle(LFGN.secondary)
-                    Spacer()
-                    Text(cpu.iowaitPct == nil ? "—" : Fmt.pct(cpu.iowaitPct))
-                        .font(.system(size: 12).monospacedDigit().weight(.medium))
-                        .foregroundStyle(LFGN.ink)
-                }
-            }
+        let pct = (cpu.estimated == true ? (zh ? "估算 " : "Estimate ") : "") + Fmt.pct(cpu.effectiveBusyPct)
+        return resourceCard("CPU", summary: pct, value: Fmt.cores(cpu.usedCores),
+                            unit: "/ \(cpu.totalCores) \(zh ? "核" : "cores")",
+                            segments: [BarSegment(fraction: cpu.mineCores/total, color: LFGN.ink),
+                                       BarSegment(fraction: cpu.othersCores/total, color: LFGN.controlLine)],
+                            metric: \.totalUsedCores, capacity: total) {
+            MicroStat(label: zh ? "我的" : "Mine", value: Fmt.cores(cpu.mineCores), swatchColor: LFGN.ink)
+            Spacer(minLength: 0)
+            MicroStat(label: zh ? "其他及系统" : "Other + sys", value: Fmt.cores(cpu.othersCores), swatchColor: LFGN.controlLine)
+            Spacer(minLength: 0)
+            MicroStat(label: zh ? "空闲" : "Idle", value: Fmt.cores(cpu.idleCores), swatchColor: LFGN.line, swatchOutlined: true)
+            Spacer(minLength: 0)
+            MicroStat(label: zh ? "I/O 等待" : "I/O wait", value: Fmt.pct(cpu.iowaitPct),
+                      alignment: .trailing, valueColor: LFGN.label)
         }
     }
-
-    // MARK: - Memory Card
 
     private func memoryCard(_ mem: MemoryMetrics) -> some View {
         let zh = store.zh
         let total = max(1, mem.totalGb)
-        let used = mem.effectiveUsedGb
-        let mineFrac = min(1, mem.mineGb / total)
-        let othersFrac = max(0, min(1 - mineFrac, (used - mem.mineGb) / total))
-
-        return NativeCard(fillHeight: true) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(zh ? "内存" : "Memory")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(LFGN.ink)
-                    Spacer()
-                    Text(Fmt.pct(mem.usedPct))
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(LFGN.secondary)
-                }
-
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(Fmt.gib(used))
-                        .font(.system(size: 28, weight: .medium).monospacedDigit())
-                        .foregroundStyle(LFGN.ink)
-                    Text("/ \(Fmt.gib(mem.totalGb))")
-                        .font(.system(size: 13).monospacedDigit())
-                        .foregroundStyle(LFGN.label)
-                }
-
-                SegmentedResourceBar(segments: [
-                    BarSegment(fraction: mineFrac, color: LFGN.ink),
-                    BarSegment(fraction: othersFrac, color: LFGN.controlLine)
-                ])
-
-                MiniSparkline(
-                    points: store.sparklineHistory,
-                    extractor: { $0.memUsedGb },
-                    color: LFGN.series,
-                    minY: 0,
-                    maxY: mem.totalGb
-                )
-
-                HStack {
-                    MicroStat(label: zh ? "可用" : "Available", value: Fmt.gib(mem.freeGb))
-                    Spacer()
-                    MicroStat(label: zh ? "我的 RSS" : "My RSS", value: Fmt.gib(mem.mineGb), swatchColor: LFGN.ink, alignment: .trailing)
-                }
-
-                Divider().overlay(LFGN.line)
-
-                HStack {
-                    Text("Swap")
-                        .font(.system(size: 12))
-                        .foregroundStyle(LFGN.secondary)
-                    Spacer()
-                    Text("\(Fmt.gib(mem.swapUsed)) / \(Fmt.gib(mem.swapTotal))")
-                        .font(.system(size: 12).monospacedDigit().weight(.medium))
-                        .foregroundStyle(LFGN.ink)
-                }
-            }
+        let mine = min(1, mem.mineGb / total)
+        let others = max(0, min(1 - mine, (mem.effectiveUsedGb - mem.mineGb) / total))
+        return resourceCard(zh ? "内存" : "Memory", summary: Fmt.pct(mem.usedPct),
+                            value: Fmt.gib(mem.effectiveUsedGb), unit: "/ \(Fmt.gib(mem.totalGb))",
+                            segments: [BarSegment(fraction: mine, color: LFGN.ink),
+                                       BarSegment(fraction: others, color: LFGN.controlLine)],
+                            metric: \.memUsedGb, capacity: total) {
+            MicroStat(label: zh ? "我的 RSS" : "My RSS", value: Fmt.gib(mem.mineGb), swatchColor: LFGN.ink)
+            Spacer(minLength: 0)
+            MicroStat(label: zh ? "可用" : "Available", value: Fmt.gib(mem.freeGb))
+            Spacer(minLength: 0)
+            MicroStat(label: "Swap", value: Fmt.gib(mem.swapUsed), alignment: .trailing, valueColor: LFGN.label)
+                .help("\(Fmt.gib(mem.swapUsed)) / \(Fmt.gib(mem.swapTotal))")
         }
     }
 
-    // MARK: - Storage Card
-
-    @ViewBuilder
-    private func storageCard(_ disk: DiskMetrics) -> some View {
+    @ViewBuilder private func storageCard(_ disk: DiskMetrics) -> some View {
+        let zh = store.zh
         if disk.available == false {
             NativeCard(fillHeight: true) {
-                Label(disk.unavailable(store.zh), systemImage: "internaldrive")
-                    .foregroundStyle(LFGN.danger)
+                Label(disk.unavailable(zh), systemImage: "internaldrive").foregroundStyle(LFGN.danger)
             }
-        } else { availableStorageCard(disk) }
-    }
-
-    private func availableStorageCard(_ disk: DiskMetrics) -> some View {
-        let zh = store.zh
-        let isAlert = disk.alert
-        let barColor: Color = isAlert ? LFGN.danger : LFGN.controlLine
-
-        return NativeCard(accentBorder: isAlert ? LFGN.danger.opacity(0.6) : nil, fillHeight: true) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("\(zh ? "存储" : "Storage") (\(disk.mount))")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(LFGN.ink)
-                    Spacer()
-                    Text(Fmt.gib(disk.totalGb))
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(LFGN.secondary)
-                }
-
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(Fmt.gib(disk.freeGb))
-                        .font(.system(size: 28, weight: .medium).monospacedDigit())
-                        .foregroundStyle(isAlert ? LFGN.danger : LFGN.ink)
-                    Text(zh ? "剩余" : "Free")
-                        .font(.system(size: 13).monospacedDigit())
-                        .foregroundStyle(LFGN.label)
-                }
-
-                SegmentedResourceBar(segments: [
-                    BarSegment(fraction: min(1, disk.usedPct / 100.0), color: barColor)
-                ])
-
-                MiniSparkline(
-                    points: store.sparklineHistory,
-                    extractor: { $0.diskFreeGb },
-                    color: isAlert ? LFGN.danger : LFGN.ink,
-                    minY: nil,
-                    maxY: nil
-                )
-
-                HStack {
-                    MicroStat(label: zh ? "已用" : "Used", value: String(format: "%.2f%%", disk.usedPct))
-                    Spacer()
-                    DiskChange(disk: disk, hours: 1, zh: zh, alignment: .leading)
-                    Spacer()
-                    DiskChange(disk: disk, hours: 24, zh: zh)
-                }
-
-                Divider().overlay(LFGN.line)
-
-                HStack {
-                    Text(isAlert ? (zh ? "剩余空间紧张" : "Low free space") : (zh ? "\(disk.mount) 当前可用" : "Available on \(disk.mount)"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(isAlert ? LFGN.danger : LFGN.secondary)
-                    Spacer()
-                    Text(String(format: "%.2f%%", disk.freePct))
-                        .font(.system(size: 12).monospacedDigit().weight(.medium))
-                        .foregroundStyle(isAlert ? LFGN.danger : LFGN.ink)
-                }
+        } else {
+            let used = String(format: "%.2f%%", disk.usedPct) + (zh ? " 已用" : " used")
+            resourceCard("\(zh ? "存储" : "Storage") (\(disk.mount))",
+                         summary: disk.alert ? (zh ? "剩余空间紧张" : "Low free space") : used,
+                         value: Fmt.gib(disk.freeGb), unit: zh ? "剩余" : "Free",
+                         segments: [BarSegment(fraction: disk.usedPct / 100, color: disk.alert ? LFGN.danger : LFGN.controlLine)],
+                         metric: \.diskFreeGb, capacity: nil, alert: disk.alert) {
+                MicroStat(label: zh ? "总容量" : "Total", value: Fmt.gib(disk.totalGb)).help(used)
+                Spacer(minLength: 0)
+                DiskChange(disk: disk, hours: 1, zh: zh, alignment: .leading)
+                Spacer(minLength: 0)
+                DiskChange(disk: disk, hours: 24, zh: zh)
             }
         }
     }
@@ -357,10 +251,10 @@ struct OverviewView: View {
                     ForEach(procs) { proc in
                         HStack(spacing: 8) {
                             Text(proc.user ?? "—")
-                                .font(.system(size: 12).weight(.medium))
+                                .font(.system(size: 13).weight(.medium))
                                 .foregroundStyle(proc.isMe == true ? LFGN.ink : LFGN.secondary)
                             Text("PID \(String(proc.pid)) · \(proc.command ?? "—")")
-                                .font(.system(size: 12).monospacedDigit())
+                                .font(.system(size: 13).monospacedDigit())
                                 .foregroundStyle(LFGN.label)
                                 .lineLimit(1)
                             Spacer()
@@ -391,39 +285,20 @@ struct OverviewView: View {
     private func workflowsPreviewSection(_ workflows: [WorkflowInfo]) -> some View {
         let zh = store.zh
         return VStack(alignment: .leading, spacing: 10) {
-            SectionHeaderRow(
-                title: zh ? "Snakemake 任务" : "Snakemake Workflows",
-                subtitle: workflows.isEmpty ? nil : "\(workflows.count)"
-            ) {
-                Button {
-                    store.selectedSection = .workflows
-                } label: {
+            SectionHeaderRow(title: zh ? "Snakemake 任务" : "Snakemake Workflows", subtitle: "\(workflows.count)") {
+                Button { store.selectedSection = .workflows } label: {
                     HStack(spacing: 3) {
                         Text(zh ? "查看全部" : "View all")
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12))
-                    }
-                    .font(.system(size: 12).weight(.medium))
-                    .foregroundStyle(LFGN.gold)
-                }
-                .buttonStyle(.plain)
+                        Image(systemName: "chevron.right").font(.system(size: 11))
+                    }.font(.system(size: 13, weight: .medium)).foregroundStyle(LFGN.series)
+                }.buttonStyle(.plain)
             }
-
-            if workflows.isEmpty {
-                NativeCard(padding: 14) {
-                    Text(zh ? "当前无运行中的 Snakemake 任务。" : "No active Snakemake workflows.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(LFGN.label)
-                }
-            } else {
-                VStack(spacing: 10) {
+            NativeCard(padding: 0) {
+                VStack(spacing: 0) {
                     ForEach(workflows) { wf in
-                        Button {
-                            store.selectedSection = .workflows
-                        } label: {
-                            workflowCompactRow(wf)
-                        }
-                        .buttonStyle(.plain)
+                        if wf.id != workflows.first?.id { Divider().padding(.horizontal, 14) }
+                        Button { store.openWorkflow(wf.id) } label: { workflowCompactRow(wf) }
+                            .buttonStyle(.plain)
                     }
                 }
             }
@@ -432,63 +307,36 @@ struct OverviewView: View {
 
     private func workflowCompactRow(_ wf: WorkflowInfo) -> some View {
         let zh = store.zh
-        let (statusText, statusColor) = workflowStatusBadge(wf.status, zh: zh)
-        let layout = width < 620 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-                                 : AnyLayout(HStackLayout(spacing: 10))
-
-        return NativeCard(leftAccent: statusColor, padding: 14) {
-            VStack(alignment: .leading, spacing: 8) {
-                layout {
-                    HStack(spacing: 10) {
-                        Text(wf.name)
-                            .font(.system(size: 13).monospacedDigit().weight(.medium))
-                            .foregroundStyle(LFGN.ink)
-                            .lineLimit(1)
-                        StatusIndicator(text: statusText, color: statusColor, prominent: wf.status == "error")
-                            .fixedSize()
-                        Spacer(minLength: 0)
-                    }
-                    HStack(spacing: 14) {
-                        Text("\(Fmt.cores(wf.cores)) \(zh ? "核" : "cores")")
-                        Text("\(Fmt.gib(wf.rssGb)) RSS")
-                        Text("\(zh ? "已运行" : "Elapsed") \(Fmt.duration(wf.elapsedS, zh: zh))")
-                            .foregroundStyle(LFGN.label)
-                        if width < 620 { Spacer(minLength: 0) }
-                        Image(systemName: "chevron.right").foregroundStyle(LFGN.controlLine)
-                    }
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(LFGN.ink)
-                    .layoutPriority(1)
+        let compact = width < 620
+        let (status, color) = workflowStatusBadge(wf.status, zh: zh)
+        let progress = wf.hasProgress ? Fmt.pct(wf.effectiveProgressPct) : "—"
+        return HStack(spacing: compact ? 8 : 14) {
+            HStack(spacing: 7) {
+                Text(wf.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(wf.name)
+                if wf.status == "error" || wf.status == "stalled" {
+                    Image(systemName: wf.status == "error" ? "exclamationmark.triangle.fill" : "clock")
+                        .foregroundStyle(color).help(status).accessibilityLabel(status)
+                    if !compact { Text(status).foregroundStyle(color).font(.system(size: 12)).fixedSize() }
                 }
-
-                if wf.hasProgress {
-                    HStack(spacing: 12) {
-                        SegmentedResourceBar(
-                            segments: [BarSegment(fraction: wf.effectiveProgressPct / 100.0, color: wf.status == "error" ? LFGN.danger : LFGN.ink)],
-                            height: 5
-                        )
-                        Text("\(wf.finishedSteps ?? 0) / \(wf.totalSteps ?? 0) \(zh ? "步" : "steps") · \(Fmt.pct(wf.effectiveProgressPct))")
-                            .font(.system(size: 12).monospacedDigit())
-                            .foregroundStyle(LFGN.secondary)
-                    }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+                if width >= 520 {
+                    SegmentedResourceBar(segments: [
+                        BarSegment(fraction: wf.effectiveProgressPct / 100, color: wf.status == "error" ? LFGN.danger : LFGN.ink)
+                    ], height: 5).opacity(wf.hasProgress ? 1 : 0)
                 }
-
-                if let rule = wf.activeRulesText {
-                    HStack {
-                        Text(rule)
-                            .font(.system(size: 12).monospacedDigit())
-                            .foregroundStyle(LFGN.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                        if let children = wf.children, !children.isEmpty {
-                            Text("\(zh ? "进程详情" : "Processes") (\(children.count))")
-                                .font(.system(size: 12))
-                                .foregroundStyle(LFGN.label)
-                        }
-                    }
-                }
+                Text(progress).frame(width: 50, alignment: .trailing)
             }
+            .frame(width: width < 520 ? 50 : compact ? 100 : min(300, width * 0.28))
+            .help(wf.hasProgress ? "\(wf.finishedSteps ?? 0) / \(wf.totalSteps ?? 0)" : (zh ? "暂无进度" : "Progress unavailable"))
+            Text("\(Fmt.cores(wf.cores)) \(zh ? "核" : "cores")")
+                .frame(width: compact ? 78 : 92, alignment: .trailing)
+            Text(Fmt.gib(wf.rssGb)).frame(width: 72, alignment: .trailing)
+            Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(LFGN.controlLine)
         }
+        .lineLimit(1).font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.ink)
+        .padding(.horizontal, 14).frame(minHeight: 40)
+        .contentShape(Rectangle())
     }
 
     private var loadingPlaceholder: some View {
@@ -516,6 +364,6 @@ func workflowStatusBadge(_ status: String, zh: Bool) -> (String, Color) {
     case "unknown":
         return (zh ? "结果未知" : "Unknown", LFGN.controlLine)
     default:
-        return (zh ? "运行中" : "Running", LFGN.gold)
+        return (zh ? "运行中" : "Running", LFGN.controlLine)
     }
 }
