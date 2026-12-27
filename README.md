@@ -1,4 +1,4 @@
-# Lab Monitor 3.1.2
+# Lab Monitor 3.1.3
 
 A read-only native macOS dashboard for Linux servers over the system OpenSSH client. The SwiftUI app owns a bundled Python worker. They exchange JSON over inherited private pipes. There is no web server, browser dashboard, local TCP port or separate background installation.
 
@@ -13,12 +13,22 @@ Settings opens centered over the dashboard, adjusting at display edges to stay v
 - **Launch at login** is optional. Enable it in General to start monitoring with just the menu bar icon after login. Choose **Open Dashboard** or open the app manually to bring up the window and Dock icon. If you usually hide the menu bar icon, it remains available until you open the dashboard. The switch reflects macOS login item status. If approval is needed, use the System Settings button. Demo mode cannot change login items.
 - **Monitoring** offers 15, 30, 60, 120 or 300 second samples, manual or periodic directory scans, per-server history and notification preferences. Apply sampling changes explicitly. Notification delivery depends on macOS permission and Focus.
 - **Overview** shows the last six hours, leaving gaps where readings are missing. Memory usage represents the whole host. Personal RSS is reported separately because processes can share pages. Each GPU has separate utilization and VRAM meters. Select a workflow to open its details in **Processes**. **View all** opens the full list. The sidebar badge counts active workflows.
-- **Processes** keeps the workflow order stable while details are open. New samples update the figures and new jobs appear at the end. Expand a task to see its PID, directory, log timing and child processes. Workflow History filters outcomes and loads 20 per page. Sampling can miss short jobs. Restricted process visibility limits attribution. RSS can count shared pages more than once.
+- **Processes** keeps the workflow order stable while details are open. New samples update the figures and new jobs appear at the end. Expand a task to see its PID, directory, log timing and child processes. The default command preview shortens paths. **Full commands** shows the arguments reported by the host. Copy always uses that full text. RSS below 1 GiB is shown in MiB. Shared pages can count more than once.
 - **Trends** covers 6 hours to 90 days, plus custom local calendar dates. The selected range controls what you see and has no effect on retention. Hover or drag to compare the plots at one time. The shared header shows the selected time and the sample count for averages. A refresh keeps the selected instant while it remains available. Missing data breaks the curve. GPU comparisons use device UUIDs to distinguish cards that reuse a slot.
 - **GPU charts** show GPU 0 in solid blue and GPU 1 in dashed violet. Both colors match Overview. The black and gold pair compares personal and total CPU or memory.
 - **Storage** reuses the local 24-hour trend. Red sections show free space below the current limit. Historical thresholds were never recorded. The personal directory table uses a separate scan time and reports each directory's share of the personal total. It lists the largest entries returned by the scan. Older cached sizes rounded to zero appear as <0.01 GiB.
 - **Overview** and **Storage** compare free space with the nearest valid reading around one hour or one day ago. If the usual sampling tolerance is exceeded, the label shows the actual elapsed time. A dash means there was no usable comparison within 10 minutes of the hourly target or 30 minutes of the daily target.
 - **Connection status** directs you to server settings for configuration problems or offers a retry for temporary failures. The menu bar labels the last known readings with their time and a stale indicator when the connection drops.
+
+## Reading workflow status
+
+The gray sidebar count includes all active workflows. An amber triangle flags workflows with errors or possible stalls. Hover over the count for a breakdown. Overview, Processes and the menu bar show how many workflows are affected. Click an amber count to open the matching workflow. Click it again in Processes to cycle through the others.
+
+- **Running with errors** means a live workflow logged a job error. Independent jobs may still run. Parallel jobs of the same rule are distinguished by job ID. A new attempt supersedes the previous failure for that ID.
+- **Possibly stalled** means the workflow is using less than 0.05 CPU cores and the log has been quiet for over 15 minutes. This can also happen while waiting for other work.
+- **Workflow History** shows final outcomes separately, 20 per page. Red marks confirmed failures, green marks completion and gray indicates an unknown result. Older failures do not affect the sidebar.
+
+The worker reads recent job events from the last 512 KiB of each live log, retaining up to 1,600 matching lines. Earlier events, short jobs between samples and processes hidden by host permissions can be missed. Incomplete log blocks may show a failed rule without a job ID.
 
 ## History and export
 
@@ -68,6 +78,12 @@ open -n "dist/Lab Monitor.app" --args --demo
 ```
 
 Demo mode uses simulated data, isolated temporary history and no SSH or notifications. The build runs the Python suite and a standalone Swift test executable in a temporary directory. Tests cover migration, saved identities, cancellation, malformed messages, EOF, profile changes, SSH alias parsing, retry timing, sampling, GPU identities, retention and workflow tracking.
+
+### 3.1.3 verification
+
+All 37 Python tests and the Swift checks passed. They cover concurrent jobs under a shared rule, retry and completion, truncated log blocks, warning counts, navigation order, sub-MiB readings and commands longer than 2,000 characters. Replaying two read-only log excerpts distinguished independent running and failed rules in one workflow and separate jobs of the same rule in another.
+
+Native offscreen checks used synthetic data in English and Chinese, light and dark appearances, narrow and wide windows, and zero to 13 active workflows. They covered the healthy, mixed, stalled and all-warning states, repeated jumps, navigation from Overview, command previews and the full command layout. The installed app showed the active total separately from the affected count. Selecting the warning opened the correct workflow. Both the app and the extracted ZIP passed strict signature verification. The packaged worker returned simulated workflows, history and dual-GPU trends. After restart the existing settings, raw samples, GPU rows and workflow outcomes matched the pre-upgrade checks. SQLite integrity and fresh dual-GPU sampling were verified.
 
 ### 3.1.2 verification
 

@@ -293,14 +293,9 @@ struct OverviewView: View {
     private func workflowsPreviewSection(_ workflows: [WorkflowInfo]) -> some View {
         let zh = store.zh
         return VStack(alignment: .leading, spacing: 10) {
-            SectionHeaderRow(title: zh ? "Snakemake 任务" : "Snakemake Workflows", subtitle: "\(workflows.count)") {
-                Button { store.selectedSection = .workflows } label: {
-                    HStack(spacing: 3) {
-                        Text(zh ? "查看全部" : "View all")
-                        Image(systemName: "chevron.right").font(.system(size: 11))
-                    }.font(.system(size: 13, weight: .medium)).foregroundStyle(LFGN.series)
-                }.buttonStyle(.plain)
-            }
+            WorkflowHeading(summary: store.workflowSummary, zh: zh, onIssue: { status in
+                if let wf = workflows.first(where: { $0.status == status }) { store.openWorkflow(wf.id) }
+            }, viewAll: { store.selectedSection = .workflows })
             NativeCard(padding: 0) {
                 VStack(spacing: 0) {
                     ForEach(workflows) { wf in
@@ -316,30 +311,27 @@ struct OverviewView: View {
     private func workflowCompactRow(_ wf: WorkflowInfo) -> some View {
         let zh = store.zh
         let compact = width < 620
-        let (status, color) = workflowStatusBadge(wf.status, zh: zh)
         let progress = wf.hasProgress ? Fmt.pct(wf.effectiveProgressPct) : "—"
         return HStack(spacing: compact ? 8 : 14) {
             HStack(spacing: 7) {
                 Text(wf.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(wf.name)
-                if wf.status == "error" || wf.status == "stalled" {
-                    Image(systemName: wf.status == "error" ? "exclamationmark.triangle.fill" : "clock")
-                        .foregroundStyle(color).help(status).accessibilityLabel(status)
-                    if !compact { Text(status).foregroundStyle(color).font(.system(size: 12)).fixedSize() }
+                if wf.hasWarning {
+                    WorkflowStatus(status: wf.status, zh: zh, compact: width < 820)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 8) {
                 if width >= 520 {
                     SegmentedResourceBar(segments: [
-                        BarSegment(fraction: wf.effectiveProgressPct / 100, color: wf.status == "error" ? LFGN.danger : LFGN.ink)
+                        BarSegment(fraction: wf.effectiveProgressPct / 100, color: LFGN.ink)
                     ], height: 5).opacity(wf.hasProgress ? 1 : 0)
                 }
                 Text(progress).frame(width: 50, alignment: .trailing)
             }
             .frame(width: width < 520 ? 50 : compact ? 100 : min(300, width * 0.28))
             .help(wf.hasProgress ? "\(wf.finishedSteps ?? 0) / \(wf.totalSteps ?? 0)" : (zh ? "暂无进度" : "Progress unavailable"))
-            Text("\(Fmt.cores(wf.cores)) \(zh ? "核" : "cores")")
+            Text(Fmt.cpuUsage(wf.cores, zh: zh))
                 .frame(width: compact ? 78 : 92, alignment: .trailing)
-            Text(Fmt.gib(wf.rssGb)).frame(width: 72, alignment: .trailing)
+            Text(Fmt.rss(wf.rssGb)).frame(width: 72, alignment: .trailing)
             Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(LFGN.controlLine)
         }
         .lineLimit(1).font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.ink)
@@ -356,22 +348,5 @@ struct OverviewView: View {
                 .foregroundStyle(LFGN.label)
         }
         .frame(maxWidth: .infinity, minHeight: 320)
-    }
-}
-
-func workflowStatusBadge(_ status: String, zh: Bool) -> (String, Color) {
-    switch status {
-    case "error":
-        return (zh ? "日志含报错" : "Error in log", LFGN.danger)
-    case "stalled":
-        return (zh ? "低 CPU · 静默" : "Low CPU · quiet log", LFGN.controlLine)
-    case "completed":
-        return (zh ? "已完成" : "Completed", LFGN.online)
-    case "failed":
-        return (zh ? "失败" : "Failed", LFGN.danger)
-    case "unknown":
-        return (zh ? "结果未知" : "Unknown", LFGN.controlLine)
-    default:
-        return (zh ? "运行中" : "Running", LFGN.controlLine)
     }
 }

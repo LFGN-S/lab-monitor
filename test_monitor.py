@@ -172,6 +172,92 @@ Waiting for job...
         self.assertEqual(parsed["latest_rule"], "cellranger_count")
         self.assertFalse(parsed["has_error"])
 
+    def test_parallel_rules_track_only_unresolved_job_ids(self):
+        log = """localrule render:
+    jobid: 10
+localrule compute:
+    jobid: 11
+localrule compute:
+    jobid: 12
+localrule compute:
+    jobid: 13
+CalledProcessError in file "example"
+[Sun Dec 27 20:15:12 2026]
+Error in rule compute:
+    message: None
+    jobid: 11
+Finished jobid: 13 (Rule: compute)
+9 of 17 steps (53%) done
+"""
+        parse = server.parse_snakemake_log
+        mixed = parse(log)
+        self.assertEqual(mixed["running_jobs"], {"render": [10], "compute": [12]})
+        self.assertEqual(mixed["failed_jobs"], {"compute": [11]})
+        self.assertIsNone(mixed["terminal"])
+        self.assertTrue(mixed["has_error"])
+        self.assertEqual(mixed["finished_steps"], 9)
+        repeated = log + "Error in rule compute:\n    jobid: 11\nFinished job 12.\n"
+        self.assertEqual(parse(repeated)["rules"], ["render"])
+        self.assertEqual(parse(repeated)["failed_jobs"], {"compute": [11]})
+        closed = parse(repeated + "Finished jobid: 10 (Rule: render)\n10 of 17 steps (59%) done\n"
+                       "Exiting because a job execution failed.\nWorkflowError:\n")
+        self.assertEqual(closed["terminal"], "failed")
+        self.assertEqual(closed["error_summary"], "Error in rule compute:")
+        self.assertEqual(closed["rules"], [])
+        retry = repeated + "Trying to restart job 11.\nlocalrule compute:\n    jobid: 11\n"
+        self.assertFalse(parse(retry)["has_error"])
+        self.assertEqual(parse(retry)["running_jobs"], {"render": [10], "compute": [11]})
+        self.assertFalse(parse(retry + "Finished job 11.\n17 of 17 steps (100%) done")["failed_jobs"])
+
+    def test_partial_log_does_not_resurrect_jobs_or_invent_ids(self):
+        parse = server.parse_snakemake_log
+        stale = "localrule old:\n jobid: 10\nError in rule old:\n jobid: 10\n---SM_LOG_MID---\n"
+        self.assertFalse(parse(stale + "Waiting for job...")["has_error"])
+        self.assertEqual(parse(stale + "jobid: 22")["rules"], [])
+        incomplete = parse("rule compute:\n    jobid: 4\nError in rule compute:\n    message: None")
+        self.assertEqual(incomplete["failed_jobs"], {"compute": []})
+        self.assertEqual(incomplete["rules"], [])
+        self.assertTrue(incomplete["has_error"])
+        self.assertIsNone(incomplete["terminal"])
+        self.assertFalse(parse("    shell: echo 'Error in rule demo:'")["has_error"])
+        self.assertTrue(parse("CalledProcessError in file script")["has_error"])
+        self.assertFalse(parse("Error in rule draw:\n jobid: 5\nFinished jobid: 5")["has_error"])
+
+    def test_workflow_probe_and_recovered_history(self):
+        command = "/opt/tools/runner " + "/long/path/to/input " * 110 + "--end"
+        probe = SAMPLE_PROBE_T1.replace("20971520 3600 R  STAR --runThreadN 16 --genomeDir refs/SAMPLE",
+                                       "256 3600 R  " + command)
+        failed = probe.replace("    input: read_1.fq.gz", "    jobid: 2")
+        failed = failed.replace("---SM_LOG_END---", "Error in rule star_align_sample:\n"
+                               "    jobid: 2\nrule render:\n    jobid: 3\n---SM_LOG_END---")
+        first = server.parse_probe_output(failed, "demo", {}, None)[0]
+        wf = first["workflows"][0]
+        self.assertEqual(wf["status"], "error")
+        self.assertEqual(wf["rules"], ["render"])
+        self.assertEqual(wf["failed_jobs"], {"star_align_sample": [2]})
+        self.assertEqual(wf["children"][0]["rss_gb"], 256 / 1024**2)
+        self.assertEqual(wf["children"][0]["args"], command)
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = server.LabMonitorService("example","demo","/home","/home/demo",60,Path(tmp)/"a.db")
+            first["timestamp"] = time.time() - 30
+            svc._record(first)
+            self.assertEqual(svc.store.workflows()["total"], 0)
+            first["workflows"] = []
+            first["timestamp"] += 15
+            svc._record(first, "===FINAL===\nFINAL|1000\n40 of 40 steps (100%) done\n===END===\n")
+            row = svc.store.workflows()["rows"][0]
+            self.assertEqual(row["status"], "completed")
+            self.assertIsNone(row["error_summary"])
+            first["timestamp"] += 5
+            first["workflows"] = [wf]
+            svc._record(first)
+            first["workflows"] = []
+            first["timestamp"] += 5
+            svc._record(first, "===FINAL===\nFINAL|1000\nWorkflowError:\n===END===\n")
+            row = svc.store.workflows()["rows"][0]
+            self.assertEqual(row["status"], "failed")
+            self.assertEqual(row["error_summary"], "Error in rule star_align_sample:")
+
     def test_gpu_history_preserves_gaps_and_peaks(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = server.HistoryStore(Path(tmp) / "gpu.db")

@@ -77,13 +77,50 @@ enum NativeChecks {
         precondition(devices[1].vramPct == 0 && devices[2].vramPct == nil)
 
         // Inspection must preserve order, use new measurements and drop a reused PID.
-        func task(_ pid: Int, _ start: String, _ cores: Double) throws -> WorkflowInfo {
+        func task(_ pid: Int, _ start: String, _ cores: Double, _ status: String = "running") throws -> WorkflowInfo {
             let item = """
-            {"pid":\(pid),"start":"\(start)","name":"job","status":"running","cores":\(cores),"rss_gb":1,"elapsed_s":30}
+            {"pid":\(pid),"start":"\(start)","name":"job","status":"\(status)","cores":\(cores),"rss_gb":1,"elapsed_s":30}
             """
             return try JSONDecoder().decode(WorkflowInfo.self, from: Data(item.utf8))
         }
         let a = try task(100, "start-a", 8), b = try task(200, "start-b", 1)
+        let warning = try task(500, "warning", 2, "error")
+        let stalled = try task(600, "quiet", 0, "stalled")
+        let many = try (1...6).map { try task($0, "live", 1) } + [warning]
+        let counts = WorkflowSummary(many)
+        precondition(counts.total == 7 && counts.errors == 1 && counts.stalled == 0)
+        precondition(counts.description(false) == "7 active workflows · 1 with errors")
+        precondition(!WorkflowSummary([]).hasWarning && !WorkflowSummary([a,b]).hasWarning)
+        precondition(WorkflowSummary([warning]).errors == 1)
+        precondition(WorkflowSummary([stalled]).errors == 0 && WorkflowSummary([stalled]).hasWarning)
+        let another = try task(501, "warning", 2, "error")
+        var jumping = WorkflowInspection()
+        let issues = [a, warning, b, another, stalled]
+        precondition(jumping.nextIssue("error", in: issues) == warning.id)
+        jumping.reveal(warning, in: issues.map(\.id))
+        precondition(jumping.nextIssue("error", in: issues.reversed()) == another.id)
+        jumping.reveal(another, in: issues.map(\.id))
+        precondition(jumping.nextIssue("stalled", in: issues) == stalled.id)
+        precondition(jumping.nextIssue("error", in: issues) == warning.id)
+        precondition(jumping.nextIssue("error", in: [a,b]) == nil)
+        let parallel = try JSONDecoder().decode(WorkflowInfo.self, from: Data("""
+        {"pid":5,"name":"jobs","status":"error","cores":1,"rss_gb":1,"elapsed_s":33,
+         "running_jobs":{"render":[6]},"failed_jobs":{"render":[2,4]}}
+        """.utf8))
+        precondition(parallel.ruleText(failed: false, detail: false) == "render #6")
+        precondition(parallel.ruleText(failed: true, detail: true) == "render #2, #4")
+        let partial = try JSONDecoder().decode(WorkflowInfo.self, from: Data("""
+        {"pid":5,"name":"jobs","status":"error","cores":1,"rss_gb":1,"elapsed_s":33,
+         "rules":[],"latest_rule":"render","failed_jobs":{"render":[]}}
+        """.utf8))
+        precondition(partial.ruleText(failed: false, detail: false) == nil)
+        precondition(partial.ruleText(failed: true, detail: true) == "render")
+        let cmd = "/opt/env/bin/python -u /tmp/scripts/test.py --file=/long/name.tsv --threads 4"
+        let proc = ProcessRow(pid: 1, cores: 1, rssGb: 0, etimes: 1, shortCmd: "python test.py", args: cmd)
+        precondition(proc.commandPreview == "python -u test.py --file=name.tsv --threads 4" && proc.args == cmd)
+        precondition(Fmt.rss(0.25) == "256 MiB" && Fmt.rss(1) == "1 GiB")
+        precondition(Fmt.rss(0) == "0 MiB" && Fmt.rss(0.0002) == "<1 MiB" && Fmt.rss(nil) == "—")
+        precondition(Fmt.cpuUsage(1, zh: false) == "1 core" && Fmt.cpuUsage(2, zh: true) == "2 核")
         let busy = try task(200, "start-b", 16), next = try task(300, "start-c", 2)
         var inspection = WorkflowInspection()
         inspection.toggle(b.id, in: [a.id, b.id])

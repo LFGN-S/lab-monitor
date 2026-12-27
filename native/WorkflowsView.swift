@@ -8,10 +8,26 @@ struct WorkflowsView: View {
     @State private var inspection = WorkflowInspection()
     @State private var visibleWorkflow: WorkflowInfo.ID?
     @State private var showFullOtherCommands = false
+    @State private var fullCommands: Set<WorkflowInfo.ID> = []
 
     private var activeIDs: [String] { store.snapshot?.workflows?.map(\.id) ?? [] }
 
     var body: some View {
+        VStack(spacing: 0) {
+            if let workflows = store.snapshot?.workflows, !workflows.isEmpty {
+                // Keep the buttons in reach after jumping down a long list.
+                WorkflowHeading(summary: store.workflowSummary, zh: store.zh, onIssue: { status in
+                    if let id = inspection.nextIssue(status, in: workflows) {
+                        Task { await reveal(id) }
+                    }
+                })
+                .padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 10)
+            }
+            processList
+        }
+    }
+
+    private var processList: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 StatusBanner(store: store)
@@ -32,18 +48,26 @@ struct WorkflowsView: View {
                 if let page = store.workflowPage, page.total > 0 || page.status != "all" {
                     recentSection(page)
                 }
-            }.padding(20)
+            }.padding([.horizontal, .bottom], 20)
+                .padding(.top, activeIDs.isEmpty ? 20 : 0)
         }
         .scrollPosition(id: $visibleWorkflow, anchor: .top)
-        .onChange(of: activeIDs) { _, ids in inspection.refresh(ids) }
-        .task(id: store.workflowTarget) {
-            guard let id = store.workflowTarget, activeIDs.contains(id) else { return }
-            if !inspection.expanded.contains(id) { inspection.toggle(id, in: activeIDs) }
-            // Scroll once after expanding. New telemetry must never pull the reader back.
-            await Task.yield()
-            guard !Task.isCancelled, inspection.expanded.contains(id) else { return }
-            visibleWorkflow = id
+        .onChange(of: activeIDs) { _, ids in
+            inspection.refresh(ids)
+            fullCommands.formIntersection(ids)
         }
+        .task(id: store.workflowTarget) {
+            if let id = store.workflowTarget { await reveal(id) }
+        }
+    }
+
+    private func reveal(_ id: WorkflowInfo.ID) async {
+        guard let workflow = store.snapshot?.workflows?.first(where: { $0.id == id }) else { return }
+        inspection.reveal(workflow, in: activeIDs)
+        // Scroll once after expanding. New telemetry must never pull the reader back.
+        await Task.yield()
+        guard !Task.isCancelled, inspection.expanded.contains(id) else { return }
+        visibleWorkflow = id
     }
 
     // MARK: - Active Workflows
@@ -51,8 +75,6 @@ struct WorkflowsView: View {
     private func activeSection(_ workflows: [WorkflowInfo]) -> some View {
         // Let the scroll view preserve the visible card when earlier jobs finish.
         LazyVStack(alignment: .leading, spacing: 10) {
-            SectionHeaderRow(title: store.zh ? "Snakemake 任务" : "Snakemake Workflows",
-                             subtitle: "\(workflows.count)")
             ForEach(workflows) { wf in
                 workflowCard(wf).id(wf.id)
             }
@@ -62,27 +84,24 @@ struct WorkflowsView: View {
     private func workflowCard(_ wf: WorkflowInfo) -> some View {
         let zh = store.zh
         let expanded = inspection.expanded.contains(wf.id)
-        let (status, color) = workflowStatusBadge(wf.status, zh: zh)
         let children = wf.children ?? []
-        let compact = width < 620
-        let error = wf.status == "error"
+        let compact = width < (wf.hasWarning ? 680 : 620)
         let heading = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
                               : AnyLayout(HStackLayout(spacing: 16))
 
-        return NativeCard(accentBorder: error ? LFGN.danger.opacity(0.55) : nil,
-                          leftAccent: error ? LFGN.danger : nil, padding: 14) {
+        return NativeCard(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 heading {
                     HStack(spacing: 10) {
                         Text(wf.name).font(.system(size: 14, weight: .semibold))
                             .lineLimit(1).truncationMode(.middle).help(wf.name).textSelection(.enabled)
-                        StatusIndicator(text: status, color: color, prominent: error).fixedSize()
+                        WorkflowStatus(status: wf.status, zh: zh)
                         Spacer(minLength: 0)
                     }
                     HStack(spacing: 18) {
-                        Text("\(Fmt.cores(wf.cores)) \(zh ? "核" : "cores")")
+                        Text(Fmt.cpuUsage(wf.cores, zh: zh))
                             .frame(minWidth: compact ? nil : 84, alignment: .trailing)
-                        Text("\(Fmt.gib(wf.rssGb)) RSS")
+                        Text("\(Fmt.rss(wf.rssGb)) RSS")
                             .frame(minWidth: compact ? nil : 104, alignment: .trailing)
                     }.font(.system(size: 13, weight: .medium).monospacedDigit()).fixedSize()
                 }
@@ -90,7 +109,7 @@ struct WorkflowsView: View {
                 HStack(spacing: 12) {
                     if wf.hasProgress {
                         SegmentedResourceBar(segments: [
-                            BarSegment(fraction: wf.effectiveProgressPct / 100, color: error ? LFGN.danger : LFGN.ink)
+                            BarSegment(fraction: wf.effectiveProgressPct / 100, color: LFGN.ink)
                         ], height: 5)
                         Text("\(wf.finishedSteps ?? 0) / \(wf.totalSteps ?? 0) \(zh ? "步" : "steps") · \(Fmt.pct(wf.effectiveProgressPct))")
                             .fixedSize()
@@ -102,15 +121,18 @@ struct WorkflowsView: View {
                         .foregroundStyle(LFGN.secondary).frame(minWidth: 110, alignment: .trailing)
                 }.font(.system(size: 13).monospacedDigit()).lineLimit(1)
 
-                if let err = wf.errorSummary, !err.isEmpty {
-                    Text(err).font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(LFGN.danger).textSelection(.enabled)
-                        .lineLimit(expanded ? nil : 2).help(err)
-                }
                 HStack(spacing: 10) {
-                    if let rules = wf.activeRulesText {
-                        Text(rules).font(.system(size: 13, design: .monospaced))
-                            .foregroundStyle(LFGN.secondary).lineLimit(1).truncationMode(.middle).help(rules)
+                    VStack(alignment: .leading, spacing: 6) {
+                        let failed = wf.ruleText(failed: true, detail: expanded)
+                        if let rules = wf.ruleText(failed: false, detail: expanded) {
+                            ruleRow(wf.status == "error" ? (zh ? "运行中" : "Running") : nil,
+                                    rules, expanded: expanded)
+                        }
+                        if let failed {
+                            ruleRow(zh ? "已报错" : "Failed", failed, expanded: expanded, warning: true)
+                        } else if wf.status == "error", let error = wf.errorSummary, !error.isEmpty {
+                            ruleRow(nil, error, expanded: expanded, warning: true)
+                        }
                     }
                     Spacer(minLength: 0)
                     Button {
@@ -128,6 +150,24 @@ struct WorkflowsView: View {
                     workflowDetails(wf, children: children)
                 }
             }
+        }.overlay(alignment: .leading) {
+            if wf.hasWarning {
+                Capsule().fill(LFGN.warning).frame(width: 3).padding(.vertical, 9)
+            }
+        }
+    }
+
+    private func ruleRow(_ label: String?, _ text: String, expanded: Bool, warning: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            if let label {
+                Text(label).font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(warning ? LFGN.warning : LFGN.label)
+                    .frame(width: store.zh ? 42 : 54, alignment: .leading)
+            }
+            Text(text).font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(warning ? LFGN.warning : LFGN.secondary)
+                .lineLimit(expanded ? nil : 1).truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: true).help(text).textSelection(.enabled)
         }
     }
 
@@ -138,6 +178,13 @@ struct WorkflowsView: View {
                 Text("PID \(String(wf.pid))").fixedSize()
                 if let cwd = wf.cwd, !cwd.isEmpty {
                     Text(cwd).lineLimit(1).truncationMode(.middle).help(cwd).textSelection(.enabled)
+                }
+                if !children.isEmpty {
+                    Spacer(minLength: 0)
+                    Toggle(zh ? "完整命令" : "Full commands", isOn: Binding(
+                        get: { fullCommands.contains(wf.id) },
+                        set: { if $0 { fullCommands.insert(wf.id) } else { fullCommands.remove(wf.id) } }
+                    )).toggleStyle(.switch).controlSize(.mini).fixedSize()
                 }
             }
             if !children.isEmpty || wf.logAgeS != nil || wf.progressAt != nil {
@@ -156,7 +203,7 @@ struct WorkflowsView: View {
                 }
             }
             if !children.isEmpty {
-                ProcessListTable(rows: children, fullCommand: true, zh: zh, compact: width < 620)
+                ProcessListTable(rows: children, fullCommand: fullCommands.contains(wf.id), zh: zh, compact: width < 620)
             }
         }.font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.label)
     }
@@ -249,7 +296,6 @@ struct WorkflowsView: View {
 
     private func recentWorkflowRow(_ row: RecentWorkflow) -> some View {
         let zh = store.zh
-        let (statusText, statusColor) = workflowStatusBadge(row.status, zh: zh)
         let layout = width < 740 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(spacing: 12))
         return VStack(alignment: .leading, spacing: 4) {
             layout {
@@ -257,23 +303,23 @@ struct WorkflowsView: View {
                     Text(row.name).font(.system(size: 13, weight: .medium))
                         .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(row.name)
                     Spacer()
-                    StatusIndicator(text: statusText, color: statusColor, prominent: row.status == "failed")
+                    WorkflowStatus(status: row.status, zh: zh)
                         .frame(width: 94, alignment: .leading)
                 }
                 HStack(spacing: width < 740 ? 10 : 18) {
                     Text((row.totalSteps ?? 0) > 0 ? "\(row.finishedSteps ?? 0) / \(row.totalSteps ?? 0)" : "—")
                         .frame(width: 82, alignment: .trailing)
                     if width < 740 { Spacer(minLength: 0) }
-                    Text("\(zh ? "峰值" : "Peak") \(Fmt.cores(row.peakCores))c · \(Fmt.gib(row.peakRssGb))")
+                    Text("\(zh ? "峰值" : "Peak") \(Fmt.cores(row.peakCores))c · \(Fmt.rss(row.peakRssGb))")
                         .frame(width: 164, alignment: .trailing)
                     Text(Fmt.fullStamp(row.ended)).frame(width: 114, alignment: .trailing)
                 }.font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.label)
             }
 
-            if let err = row.errorSummary, !err.isEmpty {
+            if row.status != "completed", let err = row.errorSummary, !err.isEmpty {
                 Text(err)
                     .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(LFGN.danger)
+                    .foregroundStyle(row.status == "failed" ? LFGN.danger : LFGN.label)
                     .textSelection(.enabled)
             }
         }
@@ -342,7 +388,7 @@ struct ProcessListTable: View {
                         .foregroundStyle(LFGN.ink)
                         .frame(width: 64, alignment: .trailing)
 
-                    Text(Fmt.gib(proc.rssGb))
+                    Text(Fmt.rss(proc.rssGb))
                         .font(.system(size: 13).monospacedDigit())
                         .foregroundStyle(LFGN.ink)
                         .frame(width: 72, alignment: .trailing)
@@ -354,9 +400,11 @@ struct ProcessListTable: View {
                 }
 
                 HStack(alignment: .top, spacing: 10) {
-                    Text(fullCommand ? proc.args : proc.displayShortCmd)
+                    Text(fullCommand ? proc.args : proc.commandPreview)
                         .font(.system(size: 13, design: .monospaced))
                         .foregroundStyle(LFGN.secondary)
+                        .lineLimit(fullCommand ? nil : 1).truncationMode(.tail)
+                        .help(proc.args)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
 

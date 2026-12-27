@@ -207,6 +207,19 @@ struct ProcessRow: Decodable, Identifiable {
         return args
     }
 
+    // Keep paths and all arguments in args for the full view and clipboard.
+    var commandPreview: String {
+        let words = args.split(maxSplits: 8, whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return displayShortCmd }
+        let summary = words.prefix(8).map { word -> String in
+            let pair = word.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let value = pair.last ?? word
+            guard value.contains("/"), let file = value.split(separator: "/").last else { return String(word) }
+            return (pair.count == 2 ? String(pair[0]) + "=" : "") + file
+        }.joined(separator: " ")
+        return summary + (words.count > 8 ? " …" : "")
+    }
+
     enum CodingKeys: String, CodingKey {
         case pid, cores, etimes, args
         case rssGb = "rss_gb"
@@ -228,7 +241,8 @@ struct WorkflowInfo: Decodable, Identifiable {
     let totalSteps: Int?
     let progressPct: Double?
     let rules: [String]?
-    let latestRule: String?
+    let runningJobs: [String: [Int]]?
+    let failedJobs: [String: [Int]]?
     let logFile: String?
     let logAgeS: Int?
     let progressAt: Double?
@@ -252,14 +266,22 @@ struct WorkflowInfo: Decodable, Identifiable {
         return 0
     }
 
-    var activeRulesText: String? {
-        if let rules, !rules.isEmpty {
-            return rules.joined(separator: ", ")
-        }
-        if let latestRule, !latestRule.isEmpty {
-            return latestRule
-        }
-        return nil
+    var hasWarning: Bool { status == "error" || status == "stalled" }
+
+    // Name-only reports deliberately omit a count. IDs disambiguate parallel
+    // jobs of the same rule without equating a job with a workflow.
+    func ruleText(failed: Bool, detail: Bool) -> String? {
+        let jobs = (failed ? failedJobs : runningJobs) ?? [:]
+        let names = jobs.isEmpty && !failed ? (rules ?? []) : jobs.keys.sorted()
+        guard !names.isEmpty else { return nil }
+        return names.map { name in
+            let ids = jobs[name] ?? []
+            let shared = failedJobs?[name] != nil && runningJobs?[name] != nil
+            guard !ids.isEmpty, detail || shared else { return name }
+            let shown = detail ? ids[...] : ids.prefix(2)
+            let suffix = shown.count < ids.count ? ", …" : ""
+            return name + " " + shown.map { "#\($0)" }.joined(separator: ", ") + suffix
+        }.joined(separator: "  ·  ")
     }
 
     enum CodingKeys: String, CodingKey {
@@ -270,7 +292,8 @@ struct WorkflowInfo: Decodable, Identifiable {
         case finishedSteps = "finished_steps"
         case totalSteps = "total_steps"
         case progressPct = "progress_pct"
-        case latestRule = "latest_rule"
+        case runningJobs = "running_jobs"
+        case failedJobs = "failed_jobs"
         case logFile = "log_file"
         case logAgeS = "log_age_s"
         case progressAt = "progress_at"
@@ -278,10 +301,52 @@ struct WorkflowInfo: Decodable, Identifiable {
     }
 }
 
+struct WorkflowSummary {
+    let total, errors, stalled: Int
+
+    init(_ workflows: [WorkflowInfo]) {
+        total = workflows.count
+        errors = workflows.filter { $0.status == "error" }.count
+        stalled = workflows.filter { $0.status == "stalled" }.count
+    }
+
+    var hasWarning: Bool { errors + stalled > 0 }
+    func activeLabel(_ zh: Bool) -> String {
+        zh ? "\(total) 个活跃" : "\(total) active"
+    }
+    func issueLabel(_ status: String, zh: Bool) -> String {
+        if status == "stalled" { return zh ? "\(stalled) 个疑似停滞" : "\(stalled) possibly stalled" }
+        return zh ? "\(errors) 个有报错" : "\(errors) with errors"
+    }
+    func issueDescription(_ zh: Bool) -> String {
+        var parts: [String] = []
+        if errors > 0 { parts.append(issueLabel("error", zh: zh)) }
+        if stalled > 0 { parts.append(issueLabel("stalled", zh: zh)) }
+        return parts.joined(separator: " · ")
+    }
+    func description(_ zh: Bool) -> String {
+        let label = zh ? "\(total) 个活跃工作流" : "\(total) active \(total == 1 ? "workflow" : "workflows")"
+        return hasWarning ? label + " · " + issueDescription(zh) : label
+    }
+}
+
 // Keep rows in place while details are open. Only retain IDs, never an old snapshot.
 struct WorkflowInspection {
     private(set) var expanded: Set<String> = []
     private var order: [String] = []
+    private var lastIssue: [String: String] = [:]
+
+    func nextIssue(_ status: String, in workflows: [WorkflowInfo]) -> String? {
+        let matches = rows(workflows).filter { $0.status == status }.map(\.id)
+        guard !matches.isEmpty else { return nil }
+        let index = matches.firstIndex { $0 == lastIssue[status] }.map { ($0 + 1) % matches.count } ?? 0
+        return matches[index]
+    }
+
+    mutating func reveal(_ workflow: WorkflowInfo, in ids: [String]) {
+        if workflow.hasWarning { lastIssue[workflow.status] = workflow.id }
+        if !expanded.contains(workflow.id) { toggle(workflow.id, in: ids) }
+    }
 
     mutating func toggle(_ id: String, in ids: [String]) {
         guard ids.contains(id) else { return }
@@ -621,6 +686,18 @@ enum UserSortColumn: String, CaseIterable {
 // MARK: - Formatting Helpers
 
 enum Fmt {
+    static func cpuUsage(_ value: Double, zh: Bool) -> String {
+        let amount = cores(value)
+        return amount + (zh ? " 核" : (amount == "1" ? " core" : " cores"))
+    }
+
+    static func rss(_ gigabytes: Double?) -> String {
+        guard let gb = gigabytes, gb.isFinite, gb >= 0 else { return "—" }
+        if gb >= 1 { return gib(gb) }
+        if gb > 0 && gb * 1024 < 1 { return "<1 MiB" }
+        return mib(gb * 1024)
+    }
+
     static func cores(_ value: Double?) -> String {
         guard let value, value.isFinite else { return "—" }
         let rounded = (value * 10).rounded() / 10

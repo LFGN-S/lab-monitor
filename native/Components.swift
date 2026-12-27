@@ -39,6 +39,7 @@ enum LFGN {
         }
     }
     static let online      = dynamic(light: 0x327458, dark: 0x83C7A2)
+    static let warning     = dynamic(light: 0x9A5808, dark: 0xF4B961)
     static let danger      = dynamic(light: 0x9C4335, dark: 0xFF9985)
 }
 
@@ -212,6 +213,92 @@ struct MiniSparkline: View {
 }
 
 // MARK: - Section Title Header (Restrained Serif Accent + Crisp Mono Count)
+
+struct WorkflowHeading: View {
+    let summary: WorkflowSummary
+    let zh: Bool
+    let onIssue: (String) -> Void
+    var viewAll: (() -> Void)?
+
+    private func issueButton(_ status: String) -> some View {
+        let stalled = status == "stalled"
+        let hint = stalled ? (zh ? "定位疑似停滞的工作流" : "Show a possibly stalled workflow")
+                           : (zh ? "定位有报错的工作流" : "Show a workflow with errors")
+        return Button { onIssue(status) } label: {
+            HStack(spacing: 5) {
+                Image(systemName: stalled ? "clock" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                Text(summary.issueLabel(status, zh: zh))
+                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+            }
+            .font(.system(size: 13, weight: .medium).monospacedDigit())
+            .foregroundStyle(LFGN.warning)
+            .padding(.horizontal, 8).frame(height: 24)
+            .background(LFGN.warning.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
+        }.buttonStyle(.plain).fixedSize().help(hint).accessibilityHint(hint)
+    }
+
+    var body: some View {
+        let heading = HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(zh ? "Snakemake 任务" : "Snakemake Workflows")
+                .font(.system(size: 18, design: .serif)).foregroundStyle(LFGN.ink)
+            Text(summary.activeLabel(zh))
+                .font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.label)
+        }.fixedSize()
+        let issues = HStack(spacing: 8) {
+            if summary.errors > 0 { issueButton("error") }
+            if summary.stalled > 0 { issueButton("stalled") }
+        }
+        let link = Group {
+            if let viewAll {
+                Button(action: viewAll) {
+                    HStack(spacing: 3) {
+                        Text(zh ? "查看全部" : "View all")
+                        Image(systemName: "chevron.right").font(.system(size: 11))
+                    }.font(.system(size: 13, weight: .medium)).foregroundStyle(LFGN.series)
+                }.buttonStyle(.plain).fixedSize()
+            }
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { heading; issues; Spacer(minLength: 0); link }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack { heading; Spacer(minLength: 4); link }
+                issues
+            }
+        }
+    }
+}
+
+private func workflowStatusBadge(_ status: String, zh: Bool) -> (String, Color) {
+    switch status {
+    case "error": return (zh ? "运行中，有报错" : "Running with errors", LFGN.warning)
+    case "stalled": return (zh ? "疑似停滞" : "Possibly stalled", LFGN.warning)
+    case "completed": return (zh ? "已完成" : "Completed", LFGN.online)
+    case "failed": return (zh ? "失败" : "Failed", LFGN.danger)
+    case "running": return (zh ? "运行中" : "Running", LFGN.controlLine)
+    default: return (zh ? "结果未知" : "Unknown", LFGN.controlLine)
+    }
+}
+
+struct WorkflowStatus: View {
+    let status: String
+    let zh: Bool
+    var compact = false
+
+    var body: some View {
+        let (label, color) = workflowStatusBadge(status, zh: zh)
+        if status == "error" || status == "stalled" {
+            HStack(spacing: 5) {
+                Image(systemName: status == "error" ? "exclamationmark.triangle.fill" : "clock")
+                    .font(.system(size: 11))
+                if !compact { Text(label).font(.system(size: 12, weight: .medium)) }
+            }.foregroundStyle(color).fixedSize().help(label)
+                .accessibilityElement(children: .ignore).accessibilityLabel(label)
+        } else {
+            StatusIndicator(text: label, color: color, prominent: status == "failed").fixedSize()
+        }
+    }
+}
 
 struct SectionHeaderRow<Accessory: View>: View {
     let title: String

@@ -132,9 +132,15 @@ for pid in $(ps -ww -u "$ME" -o pid=,args= | awk '$2 ~ /(^|\/)snakemake$/ || ($2
   echo "SM_HEADER|$pid|$cwd|$log_file|$log_mtime"
   if [ -n "$log_file" ] && [ -r "$log_file" ]; then
     echo "---SM_LOG_START---"
-    head -n 80 "$log_file" 2>/dev/null
+    head -n 80 "$log_file" 2>/dev/null | cut -c 1-240
+    echo
     echo "---SM_LOG_MID---"
-    tail -n 100 "$log_file" 2>/dev/null
+    # Keep recent job transitions even when a single traceback or list of
+    # inputs fills hundreds of lines. Bound both the read and the SSH payload.
+    tail -c 524288 -- "$log_file" 2>/dev/null | awk '
+      /^[[:space:]]*((local)?rule |jobid:|Finished job|Error in rule |Trying to restart job|Restarting job|[0-9]+ of [0-9]+ steps|Nothing to be done|Exiting because a job execution failed|At least one job did not complete successfully|WorkflowError|MissingInputException|CalledProcessError)/ {
+        print substr($0,1,240)
+      }' | tail -n 1600
     echo "---SM_LOG_END---"
   fi
 done
@@ -179,85 +185,121 @@ def _short_cmd(args: str) -> str:
 
 
 def parse_snakemake_log(log_text: str) -> dict[str, Any]:
-    """Extract step progress (including Job stats at step 0), latest rule, and tail errors."""
-    finished: int | None = None
-    total: int | None = None
-    percent: float | None = None
-    stats_total: int | None = None
-    latest_rule: str | None = None
-    has_error = False
-
-    step_re = re.compile(r"(\d+)\s+of\s+(\d+)\s+steps\s*\((\d+(?:\.\d+)?)%\)\s+done")
-    rule_re = re.compile(r"^\s*(?:localrule|rule)\s+([A-Za-z0-9_.-]+)\s*:")
-    stats_total_re = re.compile(r"^\s*total\s+(\d+)\s*$")
-    err_re = re.compile(
-        r"(Error in rule|Exiting because a job execution failed|WorkflowError|MissingInputException|CalledProcessError)",
-        re.IGNORECASE,
-    )
-
-    active = {}
-    pending = None
-    terminal = None
-    error_summary = None
+    """Resolve visible jobs by ID. A rule may have live and failed jobs at once."""
+    finished = total = percent = stats_total = latest_rule = None
+    terminal = generic_error = process_error = None
+    active: dict[int, str] = {}
+    failed: dict[int, str] = {}
+    unassigned: set[str] = set()
+    pending: str | None = None
+    failing = False
     in_job_stats = False
-    has_mid_marker = "---SM_LOG_MID---" in log_text
-    in_tail = not has_mid_marker
+    in_tail = "---SM_LOG_MID---" not in log_text
 
-    for line in log_text.splitlines():
-        if line.strip() == "---SM_LOG_MID---":
-            active.clear()
-            pending = None
+    def close_block():
+        # A truncated error block cannot identify which of several same-name
+        # jobs failed. Omit uncertain IDs instead of guessing a count.
+        nonlocal pending
+        if pending and failing:
+            unassigned.add(pending)
+            for ident in [i for i, name in active.items() if name == pending]:
+                del active[ident]
+        pending = None
+
+    for raw in log_text.splitlines():
+        line = raw.strip()
+        if line == "---SM_LOG_MID---":
+            # The header supplies job statistics only. It can overlap the tail
+            # or precede a gap, so never carry open jobs across this boundary.
             in_tail = True
             in_job_stats = False
             continue
-        if line.strip().startswith("Job stats:"):
+        if line.startswith("Job stats:"):
             in_job_stats = True
             continue
         if in_job_stats:
-            m_tot = stats_total_re.match(line)
-            if m_tot:
-                stats_total = int(m_tot.group(1))
+            if match := re.fullmatch(r"total\s+(\d+)", line):
+                stats_total = int(match[1])
                 in_job_stats = False
                 continue
-            if not line.strip():
+            if not line:
                 in_job_stats = False
-        m_step = step_re.search(line)
-        if m_step:
-            finished = int(m_step.group(1))
-            total = int(m_step.group(2))
-            percent = float(m_step.group(3))
-        m_rule = rule_re.match(line)
-        if m_rule:
-            latest_rule = pending = m_rule.group(1)
-        job = re.match(r"^\s*jobid:\s*(\d+)", line)
-        if pending and job:
-            active[job[1]] = pending
+        rule = re.match(r"(localrule|rule|Error in rule)\s+([A-Za-z0-9_.-]+)\s*:", line, re.I)
+        if rule and rule[1].lower() != "error in rule":
+            latest_rule = rule[2]
+        step = re.match(r"(\d+)\s+of\s+(\d+)\s+steps\s*\((\d+(?:\.\d+)?)%\)\s+done", line)
+        if step:
+            finished, total, percent = int(step[1]), int(step[2]), float(step[3])
+        if not in_tail:
+            continue
+        if rule:
+            close_block()
+            failing = rule[1].lower() == "error in rule"
+            pending = rule[2]
+            if failing:
+                # Snakemake commonly prints CalledProcessError just before the
+                # named failure. Treat these as one failure, including on retry.
+                process_error = None
+        elif pending and (job := re.match(r"jobid:\s*(\d+)\b", line, re.I)):
+            ident = int(job[1])
+            active.pop(ident, None)
+            failed.pop(ident, None)
+            if failing:
+                failed[ident] = pending
+            else:
+                active[ident] = pending
             pending = None
-        done = re.search(r"Finished job(?:id:)?\s+(\d+)", line, re.I)
-        if done:
-            active.pop(done[1], None)
-        if in_tail and re.search(r"Exiting because a job execution failed|^WorkflowError|^MissingInputException|At least one job did not complete successfully", line):
+        elif done := re.match(r"Finished job(?:id)?\s*:?\s*(\d+)\b", line, re.I):
+            close_block()
+            active.pop(int(done[1]), None)
+            failed.pop(int(done[1]), None)
+        elif retry := re.match(r"(?:Trying to restart|Restarting) job\s+(\d+)\b", line, re.I):
+            close_block()
+            # A retry request alone does not prove that the new attempt started.
+            active.pop(int(retry[1]), None)
+        elif line.startswith(("Exiting because a job execution failed", "WorkflowError",
+                              "MissingInputException", "At least one job did not complete successfully")):
             terminal = "failed"
-        if in_tail and (line.startswith("Nothing to be done") or (m_step and finished == total and total)):
+            generic_error = generic_error or line[:180]
+        elif line.startswith("Nothing to be done") or (step and finished == total and total):
             terminal = "completed"
-        if in_tail and err_re.search(line):
-            has_error = True
-            error_summary = line.strip()[:180]
+        elif line.startswith("CalledProcessError"):
+            process_error = line[:180]
+    close_block()
 
-    if total is None and stats_total is not None and stats_total > 0:
-        finished = 0
-        total = stats_total
-        percent = 0.0
+    if total is None and stats_total:
+        finished, total, percent = 0, stats_total, 0.0
+    if terminal:
+        active.clear()
+    if terminal == "completed":
+        failed.clear()
+        unassigned.clear()
+        generic_error = process_error = None
 
+    def group(jobs):
+        names: dict[str, list[int]] = {}
+        for ident, name in sorted(jobs.items()):
+            names.setdefault(name, []).append(ident)
+        return names
+
+    failed_jobs = group(failed)
+    for name in unassigned:
+        failed_jobs[name] = []
+    running_jobs = group(active)
+    summary = generic_error or process_error
+    if failed_jobs:
+        summary = ("Error in rule " + ", ".join(sorted(failed_jobs)) + ":")[:180]
     return {
         "finished_steps": finished,
         "total_steps": total,
         "progress_pct": percent,
         "latest_rule": latest_rule,
-        "has_error": has_error,
-        "rules": sorted(set(active.values())),
+        "has_error": bool(summary),
+        "rules": sorted(running_jobs),
+        "running_jobs": running_jobs,
+        "failed_jobs": failed_jobs,
         "terminal": terminal,
-        "error_summary": error_summary,
+        "error_summary": summary,
     }
 
 
@@ -485,13 +527,7 @@ def parse_probe_output(
                     while i < len(sm_lines) and sm_lines[i] != "---SM_LOG_END---":
                         log_buf.append(sm_lines[i])
                         i += 1
-                parsed_log = parse_snakemake_log("\n".join(log_buf)) if log_buf else {
-                    "finished_steps": None,
-                    "total_steps": None,
-                    "progress_pct": None,
-                    "latest_rule": None,
-                    "has_error": False,
-                }
+                parsed_log = parse_snakemake_log("\n".join(log_buf))
                 sm_meta[sm_pid] = {
                     "pid": sm_pid,
                     "cwd": cwd,
@@ -572,10 +608,10 @@ def parse_probe_output(
                 {
                     "pid": m["pid"],
                     "cores": round(m["cores"], 2),
-                    "rss_gb": round(m["rss_gb"], 2),
+                    "rss_gb": m["rss_gb"],
                     "etimes": m["etimes"],
                     "short_cmd": m["short_cmd"],
-                    "args": m["args"][:2000],
+                    "args": m["args"],
                 }
                 for m in members
                 if m["pid"] != root_pid and (m["cores"] >= 0.02 or m["rss_gb"] >= 0.05)
@@ -589,13 +625,15 @@ def parse_probe_output(
                 "pid": root_pid,
                 "start": curr_ticks.get(root_pid, (0, 0, ""))[2],
                 "rules": meta_info.get("rules", []),
+                "running_jobs": meta_info.get("running_jobs", {}),
+                "failed_jobs": meta_info.get("failed_jobs", {}),
                 "terminal": meta_info.get("terminal"),
                 "error_summary": meta_info.get("error_summary"),
                 "name": _derive_workflow_name(cwd, args),
                 "cwd": cwd,
                 "status": status,
                 "cores": round(wf_cores, 2),
-                "rss_gb": round(wf_rss_gb, 2),
+                "rss_gb": wf_rss_gb,
                 "elapsed_s": elapsed_s,
                 "proc_count": len(members),
                 "finished_steps": meta_info.get("finished_steps"),
@@ -614,10 +652,10 @@ def parse_probe_output(
             {
                 "pid": p["pid"],
                 "cores": round(p["cores"], 2),
-                "rss_gb": round(p["rss_gb"], 2),
+                "rss_gb": p["rss_gb"],
                 "etimes": p["etimes"],
                 "short_cmd": p["short_cmd"],
-                "args": p["args"][:2000],
+                "args": p["args"],
             }
             for p in other_my_procs
         ],
@@ -1037,6 +1075,7 @@ class LabMonitorService:
                     "finished_steps": 6,
                     "total_steps": 9,
                     "progress_pct": 66.7,
+                    "rules": ["diamond_bidirectional_blast"],
                     "latest_rule": "diamond_bidirectional_blast",
                     "log_file": "2026-12-18T005112.snakemake.log",
                     "log_age_s": 42,
@@ -1091,8 +1130,8 @@ class LabMonitorService:
             steps = wf["finished_steps"]
             changed = old.get("finished_steps") is not None and steps is not None and steps > old["finished_steps"]
             wf["progress_at"] = now if changed else old.get("progress_at")
-            record = {k: v for k, v in wf.items() if k not in ("children", "rules")}
-            for key in ("log_file", "terminal", "error_summary", "finished_steps", "total_steps"):
+            record = {k: v for k, v in wf.items() if k not in ("children", "rules", "running_jobs", "failed_jobs")}
+            for key in ("log_file", "terminal", "finished_steps", "total_steps"):
                 if record.get(key) in (None, ""):
                     record[key] = old.get(key)
             record["log_file"] = record.get("log_file") or ""
@@ -1106,7 +1145,12 @@ class LabMonitorService:
                 continue
             tail = parse_snakemake_log(final.get(pid, ""))
             result = tail["terminal"] or old.get("terminal") or "unknown"
-            row = dict(old, ended=now, status=result, error_summary=tail["error_summary"] or old.get("error_summary"))
+            # A final tail can contain only the generic exit message. Keep
+            # the more specific rule failure when the job has actually failed.
+            summary = tail["error_summary"] or old.get("error_summary")
+            if result == "failed" and not tail["failed_jobs"] and (old.get("error_summary") or "").startswith("Error in rule "):
+                summary = old["error_summary"]
+            row = dict(old, ended=now, status=result, error_summary=None if result == "completed" else summary)
             if tail["total_steps"] and "steps" in final.get(pid, ""):
                 row.update({k: tail[k] for k in ("finished_steps", "total_steps", "progress_pct")})
             finished.append(row)

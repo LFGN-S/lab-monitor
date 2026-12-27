@@ -199,9 +199,8 @@ final class MonitorStore {
         if isStale { return .stale }
         return state?.ok == true ? .online : .offline
     }
-    var activeWorkflowCount: Int { snapshot?.workflows?.count ?? 0 }
+    var workflowSummary: WorkflowSummary { WorkflowSummary(snapshot?.workflows ?? []) }
     var diskAlertActive: Bool { snapshot?.disk.alert == true }
-    var hasWorkflowError: Bool { snapshot?.workflows?.contains(where: { $0.status == "error" }) == true }
 
     func start() {
         guard !loadFailed else { isConnecting = false; onStateUpdated?(nil); return }
@@ -234,7 +233,7 @@ final class MonitorStore {
     func save(_ next: Preferences) -> Bool {
         guard !loadFailed else { return false }
         let restart = preferences.active != next.active || preferences.monitoring != next.monitoring
-        if preferences.selected != next.selected && next.selected != nil && activeWorkflowCount > 0 {
+        if preferences.selected != next.selected && next.selected != nil && workflowSummary.total > 0 {
             let alert = NSAlert()
             alert.messageText = zh ? "仅监控当前选中的服务器" : "Only the selected server is monitored"
             alert.informativeText = zh ? "切换后原服务器暂停采样和通知，远程任务继续运行。" : "Sampling and alerts pause on the current server. Remote jobs keep running."
