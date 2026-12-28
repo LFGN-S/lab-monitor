@@ -10,24 +10,101 @@ struct StartWorker: Encodable {
     var operation: ArchiveOperation?
 }
 
+// Only these codes can reach disk. Raw stderr, paths, profile identifiers,
+// exception messages and process arguments never enter the writer.
+struct WorkerDiagnostics {
+    enum Code: String {
+        case timeout, dns, refused, network, auth, key, keyPermissions, changed, unknownHost, identity, configuration
+        case sampleFailed, recovered, database, scanFailed, scanTimeout, historyFailed
+        case invalidMessage, workerFault, unexpectedExit, launchFailed
+    }
+    private static let queue = DispatchQueue(label: "monitor.diagnostics", qos: .utility)
+    private let directory: URL
+    private var failed = false
+    private var lastDay = -1
+
+    init(folder: URL) { directory = folder.appendingPathComponent("Diagnostics", isDirectory: true) }
+
+    static func flush() { queue.sync {} }
+
+    mutating func observe(_ msg: WorkerMessage) {
+        var code = msg.diagnostic.flatMap(Code.init)
+        if msg.sampled == true, let state = msg.state {
+            if !state.ok {
+                code = state.errorKind.flatMap(Code.init) ?? .sampleFailed
+            } else if failed {
+                code = .recovered
+            }
+            failed = !state.ok
+        } else if code == nil {
+            if msg.fatal != nil { code = .workerFault }
+            else if msg.scanned == true && msg.state?.diskError != nil { code = .scanFailed }
+            else if msg.historyError != nil { code = .historyFailed }
+        }
+        record(code)
+    }
+
+    mutating func record(_ code: Code?, now: Date = Date()) {
+        let day = Int(now.timeIntervalSince1970 / 86400)
+        let rotate = day != lastDay
+        guard rotate || code != nil else { return }
+        lastDay = day
+        Self.queue.async { [directory] in
+            try? Self.write(code, to: directory, now: now, rotate: rotate)
+        }
+    }
+
+    // Seven UTC days, at most 256 KiB each. Logging failures never interrupt a sample.
+    static func write(_ code: Code?, to directory: URL, now: Date, rotate: Bool) throws {
+        let fm = FileManager.default
+        let stamp = now.ISO8601Format()
+        let today = stamp.prefix(10)
+        if (try? directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { return }
+        if rotate {
+            let first = now.addingTimeInterval(-6 * 86400).ISO8601Format().prefix(10)
+            for url in (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] {
+                let name = url.lastPathComponent
+                guard name.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}\.log$"#, options: .regularExpression) != nil else { continue }
+                if name.prefix(10) < first { unlink(url.path) }
+            }
+        }
+        guard let code else { return }
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let url = directory.appendingPathComponent("\(today).log")
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        guard fd >= 0 else { return }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        let line = Data("\(stamp) \(code.rawValue)\n".utf8)
+        if try file.seekToEnd() + UInt64(line.count) > 256 * 1024 { try file.truncate(atOffset: 0) }
+        try file.write(contentsOf: line)
+    }
+}
+
 @MainActor
 final class Worker {
     enum Event { case message(WorkerMessage), decodeError, eof(Int32) }
     private static var running: [ObjectIdentifier: Worker] = [:]
     private var profileID: UUID?
     private var closing = false
+    private var diagnostics: WorkerDiagnostics?
     let process = Process()
     private let input = Pipe()
     private let output = Pipe()
 
     func launch(_ start: StartWorker, in folder: URL, receive: @escaping @MainActor (Event) -> Void) throws {
         profileID = start.profile?.id
+        if start.mode != "demo" {
+            diagnostics = WorkerDiagnostics(folder: folder)
+            diagnostics?.record(nil)
+        }
         process.executableURL = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("monitor-service")
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         process.currentDirectoryURL = folder
-        try process.run()
+        do { try process.run() }
+        catch { diagnostics?.record(.launchFailed); throw error }
         Self.running[ObjectIdentifier(self)] = self
         let reader = output.fileHandleForReading
         DispatchQueue.global(qos: .utility).async { [self, process] in
@@ -42,11 +119,25 @@ final class Worker {
                     do { event = .message(try decoder.decode(WorkerMessage.self, from: pending.prefix(upTo: end))) }
                     catch { event = .decodeError }
                     pending.removeSubrange(...end)
-                    DispatchQueue.main.async { if !self.closing { receive(event) } }
+                    DispatchQueue.main.async {
+                        guard !self.closing else { return }
+                        switch event {
+                        case .message(let msg): self.diagnostics?.observe(msg)
+                        case .decodeError: self.diagnostics?.record(.invalidMessage)
+                        case .eof: break
+                        }
+                        receive(event)
+                    }
                 }
             }
-            if !pending.isEmpty { DispatchQueue.main.async { if !self.closing { receive(.decodeError) } } }
-            DispatchQueue.main.async { self.close() }
+            let truncated = !pending.isEmpty
+            DispatchQueue.main.async {
+                if !self.closing {
+                    if truncated { self.diagnostics?.record(.invalidMessage); receive(.decodeError) }
+                    if start.mode == "run" { self.diagnostics?.record(.unexpectedExit) }
+                }
+                self.close()
+            }
             process.waitUntilExit()
             DispatchQueue.main.async {
                 Self.running[ObjectIdentifier(self)] = nil
@@ -367,7 +458,12 @@ final class MonitorStore {
     }
 
     private func accept(_ msg: WorkerMessage) {
-        if let failure = msg.fatal { connectionError = failure; isConnecting = false; onStateUpdated?(nil) }
+        if let failure = msg.fatal {
+            connectionError = failure
+            isConnecting = false
+            onStateUpdated?(nil)
+            worker?.close()
+        }
         if let data = msg.state {
             state = data
             now = Date()

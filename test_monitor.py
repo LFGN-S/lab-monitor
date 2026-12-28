@@ -18,6 +18,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 import server
+import history
 
 
 SAMPLE_PROBE_T1 = """===META===
@@ -318,6 +319,75 @@ Finished jobid: 13 (Rule: compute)
                 stale = svc.poll_once()
                 self.assertTrue(stale["stale"])
                 self.assertEqual(stale["snapshot"], snap)
+
+    def test_elapsed_clock_validation_and_missing_times(self):
+        raw = SAMPLE_PROBE_T1.replace("7200 S  snakemake", "4294967295 S  snakemake")
+        def parse(text):
+            return server.parse_probe_output(text, "demo", {}, None)[0]
+        recovered = parse(raw.replace("1000 500\n", "1000 500 35999800\n"))
+        self.assertEqual(recovered["workflows"][0]["elapsed_s"], 2)
+        self.assertIsNone(parse(raw)["workflows"][0]["elapsed_s"])
+        self.assertEqual(server.process_age(0, "", 100, 90, 1000), 0)
+        self.assertIsNone(server.process_age(91, "", 100, 90, 1000))
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = server.LabMonitorService("example","demo","/home","/home/demo",60,Path(tmp)/"app.db")
+            snap = parse(raw)
+            svc._record(snap)
+            snap["timestamp"] += 60
+            svc._record(snap)
+            self.assertEqual(svc.store.workflows()["total"], 0)
+            snap["timestamp"] += 60
+            snap["workflows"] = []
+            svc._record(snap, "===FINAL===\nFINAL|1000\n40 of 40 steps (100%) done\n===END===\n")
+            row = svc.store.workflows()["rows"][0]
+            self.assertIsNone(row["started"])
+            self.assertEqual((row["status"], row["finished_steps"]), ("completed", 40))
+            out = Path(tmp)/"tasks.csv"
+            svc.store.export(out, "workflows", 0, snap["timestamp"]+1)
+            with out.open() as file:
+                self.assertEqual(next(csv.DictReader(file))["started_utc"], "")
+
+    def test_independent_memory_migration_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp)/"test.db"
+            now = int(time.time()) - 120
+            store = server.HistoryStore(db)
+            with sqlite3.connect(db) as conn:
+                conn.execute("ALTER TABLE samples RENAME COLUMN mem_used_gb TO mem_others_gb")
+                conn.execute("INSERT INTO samples VALUES (?,8,1,2,512,45.5,-3.5,100,1,60,1)", (now,))
+                conn.execute("INSERT INTO workflow_results VALUES (?,1,-100,'demo','completed',7,7,1,1,NULL)", (now,))
+            conn.close()
+            with patch.object(history, "migrate_results", side_effect=sqlite3.OperationalError), self.assertRaises(sqlite3.Error):
+                server.HistoryStore(db)
+            with sqlite3.connect(db) as conn:
+                self.assertEqual(conn.execute("SELECT mem_others_gb FROM samples").fetchone(), (-3.5,))
+            conn.close()
+            for _ in range(2):
+                store = server.HistoryStore(db)
+                self.assertEqual(store.sparkline()[0]["mem_used_gb"], 42)
+                self.assertIsNone(store.workflows()["rows"][0]["started"])
+            snap = server.parse_probe_output(SAMPLE_PROBE_T1, "demo", {}, None)[0]
+            snap["timestamp"] = now + 60
+            snap["memory"].update(mine_gb=340, used_gb=125)
+            store.insert(snap)
+            self.assertEqual(store.trends(6, 60)["stats"]["mem_used_gb"], [42, 83.5, 125])
+            out = Path(tmp)/"readings.csv"
+            store.export(out, "resources", now, now+120)
+            with out.open() as file:
+                rows = list(csv.DictReader(file))
+            self.assertNotIn("mem_others_gib", rows[0])
+            self.assertEqual([(float(r["mem_mine_gib"]), float(r["mem_used_gib"])) for r in rows],
+                             [(45.5, 42), (340, 125)])
+
+    def test_database_error_and_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = server.LabMonitorService("example","demo","/home","/home/demo",60,Path(tmp)/"app.db")
+            with patch.object(svc, "_run_ssh", return_value=subprocess.CompletedProcess([],0,SAMPLE_PROBE_T1+"===END===\n")):
+                with patch.object(svc.store, "insert", side_effect=sqlite3.OperationalError("unavailable")):
+                    self.assertEqual(svc.poll_once()["errorKind"], "database")
+                recovered = svc.poll_once()
+                self.assertTrue(recovered["ok"])
+                self.assertIsNone(recovered["errorKind"])
 
     def test_sqlite_history_and_scan(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -684,6 +754,8 @@ server.main()"""
                 self.assertEqual(s.export(output,"resources",old,old+3600), info["bins"])
                 with output.open() as f:
                     bins=list(csv.DictReader(f))
+                self.assertIn("mem_used_gib_mean", bins[0])
+                self.assertNotIn("mem_others_gib_mean", bins[0])
                 self.assertEqual(sum(int(row["samples"]) for row in bins),23)
                 self.assertEqual(max(float(row["gpu_1_util_pct_max"] or 0) for row in bins),99)
                 s.purge(old+3600)

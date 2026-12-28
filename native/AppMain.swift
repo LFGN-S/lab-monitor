@@ -16,7 +16,7 @@ struct MainContentView: View {
         } detail: {
             GeometryReader { geo in
                 let zoom = min(CGFloat(100 + store.zoomStep * 10) / 100, max(1, geo.size.width / 480))
-                let width = geo.size.width / zoom
+                let width = max(0, geo.size.width / zoom)
                 Group {
                     if store.profile == nil && !store.isConnecting {
                         let empty = store.preferences.profiles.isEmpty
@@ -33,7 +33,7 @@ struct MainContentView: View {
                         detailView(width: max(0, width - 40)).id(store.session)
                     }
                 }
-                    .frame(width: width, height: geo.size.height / zoom)
+                    .frame(width: width, height: max(0, geo.size.height / zoom))
                     .scaleEffect(zoom, anchor: .topLeading)
             }
             .background(LFGN.paper)
@@ -220,6 +220,7 @@ struct MainContentView: View {
 final class MenuReadingsView: NSView {
     override var isFlipped: Bool { true }
     private var y: CGFloat = 4
+    private var separators: [CGFloat] = []
     private let inset: CGFloat = 14
     private var right: CGFloat { bounds.width - inset }
 
@@ -231,7 +232,7 @@ final class MenuReadingsView: NSView {
         field.textColor = color
         field.alignment = trailing ? .right : .left
         field.lineBreakMode = .byTruncatingTail
-        field.frame = NSRect(x: x, y: y + 4, width: end - x, height: 19)
+        field.frame = NSRect(x: x, y: y + 4, width: max(0, end - x), height: 19)
         addSubview(field)
     }
 
@@ -251,18 +252,27 @@ final class MenuReadingsView: NSView {
     }
 
     private func separator() {
-        let line = NSBox(frame: NSRect(x: inset, y: y + 4, width: right - inset, height: 1))
-        line.boxType = .separator
-        addSubview(line)
+        separators.append(y + 4)
         y += 11
     }
 
+    // Draw thin rules without giving a full NSBox a one-point layout.
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        NSColor.separatorColor.setFill()
+        for top in separators {
+            NSRect(x: inset, y: top, width: max(0, right - inset), height: 1).fill()
+        }
+    }
+
     init(_ snap: Snapshot, zh: Bool, demo: Bool, profile: String?, stale: Bool) {
-        super.init(frame: NSRect(x: 0, y: 0, width: 304, height: 1))
-        let host = (demo ? "Demo · " : "") + (profile ?? snap.hostname)
-        let split: CGFloat = stale ? 138 : 192
-        label(host, from: inset, to: split, weight: .semibold)
+        super.init(frame: NSRect(x: 0, y: 0, width: 304, height: 200))
+        let host = demo ? "Demo · \(snap.hostname)" : (profile ?? snap.hostname)
         let timestamp = stale ? (zh ? "过期 · " : "Stale · ") + Fmt.stamp(snap.timestamp) : Fmt.clock(snap.timestamp)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        let stampWidth = ceil((timestamp as NSString).size(withAttributes: [.font: font]).width)
+        let split = max(inset + 64, min(204, right - stampWidth - 6))
+        label(host, from: inset, to: split - 4, weight: .semibold)
         label(timestamp, from: split, to: right, trailing: true,
               color: stale ? .systemRed : .secondaryLabelColor, size: 12)
         y += 24
@@ -312,14 +322,21 @@ final class MenuReadingsView: NSView {
 // MARK: - AppKit Delegate & Service Lifecycle
 
 @MainActor
-final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
+final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     let demoMode = CommandLine.arguments.contains("--demo")
     lazy var store = MonitorStore(demoMode: demoMode)
     var settingsWindow: NSWindow?
     private var lastNotice: [String: Date] = [:]
+    private var completions: CompletionBatch?
+    private var completionTimer: Task<Void, Never>?
     private lazy var window = makeWindow()
     private var menuOnly = false
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let statusMenu = NSMenu()
+    private let readings = NSMenuItem()
+    private let openItem = NSMenuItem(title: "Open Dashboard", action: #selector(openDashboardAction), keyEquivalent: "")
+    private let quitItem = NSMenuItem(title: "Quit Lab Monitor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    private var menuDirty = true
 
     func showWindow() {
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
@@ -427,9 +444,17 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func setupStatusBar() {
         statusItem.button?.image = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "Lab Monitor")
         statusItem.button?.imagePosition = .imageOnly
-        statusItem.isVisible = false
+        statusItem.isVisible = menuOnly || store.preferences.menu
+        statusMenu.addItem(readings)
+        statusMenu.addItem(.separator())
+        openItem.target = self
+        statusMenu.addItem(openItem)
+        statusMenu.addItem(.separator())
+        statusMenu.addItem(quitItem)
+        statusMenu.delegate = self
+        statusItem.menu = statusMenu
         store.onStateUpdated = { [weak self] state in
-            self?.updateStatusMenu(state)
+            self?.updateStatusTip(state)
         }
     }
 
@@ -450,7 +475,8 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
         if let screen = NSScreen.main {
             let size = screen.visibleFrame.size
-            win.setContentSize(NSSize(width: min(1180, size.width - 80), height: min(780, size.height - 100)))
+            win.setContentSize(NSSize(width: max(win.minSize.width, min(1180, size.width - 80)),
+                                      height: max(win.minSize.height, min(780, size.height - 100))))
         }
         win.center()
         win.setFrameAutosaveName(demoMode ? "NativeDemo" : "NativeDashboard")
@@ -465,23 +491,20 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     @objc func selectUsers() { store.selectedSection = .users }
     @objc func selectStorage() { store.selectedSection = .storage }
 
-    private func updateStatusMenu(_ state: MonitorState?) {
+    private func updateStatusTip(_ state: MonitorState?) {
+        menuDirty = true
         let zh = store.zh
-        let menu = NSMenu()
-        let summaryItem = NSMenuItem()
-
+        let message: String
         if let snap = store.snapshot {
             let stale = store.liveStatus != .online
             let demo = store.state?.demo == true
             let est = snap.cpu.estimated == true ? "~" : ""
             let cpuStr = est + String(format: "%.1f%%", snap.cpu.effectiveBusyPct)
             let low = snap.disk.alert
-            statusItem.button?.toolTip = stale
+            message = stale
                 ? (zh ? "数据过期 · " : "Stale · ") + Fmt.stamp(snap.timestamp)
                 : (demo ? "Demo · " : "") + "CPU " + cpuStr + (low ? (zh ? " · 磁盘空间不足" : " · Low disk space") : "")
-            summaryItem.view = MenuReadingsView(snap, zh: zh, demo: demo, profile: store.profile?.title, stale: stale)
         } else {
-            let message: String
             switch store.liveStatus {
             case .unconfigured:
                 message = store.preferences.profiles.isEmpty ? (zh ? "未配置服务器" : "No server configured") : (zh ? "未选择服务器" : "No server selected")
@@ -492,28 +515,25 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 else if state?.retry != nil { message = zh ? "连接中断，等待重试" : "Disconnected · Retry pending" }
                 else { message = zh ? "连接中断" : "Disconnected" }
             }
-            statusItem.button?.toolTip = message
-            let field = NSTextField(labelWithString: "  " + message)
+        }
+        if statusItem.button?.toolTip != message { statusItem.button?.toolTip = message }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === statusMenu, menuDirty else { return }
+        menuDirty = false
+        let zh = store.zh
+        openItem.title = zh ? "打开监测面板" : "Open Dashboard"
+        quitItem.title = zh ? "退出 Lab Monitor" : "Quit Lab Monitor"
+        if let snap = store.snapshot {
+            readings.view = MenuReadingsView(snap, zh: zh, demo: store.state?.demo == true,
+                                            profile: store.profile?.title, stale: store.liveStatus != .online)
+        } else {
+            let field = NSTextField(labelWithString: "  " + (statusItem.button?.toolTip ?? "—"))
             field.textColor = store.liveStatus == .offline || store.liveStatus == .stale ? .systemRed : .secondaryLabelColor
             field.frame = NSRect(x: 0, y: 0, width: 238, height: 24)
-            summaryItem.view = field
+            readings.view = field
         }
-
-        menu.addItem(summaryItem)
-        menu.addItem(.separator())
-        let openItem = menu.addItem(
-            withTitle: zh ? "打开监测面板" : "Open Dashboard",
-            action: #selector(openDashboardAction),
-            keyEquivalent: ""
-        )
-        openItem.target = self
-        menu.addItem(.separator())
-        menu.addItem(
-            withTitle: zh ? "退出 Lab Monitor" : "Quit Lab Monitor",
-            action: #selector(NSApplication.terminate(_:)),
-            keyEquivalent: "q"
-        )
-        statusItem.menu = menu
     }
 
     @objc private func settingsAction() { settings(servers: false) }
@@ -569,13 +589,16 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private func applyPreferences() {
         let prefs = store.preferences
+        if completions?.profileID != store.profile?.id || !prefs.notify || !prefs.events.contains("completed") {
+            flushCompletions()
+        }
         NSApp.appearance = prefs.appearance == "system" ? nil :
             NSAppearance(named: prefs.appearance == "dark" ? .darkAqua : .aqua)
         setupMainMenu()
         settingsWindow?.title = store.zh ? "设置" : "Settings"
         // Keep a way to open the dashboard until the user brings it forward.
-        statusItem.isVisible = menuOnly || prefs.menu
-        updateStatusMenu(store.state)
+        if statusItem.isVisible != (menuOnly || prefs.menu) { statusItem.isVisible = menuOnly || prefs.menu }
+        updateStatusTip(store.state)
         if prefs.notify && !demoMode {
             let center = UNUserNotificationCenter.current()
             center.delegate = self
@@ -592,11 +615,37 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         lastNotice = lastNotice.filter { now.timeIntervalSince($0.value) < Double(prefs.cooldown) }
         guard lastNotice[id] == nil else { return }
         lastNotice[id] = now
-        let content = UNMutableNotificationContent()
-        content.title = "Lab Monitor · \(profile.title)"
         let detail = message.detail ?? ""
+        if event == "completed" {
+            if completions?.append(profile: profile.id, now: now) == true { return }
+            flushCompletions()
+            let batch = CompletionBatch(profile: profile, detail: detail, now: now)
+            completions = batch
+            let delay = batch.deadline.timeIntervalSince(now)
+            completionTimer = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                self?.flushCompletions()
+            }
+            return
+        }
         let label = eventTitle(event, store.zh)
-        content.body = detail.isEmpty ? label : "\(label) · \(detail)" + (event == "disk" ? " GiB" : "")
+        postNotice(profile.title, detail.isEmpty ? label : "\(label) · \(detail)" + (event == "disk" ? " GiB" : ""))
+    }
+
+    private func flushCompletions() {
+        completionTimer?.cancel()
+        completionTimer = nil
+        guard let batch = completions else { return }
+        completions = nil
+        if store.preferences.notify && store.preferences.events.contains("completed") {
+            postNotice(batch.title, batch.body(store.zh))
+        }
+    }
+
+    private func postNotice(_ title: String, _ body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "Lab Monitor · \(title)"
+        content.body = body
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 
@@ -625,7 +674,9 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        flushCompletions()
         store.stop()
+        WorkerDiagnostics.flush()
     }
 }
 

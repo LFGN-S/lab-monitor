@@ -393,7 +393,7 @@ struct ProcessListTable: View {
                         .foregroundStyle(LFGN.ink)
                         .frame(width: 72, alignment: .trailing)
 
-                    Text(Fmt.duration(Double(proc.etimes), zh: zh, compact: true))
+                    Text(Fmt.duration(proc.etimes.map(Double.init), zh: zh, compact: true))
                         .font(.system(size: 13).monospacedDigit())
                         .foregroundStyle(LFGN.label)
                         .frame(width: 70, alignment: .trailing)

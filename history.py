@@ -27,7 +27,7 @@ FINE_WINDOW = 8 * 86400
 INDEXES = (HOUR, FINE)
 ARCHIVE_STEPS = {"compact5": 300, "compact15": 900}
 BASE = ("total_cores", "mine_cores", "others_cores", "total_used_cores", "mem_total_gb",
-        "mem_mine_gb", "mem_others_gb", "mem_used_gb", "disk_free_gb", "load_1m")
+        "mem_mine_gb", "mem_used_gb", "disk_free_gb", "load_1m")
 GPU = ("pct", "gib", "capacity", "temp", "watts")
 PLOT = ("mine_cores", "total_used_cores", "mem_mine_gb", "mem_used_gb", "disk_free_gb")
 
@@ -52,7 +52,10 @@ class Block:
 
     @classmethod
     def decode(cls, payload):
-        return cls(*json.loads(zlib.decompress(payload)))
+        block = cls(*json.loads(zlib.decompress(payload)))
+        # Older bins already have independently aggregated host memory.
+        block.metrics.pop("mem_others_gb", None)
+        return block
 
     def absorb(self, other):
         self.end = other.end
@@ -92,13 +95,13 @@ def grouped(records, seconds):
 def raw_records(db, start, end):
     """Stream two ordered indexes without materializing the full date range."""
     samples = db.execute("""SELECT ts,interval_s,total_cores,mine_cores,others_cores,
-        mem_total_gb,mem_mine_gb,mem_others_gb,disk_free_gb,load_1m,disk_valid
+        mem_total_gb,mem_mine_gb,mem_used_gb,disk_free_gb,load_1m,disk_valid
         FROM samples WHERE ts>=? AND ts<? ORDER BY ts""", (start, end))
     devices = iter(db.execute("""SELECT ts,uuid,card,util,mib,total,temp,watts
         FROM devices WHERE ts>=? AND ts<? ORDER BY ts,uuid""", (start, end)))
     device = next(devices, None)
-    for ts, interval, cores, mine, others, mem, rss, other_mem, disk, load, valid in samples:
-        values = (cores, mine, others, round(mine + others, 2), mem, rss, other_mem, round(rss + other_mem, 1),
+    for ts, interval, cores, mine, others, mem, rss, used, disk, load, valid in samples:
+        values = (cores, mine, others, round(mine + others, 2), mem, rss, used,
                   disk if valid else None, load)
         metrics = {k: [v, v, v, 1] for k, v in zip(BASE, values) if v is not None}
         cards = {}
@@ -179,11 +182,15 @@ def workflow_name(value):
     return (Path(name).name if name.startswith("/") else name)[:256]
 
 
+def valid_start(started, ended):
+    return started if started and 0 < started <= ended else None
+
+
 def add_results(db, rows):
     db.executemany("""INSERT OR IGNORE INTO workflow_results
             (ended,pid,started,name,status,finished_steps,total_steps,peak_cores,peak_rss_gb,error_summary)
             VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        ((row["ended"], row.get("pid") or 0, row.get("started") or 0,
+        ((row["ended"], row.get("pid") or 0, valid_start(row.get("started"), row["ended"]) or 0,
           workflow_name(row.get("name")), row.get("status") or "unknown", row.get("finished_steps"),
           row.get("total_steps"), row.get("peak_cores"), row.get("peak_rss_gb"), row.get("error_summary"))
          for row in rows if row.get("ended") is not None))
@@ -294,6 +301,9 @@ class HistoryStore:
             conn = self._connect()
             try:
                 with conn:
+                    # DDL and conversion must commit together, even on a first open
+                    # racing an archive request. The column name is the migration flag.
+                    conn.execute("BEGIN IMMEDIATE")
                     conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS samples (
@@ -303,7 +313,7 @@ class HistoryStore:
                             others_cores REAL NOT NULL,
                             mem_total_gb REAL NOT NULL,
                             mem_mine_gb REAL NOT NULL,
-                            mem_others_gb REAL NOT NULL,
+                            mem_used_gb REAL NOT NULL,
                             disk_free_gb REAL,
                             load_1m REAL NOT NULL
                         )
@@ -311,6 +321,11 @@ class HistoryStore:
                     )
                     conn.execute("DROP INDEX IF EXISTS idx_samples_ts")  # Already indexed by the primary key.
                     cols = {row[1]: row for row in conn.execute("PRAGMA table_info(samples)")}
+                    if "mem_others_gb" in cols:
+                        # Reconstruct the *old* total before retiring the signed residual.
+                        # Clipping negative residuals would change the measured host usage.
+                        conn.execute("ALTER TABLE samples RENAME COLUMN mem_others_gb TO mem_used_gb")
+                        conn.execute("UPDATE samples SET mem_used_gb=round(mem_mine_gb + mem_used_gb,1)")
                     if "interval_s" not in cols:
                         conn.execute("ALTER TABLE samples ADD COLUMN interval_s INTEGER NOT NULL DEFAULT 60")
                     if "disk_valid" not in cols:
@@ -339,6 +354,9 @@ class HistoryStore:
                          PRIMARY KEY(ended,pid,started)) WITHOUT ROWID""")
                     conn.execute("CREATE INDEX IF NOT EXISTS workflow_status ON workflow_results(status,ended)")
                     conn.execute("CREATE INDEX IF NOT EXISTS workflow_errors ON workflow_results(ended) WHERE error_summary IS NOT NULL")
+                    if "mem_others_gb" in cols:
+                        # Zero encodes unknown in this non-null key. Keep both rows on a collision.
+                        conn.execute("UPDATE OR IGNORE workflow_results SET started=0 WHERE started<0 OR started>ended")
                     migrate_results(conn)
                     latest = conn.execute("SELECT MAX(ts) FROM samples").fetchone()[0]
                     self._latest_ts = latest or 0
@@ -380,7 +398,7 @@ class HistoryStore:
                         """
                         INSERT OR REPLACE INTO samples (
                             ts, total_cores, mine_cores, others_cores,
-                            mem_total_gb, mem_mine_gb, mem_others_gb,
+                            mem_total_gb, mem_mine_gb, mem_used_gb,
                             disk_free_gb, load_1m, interval_s, disk_valid
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
@@ -391,7 +409,7 @@ class HistoryStore:
                             snap["cpu"]["others_cores"],
                             snap["memory"]["total_gb"],
                             snap["memory"]["mine_gb"],
-                            round(snap["memory"]["used_gb"] - snap["memory"]["mine_gb"], 1) if "used_gb" in snap["memory"] else snap["memory"]["others_gb"],
+                            snap["memory"]["used_gb"],
                             snap["disk"]["free_gb"],
                             snap["load_avg"][0] if snap["load_avg"] else 0.0,
                             self.interval, int(snap["disk"].get("available", True)),
@@ -443,7 +461,8 @@ class HistoryStore:
             rows = db.execute("SELECT * FROM workflow_results" + where +
                               " ORDER BY ended DESC, pid DESC, started DESC LIMIT ? OFFSET ?",
                               args+(limit, limit*page))
-            return dict(status=status, page=page, limit=limit, total=count, rows=[dict(row) for row in rows])
+            return dict(status=status, page=page, limit=limit, total=count,
+                        rows=[dict(row, started=valid_start(row["started"], row["ended"])) for row in rows])
 
     def trends(self, hours, interval, *, start=None, end=None, pixels=540, cancel=None):
         """Re-read rolling range edges, reuse completed bins and reject stale responses."""
@@ -491,7 +510,7 @@ class HistoryStore:
         # Overview needs three lines for six hours and no GPU/process data.
         end = time.time()
         with closing(read_only(self.db_path)) as db:
-            rows = db.execute("""SELECT ts, interval_s, mine_cores + others_cores, mem_mine_gb + mem_others_gb,
+            rows = db.execute("""SELECT ts, interval_s, mine_cores + others_cores, mem_used_gb,
                                 CASE WHEN disk_valid THEN disk_free_gb END FROM samples
                                 WHERE ts>=? AND ts<? ORDER BY ts""", (end-21600,end))
             pts, last = [], None
@@ -548,7 +567,8 @@ class HistoryStore:
                     for ended,pid,started,name,status,*stats in db.execute("""SELECT ended,pid,started,name,status,
                         finished_steps,total_steps,peak_cores,peak_rss_gb FROM workflow_results
                         WHERE ended>=? AND ended<? ORDER BY ended,pid,started""",(start,end)):
-                        writer.writerow([iso(ended),pid,iso(started) if started else "",csv_text(name),csv_text(status),*stats])
+                        writer.writerow([iso(ended),pid,iso(started) if valid_start(started, ended) else "",
+                                         csv_text(name),csv_text(status),*stats])
                         count += 1
                 else:
                     count = export_resources(db, writer, start, end)

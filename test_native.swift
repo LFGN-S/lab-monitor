@@ -121,6 +121,14 @@ enum NativeChecks {
         precondition(Fmt.rss(0.25) == "256 MiB" && Fmt.rss(1) == "1 GiB")
         precondition(Fmt.rss(0) == "0 MiB" && Fmt.rss(0.0002) == "<1 MiB" && Fmt.rss(nil) == "—")
         precondition(Fmt.cpuUsage(1, zh: false) == "1 core" && Fmt.cpuUsage(2, zh: true) == "2 核")
+        precondition(Fmt.duration(nil, zh: false) == "—" && Fmt.duration(-1, zh: true) == "—")
+        let minute = Date(timeIntervalSince1970: 120)
+        var batch = CompletionBatch(profile: profile, detail: "one", now: minute)
+        precondition(batch.body(false) == "Workflow completed · one")
+        precondition(!batch.append(profile: UUID(), now: minute))
+        precondition(batch.append(profile: profile.id, now: minute.addingTimeInterval(59.9)))
+        precondition(!batch.append(profile: profile.id, now: minute.addingTimeInterval(60)))
+        precondition(batch.body(false) == "2 workflows completed" && batch.body(true) == "2 个工作流已完成")
         let busy = try task(200, "start-b", 16), next = try task(300, "start-c", 2)
         var inspection = WorkflowInspection()
         inspection.toggle(b.id, in: [a.id, b.id])
@@ -155,6 +163,7 @@ enum NativeChecks {
         let attributes = try FileManager.default.attributesOfItem(atPath: config.path)
         precondition(restored == prefs && attributes[.posixPermissions] as? Int == 0o600)
 
+        try checkDiagnostics(in: data)
         let script = #"""
         #!/bin/sh
         read -r request
@@ -269,6 +278,37 @@ enum NativeChecks {
         precondition(store.remove(other.id, deleteHistory: false))
         precondition(FileManager.default.fileExists(atPath: kept.path))
         store.stop()
-        print("Native profile, configuration and worker checks passed.")
+        WorkerDiagnostics.flush()
+        print("Native profile, configuration, worker, diagnostics and completion checks passed.")
+    }
+
+    static func checkDiagnostics(in folder: URL) throws {
+        let fm = FileManager.default
+        let logs = folder.appendingPathComponent("Diagnostics")
+        var reporter = WorkerDiagnostics(folder: folder)
+        for raw in [
+            #"{"sampled":true,"state":{"demo":false,"ok":true,"stale":false}}"#,
+            #"{"sampled":true,"state":{"demo":false,"ok":false,"stale":true,"errorKind":"timeout","error":"private/path"}}"#,
+            #"{"sampled":true,"state":{"demo":false,"ok":true,"stale":false}}"#,
+            #"{"sampled":true,"state":{"demo":false,"ok":false,"stale":true,"errorKind":"private/path"}}"#,
+            #"{"fatal":"private/path","diagnostic":"database"}"#
+        ] {
+            reporter.observe(try JSONDecoder().decode(WorkerMessage.self, from: Data(raw.utf8)))
+        }
+        WorkerDiagnostics.flush()
+        let files = try fm.contentsOfDirectory(at: logs, includingPropertiesForKeys: nil).sorted { $0.path < $1.path }
+        let text = try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined()
+        precondition(!text.contains("private") && text.split(separator: "\n").map { $0.split(separator: " ").last! } ==
+                     ["timeout", "recovered", "sampleFailed", "database"])
+        let attrs = try fm.attributesOfItem(atPath: files[0].path)
+        precondition(attrs[.posixPermissions] as? Int == 0o600)
+        let now = Date()
+        let today = logs.appendingPathComponent("\(now.ISO8601Format().prefix(10)).log")
+        try WorkerDiagnostics.write(.database, to: logs, now: now.addingTimeInterval(-7 * 86400), rotate: false)
+        try Data(repeating: 65, count: 256 * 1024).write(to: today)
+        try WorkerDiagnostics.write(.unexpectedExit, to: logs, now: now, rotate: true)
+        let entry = try String(contentsOf: today, encoding: .utf8)
+        let rotated = try fm.contentsOfDirectory(atPath: logs.path)
+        precondition(entry.count < 80 && entry.hasSuffix("unexpectedExit\n") && rotated.count == 1)
     }
 }

@@ -22,7 +22,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from history import HistoryStore, migrate, read_only
+from history import HistoryStore, migrate, read_only, valid_start
 
 DISK_SCAN_INTERVAL_S = 2 * 3600
 DISK_ALERT_FREE_GB = 500.0
@@ -350,6 +350,17 @@ def parse_gpus(sections, procs, me):
     return sorted(cards.values(), key=lambda card: card["index"])
 
 
+def process_age(seconds, ticks, hz, uptime, now):
+    """Use the kernel boot clock when possible. ps can report a wrapped etimes."""
+    if 0 < uptime < now:
+        launched = _safe_float(ticks) / hz
+        if 0 < launched <= uptime:
+            return int(uptime - launched)
+        if seconds > uptime:
+            return None
+    return seconds if 0 <= seconds < now else None
+
+
 def parse_probe_output(
     raw: str,
     target_user: str,
@@ -469,7 +480,7 @@ def parse_probe_output(
     procs: dict[int, dict[str, Any]] = {}
     for line in sections.get("PS", []):
         m = re.match(
-            r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+([\d.]+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$",
+            r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+([\d.]+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(.*)$",
             line,
         )
         if not m:
@@ -479,7 +490,8 @@ def parse_probe_output(
         user = m.group(3)
         pcpu = _safe_float(m.group(4))
         rss_kb = int(m.group(5))
-        etimes = int(m.group(6))
+        etimes = process_age(int(m.group(6)), curr_ticks.get(pid, (0, 0, ""))[2],
+                             clk_tck, uptime_s, now_s)
         stat = m.group(7)
         args = m.group(8).strip()
 
@@ -590,7 +602,7 @@ def parse_probe_output(
         members = sm_children.get(root_pid, [])
         wf_cores = sum(m["cores"] for m in members)
         wf_rss_gb = sum(m["rss_gb"] for m in members)
-        elapsed_s = root_proc["etimes"] if root_proc else 0
+        elapsed_s = root_proc["etimes"] if root_proc else None
         cwd = meta_info.get("cwd", "")
         args = root_proc["args"] if root_proc else ""
         log_mtime = meta_info.get("log_mtime", 0)
@@ -957,7 +969,7 @@ class LabMonitorService:
                     "gpus": [{"index": j, "uuid": "GPU-" + chr(97+j), "util_pct": round(45+40*math.sin(i/6+j*2)),
                               "used_mib": 1024*(10+6*j+4*math.cos(i/8+j))} for j in (0,1)],
                     "cpu": {"total_cores": 96, "mine_cores": round(mine, 2), "others_cores": round(others, 2)},
-                    "memory": {"total_gb": 512.0, "mine_gb": round(mem_mine, 1), "others_gb": round(mem_others, 1)},
+                    "memory": {"total_gb": 512.0, "mine_gb": round(mem_mine, 1), "used_gb": round(mem_mine + mem_others, 1)},
                     "disk": {"free_gb": round(378.0 - (144 - i) * 0.06, 1)},
                     "load_avg": [round(mine + others + 1.4, 2)],
                 }
@@ -1007,7 +1019,6 @@ class LabMonitorService:
             "memory": {
                 "total_gb": total_mem,
                 "mine_gb": mine_mem,
-                "others_gb": others_mem,
                 "free_gb": free_mem,
                 "used_gb": total_mem - free_mem, "swap_total": 16, "swap_used": 1.2,
             },
@@ -1120,13 +1131,28 @@ class LabMonitorService:
     def _record(self, snap, raw=""):
         now = snap["timestamp"]
         current = {}
+        continuing = set()
         final = dict(re.findall(r"^FINAL\|(\d+)\n(.*?)(?=^FINAL\||^===END===|\Z)", raw.partition("===FINAL===\n")[2], re.M | re.S))
         for wf in snap["workflows"]:
             pid = str(wf["pid"])
             old = self._active.get(pid, {})
-            if (old.get("start") != wf.get("start")
-                    or (not wf.get("start") and not self.demo and abs(now - wf["elapsed_s"] - old.get("started", now)) > 3)) :
+            age = wf.get("elapsed_s")
+            uptime = snap.get("uptime_s") or 0
+            if age is not None and (age < 0 or age >= now or 0 < uptime < age):
+                wf["elapsed_s"] = age = None
+            started = now - age if age is not None else None
+            previous = valid_start(old.get("started"), now)
+            if previous and uptime and now - previous > uptime + 3:
+                previous = None
+            # A missing duration must not turn a continuing job into a new run
+            # on every poll. A changed kernel start tick still signals PID reuse.
+            if ((old.get("start") and wf.get("start") and old["start"] != wf["start"])
+                    or (not (old.get("start") and wf.get("start")) and not self.demo
+                        and previous and started and abs(started - previous) > 3)):
                 old = {}
+                previous = None
+            if old:
+                continuing.add(pid)
             steps = wf["finished_steps"]
             changed = old.get("finished_steps") is not None and steps is not None and steps > old["finished_steps"]
             wf["progress_at"] = now if changed else old.get("progress_at")
@@ -1135,13 +1161,14 @@ class LabMonitorService:
                 if record.get(key) in (None, ""):
                     record[key] = old.get(key)
             record["log_file"] = record.get("log_file") or ""
-            record["started"] = old.get("started", now - wf["elapsed_s"])
+            record["started"] = previous or started
+            record["start"] = wf.get("start") or old.get("start")
             for key in ("cores", "rss_gb"):
                 record["peak_"+key] = max(old.get("peak_"+key, 0), wf[key])
             current[pid] = record
         finished = []
         for pid, old in self._active.items():
-            if pid in current and current[pid]["started"] == old["started"]:
+            if pid in continuing:
                 continue
             tail = parse_snakemake_log(final.get(pid, ""))
             result = tail["terminal"] or old.get("terminal") or "unknown"
@@ -1238,6 +1265,8 @@ class LabMonitorService:
             except Exception as exc:
                 probe_ms = int((time.monotonic() - t0) * 1000)
                 with self._lock:
+                    if isinstance(exc, sqlite3.Error):
+                        self.error_kind = "database"
                     self._last_error = str(exc)
                     self._last_probe_ms = probe_ms
             if self._last_error:
@@ -1327,8 +1356,11 @@ class LabMonitorService:
                 return data
             except subprocess.TimeoutExpired:
                 self._scan_error = "Timed out after 5 min"
+                return {"ok": False, "error": self._scan_error, "diagnostic": "scanTimeout"}
             except Exception as exc:
                 self._scan_error = str(exc)
+                if isinstance(exc, sqlite3.Error):
+                    return {"ok": False, "error": self._scan_error, "diagnostic": "database"}
             finally:
                 with self._lock:
                     self._disk_scanning = False
@@ -1390,7 +1422,8 @@ class LabMonitorService:
                         self.emit(requestID=request["id"], **result)
                 except Exception as exc:
                     if not cancelled():
-                        self.emit(requestID=request.get("id"), historyError=str(exc))
+                        self.emit(requestID=request.get("id"), historyError=str(exc),
+                                  diagnostic="database" if isinstance(exc, sqlite3.Error) else "historyFailed")
 
         def poll():
             while not self._stop_event.is_set():
@@ -1410,7 +1443,7 @@ class LabMonitorService:
                     try:
                         self.emit(sparkline=self.store.sparkline())
                     except sqlite3.Error:
-                        self.emit(sparkline=[])
+                        self.emit(sparkline=[], diagnostic="database")
                 delay = self.retry or self.interval_s
                 self._wake.wait(None if self.paused else max(1, delay - (time.monotonic() - start)))
                 if self._wake.is_set():
@@ -1425,13 +1458,23 @@ class LabMonitorService:
                 if self._stop_event.is_set():
                     return
                 if manual or (self.disk_scan_interval_s and time.time() >= due):
-                    self.scan_home_disk()
+                    result = self.scan_home_disk()
                     due = time.time() + self.disk_scan_interval_s
                     if not self._stop_event.is_set():
-                        self.emit(state=self.get_state(), scanned=True)
+                        self.emit(state=self.get_state(), scanned=True, diagnostic=result.get("diagnostic"))
+
+        def supervise(task):
+            try:
+                task()
+            except Exception as exc:
+                # The parent closes stdin on fatal. A dead polling thread must
+                # not leave a responsive pipe impersonating a healthy worker.
+                if not self._stop_event.is_set():
+                    self.emit(fatal="Monitoring service stopped",
+                              diagnostic="database" if isinstance(exc, sqlite3.Error) else "workerFault")
 
         tasks = (poll,) if self.testing else (poll, scan, history)
-        threads = [threading.Thread(target=task, daemon=True) for task in tasks]
+        threads = [threading.Thread(target=supervise, args=(task,), daemon=True) for task in tasks]
         try:
             for thread in threads:
                 thread.start()
@@ -1580,7 +1623,7 @@ def main():
                     except (OSError, subprocess.TimeoutExpired):
                         pass
     except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as exc:
-        emit(fatal=str(exc))
+        emit(fatal=str(exc), diagnostic="database" if isinstance(exc, sqlite3.Error) else "workerFault")
 
 
 if __name__ == "__main__":

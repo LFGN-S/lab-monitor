@@ -86,7 +86,6 @@ struct CPUMetrics: Decodable {
 struct MemoryMetrics: Decodable {
     let totalGb: Double
     let mineGb: Double
-    let othersGb: Double?
     let freeGb: Double
     let usedGb: Double?
     let swapTotal: Double?
@@ -104,7 +103,6 @@ struct MemoryMetrics: Decodable {
     enum CodingKeys: String, CodingKey {
         case totalGb = "total_gb"
         case mineGb = "mine_gb"
-        case othersGb = "others_gb"
         case freeGb = "free_gb"
         case usedGb = "used_gb"
         case swapTotal = "swap_total"
@@ -196,7 +194,7 @@ struct ProcessRow: Decodable, Identifiable {
     let pid: Int
     let cores: Double
     let rssGb: Double
-    let etimes: Int
+    let etimes: Int?
     let shortCmd: String?
     let args: String
 
@@ -235,7 +233,7 @@ struct WorkflowInfo: Decodable, Identifiable {
     let status: String
     let cores: Double
     let rssGb: Double
-    let elapsedS: Double
+    let elapsedS: Double?
     let procCount: Int?
     let finishedSteps: Int?
     let totalSteps: Int?
@@ -752,8 +750,9 @@ enum Fmt {
         return "\(sign)\(cores(absVal)) GiB"
     }
 
-    static func duration(_ seconds: Double, zh: Bool, compact: Bool = false) -> String {
-        let s = max(0, Int(seconds))
+    static func duration(_ seconds: Double?, zh: Bool, compact: Bool = false) -> String {
+        guard let seconds, seconds >= 0, seconds < Double(Int.max) else { return "—" }
+        let s = Int(seconds)
         let d = s / 86400
         let h = (s % 86400) / 3600
         let m = (s % 3600) / 60
@@ -972,6 +971,35 @@ struct Preferences: Codable, Equatable {
     }
 }
 
+// One pending minute for the active profile. Retain a task label only for a single result.
+struct CompletionBatch {
+    let profileID: UUID
+    let title: String
+    let deadline: Date
+    private(set) var count = 1
+    private var detail: String
+
+    init(profile: ServerProfile, detail: String, now: Date) {
+        profileID = profile.id
+        title = profile.title
+        deadline = Date(timeIntervalSince1970: (floor(now.timeIntervalSince1970 / 60) + 1) * 60)
+        self.detail = detail
+    }
+
+    mutating func append(profile: UUID, now: Date) -> Bool {
+        guard profileID == profile, now < deadline, deadline.timeIntervalSince(now) <= 60 else { return false }
+        count += 1
+        detail = ""
+        return true
+    }
+
+    func body(_ zh: Bool) -> String {
+        if count > 1 { return zh ? "\(count) 个工作流已完成" : "\(count) workflows completed" }
+        let label = zh ? "任务完成" : "Workflow completed"
+        return detail.isEmpty ? label : "\(label) · \(detail)"
+    }
+}
+
 struct WorkerMessage: Decodable {
     let state: MonitorState?
     let history: HistoryResponse?
@@ -982,7 +1010,7 @@ struct WorkerMessage: Decodable {
     let exported: Int?
     let legacy: ServerProfile?
     let migrated: UUID?
-    let fatal, historyError, event, detail, key: String?
+    let fatal, historyError, event, detail, key, diagnostic: String?
     let sampled, scanned: Bool?
 }
 
@@ -999,6 +1027,7 @@ extension MonitorState {
         case "dns": return zh ? "无法解析主机名，请检查 SSH 别名或网络。" : "Cannot resolve host. Check the SSH alias or network."
         case "refused": return zh ? "连接被拒绝，请检查 SSH 端口。" : "Connection refused. Check the SSH port."
         case "timeout": return zh ? "采样超时" : "Probe timed out"
+        case "database": return zh ? "无法读写本地历史记录" : "Cannot access local history"
         default: return error
         }
     }

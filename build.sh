@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build a clean native macOS bundle without SDK or service files from a previous app.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

@@ -1,4 +1,4 @@
-# Lab Monitor 3.1.3
+# Lab Monitor 3.1.4
 
 A read-only native macOS dashboard for Linux servers over the system OpenSSH client. The SwiftUI app owns a bundled Python worker. They exchange JSON over inherited private pipes. There is no web server, browser dashboard, local TCP port or separate background installation.
 
@@ -11,14 +11,14 @@ Settings opens centered over the dashboard, adjusting at display edges to stay v
 - **Servers** activates the first profile. Saving another leaves monitoring on the current server. Switch with **Use Server** or the lower-left selector. Switching pauses sampling and alerts on the previous host. Remote work continues. A connection test uses a fresh session, checks any saved identity and skips directory scans. Closing settings or changing the draft cancels the test.
 - **General** controls language, theme, detail zoom, landing page, launch at login and menu bar. System language selects Simplified Chinese for Chinese locales and English otherwise. Zoom shortcuts are ⌘+ or ⌘=, ⌘− and ⌘0. The Edit menu routes standard editing shortcuts to the focused field.
 - **Launch at login** is optional. Enable it in General to start monitoring with just the menu bar icon after login. Choose **Open Dashboard** or open the app manually to bring up the window and Dock icon. If you usually hide the menu bar icon, it remains available until you open the dashboard. The switch reflects macOS login item status. If approval is needed, use the System Settings button. Demo mode cannot change login items.
-- **Monitoring** offers 15, 30, 60, 120 or 300 second samples, manual or periodic directory scans, per-server history and notification preferences. Apply sampling changes explicitly. Notification delivery depends on macOS permission and Focus.
+- **Monitoring** offers 15, 30, 60, 120 or 300 second samples, manual or periodic directory scans, per-server history and notification preferences. Apply sampling changes explicitly. Completions for the active server are grouped by the minute in which they arrive. One result keeps its task name. Several results share a count. Failures and other alerts are sent immediately. Delivery depends on macOS permission and Focus.
 - **Overview** shows the last six hours, leaving gaps where readings are missing. Memory usage represents the whole host. Personal RSS is reported separately because processes can share pages. Each GPU has separate utilization and VRAM meters. Select a workflow to open its details in **Processes**. **View all** opens the full list. The sidebar badge counts active workflows.
 - **Processes** keeps the workflow order stable while details are open. New samples update the figures and new jobs appear at the end. Expand a task to see its PID, directory, log timing and child processes. The default command preview shortens paths. **Full commands** shows the arguments reported by the host. Copy always uses that full text. RSS below 1 GiB is shown in MiB. Shared pages can count more than once.
 - **Trends** covers 6 hours to 90 days, plus custom local calendar dates. The selected range controls what you see and has no effect on retention. Hover or drag to compare the plots at one time. The shared header shows the selected time and the sample count for averages. A refresh keeps the selected instant while it remains available. Missing data breaks the curve. GPU comparisons use device UUIDs to distinguish cards that reuse a slot.
 - **GPU charts** show GPU 0 in solid blue and GPU 1 in dashed violet. Both colors match Overview. The black and gold pair compares personal and total CPU or memory.
 - **Storage** reuses the local 24-hour trend. Red sections show free space below the current limit. Historical thresholds were never recorded. The personal directory table uses a separate scan time and reports each directory's share of the personal total. It lists the largest entries returned by the scan. Older cached sizes rounded to zero appear as <0.01 GiB.
 - **Overview** and **Storage** compare free space with the nearest valid reading around one hour or one day ago. If the usual sampling tolerance is exceeded, the label shows the actual elapsed time. A dash means there was no usable comparison within 10 minutes of the hourly target or 30 minutes of the daily target.
-- **Connection status** directs you to server settings for configuration problems or offers a retry for temporary failures. The menu bar labels the last known readings with their time and a stale indicator when the connection drops.
+- **Connection status** directs you to server settings for configuration problems or offers a retry for temporary failures. Opening the menu shows the latest readings. The app keeps the menu in place while sampling, updates its tooltip, and labels stale readings with their time when the connection drops.
 
 ## Reading workflow status
 
@@ -27,6 +27,8 @@ The gray sidebar count includes all active workflows. An amber triangle flags wo
 - **Running with errors** means a live workflow logged a job error. Independent jobs may still run. Parallel jobs of the same rule are distinguished by job ID. A new attempt supersedes the previous failure for that ID.
 - **Possibly stalled** means the workflow is using less than 0.05 CPU cores and the log has been quiet for over 15 minutes. This can also happen while waiting for other work.
 - **Workflow History** shows final outcomes separately, 20 per page. Red marks confirmed failures, green marks completion and gray indicates an unknown result. Older failures do not affect the sidebar.
+
+The worker uses process start ticks and server uptime to check elapsed time. When those ticks are unavailable, it accepts plausible process ages from ps. An unverifiable duration appears as a dash. Unknown start times are blank in the workflow CSV.
 
 The worker reads recent job events from the last 512 KiB of each live log, retaining up to 1,600 matching lines. Earlier events, short jobs between samples and processes hidden by host permissions can be missed. Incomplete log blocks may show a failed rule without a job ID.
 
@@ -57,6 +59,10 @@ The remote host needs Bash, Linux procfs and compatible ps/coreutils. Python 3 e
 
 The app stores `config.json` and `history/<profile UUID>.db` under `~/Library/Application Support/Lab Monitor`. Keep this directory private. Live monitoring can cache host details, paths and process arguments. The long-term workflow table stores task labels, times, status, progress and peak resource usage. It excludes command lines, working directories and log files. Error excerpts are excluded from exports and expire on successful sampling after the profile's short retention period (1, 3 or 7 days, default 7).
 
+Version 3.1.4 stores host memory used and the sum of personal RSS independently. Resource exports retain `mem_used_gib` and `mem_mine_gib` and retire `mem_others_gib`, including its summary columns. Shared memory can make summed RSS exceed host usage. The first open of each earlier database reconstructs the original host readings from the signed differences in a single transaction. It keeps summaries, samples and task outcomes. Invalid historical start times become unknown. Restore a matching database backup if reverting to an older app.
+
+Local diagnostic files under `Diagnostics/` in the application support folder contain UTC timestamps and predefined event codes. They cover sample failures and recovery, worker failures, scan errors and database errors. Normal samples, raw stderr, host names, paths, credentials and commands are excluded. The app rotates logs on worker startup and on activity across UTC days, retaining up to seven daily files of 256 KiB each.
+
 Editing connection scope saves a separate profile. Changing a credential path or display name preserves the profile. Changes in observed host, login, user or volume pause collection. Verify the destination, then choose **Save as New Server** to keep its records separate. A host key change still blocks connection.
 
 Removing a profile lets you keep its database on disk or delete that profile's history. Kept databases are not automatically linked to new profiles. Removing the monitored profile stops sampling until you select another server.
@@ -79,58 +85,12 @@ open -n "dist/Lab Monitor.app" --args --demo
 
 Demo mode uses simulated data, isolated temporary history and no SSH or notifications. The build runs the Python suite and a standalone Swift test executable in a temporary directory. Tests cover migration, saved identities, cancellation, malformed messages, EOF, profile changes, SSH alias parsing, retry timing, sampling, GPU identities, retention and workflow tracking.
 
-### 3.1.3 verification
+### 3.1.4 verification
 
-All 37 Python tests and the Swift checks passed. They cover concurrent jobs under a shared rule, retry and completion, truncated log blocks, warning counts, navigation order, sub-MiB readings and commands longer than 2,000 characters. Replaying two read-only log excerpts distinguished independent running and failed rules in one workflow and separate jobs of the same rule in another.
+All 40 Python tests and the native Swift checks passed. Tests cover wrapped process ages, missing timestamps, migration rollback and repeat opens, CSV fields, database recovery, log redaction and rotation, and grouping by server and minute. The signed bundle and extracted ZIP passed strict verification. The extracted worker served demo data and exported both datasets from an isolated copy. After installation the existing configuration matched byte for byte. Prior resource measurements, GPU samples and workflow outcomes matched the backup. The indexes agreed with the raw data and fresh samples arrived.
 
-Native offscreen checks used synthetic data in English and Chinese, light and dark appearances, narrow and wide windows, and zero to 13 active workflows. They covered the healthy, mixed, stalled and all-warning states, repeated jumps, navigation from Overview, command previews and the full command layout. The installed app showed the active total separately from the affected count. Selecting the warning opened the correct workflow. Both the app and the extracted ZIP passed strict signature verification. The packaged worker returned simulated workflows, history and dual-GPU trends. After restart the existing settings, raw samples, GPU rows and workflow outcomes matched the pre-upgrade checks. SQLite integrity and fresh dual-GPU sampling were verified.
+Native previews covered both languages, light and dark appearances, narrow windows and unavailable durations. A simulated run of 1,000 state updates kept the same menu and deferred rebuilding its summary. Notification checks used a simulated destination. A live dashboard check confirmed online status, the saved time range and both GPU histories.
 
-### 3.1.2 verification
+On macOS 27.3, sharing a window can still produce AppKit geometry warnings. All observed stacks for this warning included the system title bar's sharing indicator layout. The app bounds its own view sizes and leaves the system sharing indicator intact.
 
-All 34 Python tests and the native Swift checks passed. They cover small directory sizes, disk scale bounds, missing VRAM readings, policy round trips and the separate Storage and Trends time selections. Native previews used simulated data in English and Chinese, both appearances and multiple window widths. Checks included the busy scan button, a six-digit disk scale, a five-digit hover count, short sparklines, stale readings, small and large process tables, retention labels and reversed dates. An isolated AppKit menu matched cut, paste, undo, redo and both zoom-in shortcuts without accessing the user's clipboard.
-
-The same optimized offscreen harness replayed 66 cursor moves after four warm-ups per run at 986 × 756 points. Each row reports the two run medians in milliseconds per version, rounded to one decimal. The order was 3.1.1, 3.1.2, 3.1.2, 3.1.1. No cursor move redrew the static curves.
-
-| Synthetic series | 3.1.1 | 3.1.2 |
-| --- | --- | --- |
-| 24 hours, English, light | 2.9 / 3.9 | 3.1 / 3.2 |
-| 24 hours, Chinese, dark | 3.5 / 3.2 | 3.2 / 3.3 |
-| 7 days, English, light | 3.4 / 5.5 | 5.3 / 5.6 |
-| 7 days, Chinese, dark | 7.3 / 5.9 | 6.1 / 5.0 |
-
-The seven-day light runs were slower on average in 3.1.2. Run times varied in both versions. These measurements include layout, drawing and layer submission, excluding physical display latency.
-
-The installed app and extracted ZIP passed strict signature checks. The packaged worker returned dual-GPU and disk history across range changes in demo mode. After relaunch, the live Storage page was online and Manage History still showed Keep all samples. The configuration matched byte for byte, the pre-upgrade sample and device rows matched, SQLite integrity checks passed and new readings arrived for both GPUs.
-
-### 3.1.1 verification
-
-All 33 Python tests and the Swift checks passed. Offscreen native window tests used English and Chinese, light and dark appearance and narrow and wide layouts. With 13 synthetic workflows, opening the ninth row showed its expanded details. Reversing the reported order and removing two earlier jobs left the selected card in place. Scrolling away and refreshing preserved the new reading position. Other checks covered PID reuse, zero-padded dates, archive controls and storage warnings.
-
-In optimized 24-hour trend replays, the median cursor update took 1.7 ms in the English light view and 2.8 ms in the Chinese dark view. Each run timed 66 moves after four warm-ups at 986 × 756 points. Cursor movement caused no static curve redraws. A one-sample shift kept the selected timestamp, and a data gap cleared the readout. These are offscreen measurements using synthetic samples.
-
-The installed app and extracted archive passed strict signature verification. After the local update the saved configuration matched byte for byte, the earliest sample remained intact, SQLite passed its integrity check and fresh resource and dual-GPU data arrived.
-
-### 3.1.0 verification
-
-All 33 Python tests and the native Swift checks passed. The signed worker was exercised offline with rapid range changes, date selection, filters, paging and CSV export. An interrupted compaction rolled back without losing raw data. An upgrade on a local installation preserved the configuration byte for byte. SQLite integrity checks and row comparisons against the available backups passed. Fresh CPU, disk and dual-GPU readings and workflow outcomes arrived after relaunch.
-
-Two runs in opposite order replayed the same time windows in optimized native views at 986 × 776 points. The table reports the range of the two median update times. Each run timed 66 different cursor positions after four warm-ups, through layout, display and layer submission. These are offscreen interaction timings. Actual display latency depends on hardware and load.
-
-| Range | 3.0.4 | 3.1.0 |
-| --- | ---: | ---: |
-| 24 hours | 201–314 ms | 1.7–2.7 ms |
-| 7 days | 237–311 ms | 1.5–10.3 ms |
-
-The five cursor overlays updated without redrawing the static curves. A synthetic dual-GPU test with 518,400 readings at 15-second intervals took about 67 ms for a 30-day query and 132 ms for a 90-day query including JSON encoding, with indexes built. Full-range averages and extrema agreed with direct SQL on this database and a separate year of one-minute samples.
-
-Native visual checks covered English and Chinese, light and dark appearance, narrow layouts, two- and three-digit process badges, archive controls and disk comparisons during sampling gaps. The installed dashboard loaded both 24-hour and 30-day views. A simulated login event opened only the menu item, and a normal launch opened the dashboard. The extracted distribution passed strict signature verification.
-
-### Earlier verification
-
-For 3.0.1 all 24 Python tests and the Swift checks passed. The signed worker passed read-only connection and sampling checks on a dual-GPU Linux host. The upgrade preserved existing settings and history, cleared the migration flag and recorded fresh CPU and GPU samples. SQLite quick_check returned ok. Native visual checks used English and Chinese, light and dark settings, a simulated identity conflict and an eight-GPU overview and menu. Multi-host failure cases used fixtures.
-
-For 3.0.2 native window measurements confirmed matching centers after moving and resizing the dashboard, on-screen placement near the display edge, and centered fallback with a hidden dashboard. The initial frame stayed stable after layout. Refocusing Settings preserved its manually adjusted position.
-
-For 3.0.3 all 24 Python tests and native checks passed. Window captures reproduced the old focus ring and verified that mouse selection clears it while Tab navigation retains a visible focus cue. Light and dark views, English and Chinese settings, and wide and narrow workflow and trend layouts were inspected. Login item registration, removal and approval prompts were tested with a simulated service. No real login item was changed and no login cycle was performed.
-
-For 3.0.4, a simulated macOS login launch event started the signed app with no dashboard or Dock icon. Live sampling continued with the existing configuration. Demo checks covered the menu icon, opening the dashboard, restoring a hidden menu preference, reopening the running app and a normal manual launch. No logout or restart of macOS was performed.
+Earlier release measurements remain in the tagged READMEs. Use `git show v3.1.3:README.md` for the previous test history and trend benchmarks.
