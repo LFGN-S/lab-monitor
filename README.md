@@ -1,6 +1,10 @@
 # Lab Monitor 3.1.4
 
-A read-only native macOS dashboard for Linux servers over the system OpenSSH client. The SwiftUI app owns a bundled Python worker. They exchange JSON over inherited private pipes. There is no web server, browser dashboard, local TCP port or separate background installation.
+Lab Monitor is a read-only macOS app for following work on a Linux server. Inspect running Snakemake jobs, compare CPU, memory, GPU and disk use over time, and see which tasks need attention from the menu bar.
+
+The SwiftUI app talks to a bundled Python worker over private pipes. The worker collects readings through the system OpenSSH client and keeps history in a local SQLite database. No server-side installation is needed.
+
+[Build the app](#build-and-checks) and launch with `--demo` to explore it without a server. To monitor your own machine, [set up a connection](#connections). Use simulated data when sharing screenshots or reporting issues. Keep server names, SSH settings, commands, logs and history exports private.
 
 ## Use
 
@@ -94,3 +98,7 @@ Native previews covered both languages, light and dark appearances, narrow windo
 On macOS 27.3, sharing a window can still produce AppKit geometry warnings. All observed stacks for this warning included the system title bar's sharing indicator layout. The app bounds its own view sizes and leaves the system sharing indicator intact.
 
 Earlier release measurements remain in the tagged READMEs. Use `git show v3.1.3:README.md` for the previous test history and trend benchmarks.
+
+## License
+
+Lab Monitor is available under the [MIT License](LICENSE).

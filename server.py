@@ -985,10 +985,10 @@ class LabMonitorService:
         wf2_cores = round(max(2.0, 4.2 + self._rng.uniform(-0.6, 0.6)), 2)
         other_my = round(max(0.2, 1.1 + self._rng.uniform(-0.2, 0.3)), 2)
         mine_cores = round(wf1_cores + wf2_cores + other_my, 2)
-        u_lin = round(max(12.0, 24.4 + self._rng.uniform(-2.0, 2.0)), 2)
-        u_chen = round(max(4.0, 11.2 + self._rng.uniform(-1.5, 1.5)), 2)
-        u_wang = round(max(1.0, 3.6 + self._rng.uniform(-0.5, 0.5)), 2)
-        others_cores = round(u_lin + u_chen + u_wang, 2)
+        user2_cores = round(max(12.0, 24.4 + self._rng.uniform(-2.0, 2.0)), 2)
+        user3_cores = round(max(4.0, 11.2 + self._rng.uniform(-1.5, 1.5)), 2)
+        user4_cores = round(max(1.0, 3.6 + self._rng.uniform(-0.5, 0.5)), 2)
+        others_cores = round(user2_cores + user3_cores + user4_cores, 2)
         total_cores = 96
         idle_cores = round(max(0.0, total_cores - mine_cores - others_cores), 2)
 
@@ -1114,9 +1114,9 @@ class LabMonitorService:
             ],
             "users": [
                 {"user": self.target_user or "demo", "is_me": True, "cores": mine_cores, "rss_gb": mine_mem, "active_procs": 8, "total_procs": 14, "top_cmd": "STAR"},
-                {"user": "user2", "is_me": False, "cores": u_lin, "rss_gb": 118.2, "active_procs": 6, "total_procs": 11, "top_cmd": "cellranger"},
-                {"user": "user3", "is_me": False, "cores": u_chen, "rss_gb": 52.8, "active_procs": 4, "total_procs": 9, "top_cmd": "bwa-mem2"},
-                {"user": "user4", "is_me": False, "cores": u_wang, "rss_gb": 15.4, "active_procs": 2, "total_procs": 5, "top_cmd": "Rscript"},
+                {"user": "user2", "is_me": False, "cores": user2_cores, "rss_gb": 118.2, "active_procs": 6, "total_procs": 11, "top_cmd": "cellranger"},
+                {"user": "user3", "is_me": False, "cores": user3_cores, "rss_gb": 52.8, "active_procs": 4, "total_procs": 9, "top_cmd": "bwa-mem2"},
+                {"user": "user4", "is_me": False, "cores": user4_cores, "rss_gb": 15.4, "active_procs": 2, "total_procs": 5, "top_cmd": "Rscript"},
             ],
         }
 
