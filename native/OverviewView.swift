@@ -87,7 +87,7 @@ struct OverviewView: View {
                 }.lineLimit(1).minimumScaleFactor(0.85)
                 HStack(spacing: 10) {
                     ResourceBar(percent: usedPct)
-                    Text(zh ? "已用 \(usage)" : "\(usage) used")
+                    Text(usageLabel == nil ? usage : (zh ? "已用 \(usage)" : "\(usage) used"))
                         .font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.secondary)
                         .fixedSize().frame(minWidth: 75, alignment: .trailing)
                 }
@@ -102,10 +102,10 @@ struct OverviewView: View {
     }
 
     private func cpuCard(_ cpu: CPUMetrics) -> some View {
-        let idle = Fmt.cores(cpu.idleCores)
-        let unit = (zh ? "核空闲" : (idle == "1" ? "core idle" : "cores idle")) +
+        let used = Fmt.cores(cpu.usedCores)
+        let unit = (zh ? "核已用" : (used == "1" ? "core used" : "cores used")) +
             (cpu.estimated == true ? (zh ? "（估算）" : " (est.)") : "")
-        return resourceCard("CPU", value: idle, unit: unit,
+        return resourceCard("CPU", value: used, unit: unit,
                             total: Fmt.cpuUsage(Double(cpu.totalCores), zh: zh), usedPct: cpu.effectiveBusyPct) {
             MicroStat(label: zh ? "我的" : "Mine", value: Fmt.cpuUsage(cpu.mineCores, zh: zh))
             Spacer()
@@ -114,7 +114,7 @@ struct OverviewView: View {
     }
 
     private func memoryCard(_ mem: MemoryMetrics) -> some View {
-        resourceCard(zh ? "内存" : "Memory", value: Fmt.gib(mem.freeGb), unit: zh ? "可用" : "available",
+        resourceCard(zh ? "内存" : "Memory", value: Fmt.gib(mem.effectiveUsedGb), unit: zh ? "已用" : "used",
                      total: Fmt.gib(mem.totalGb), usedPct: mem.usedPct) {
             MicroStat(label: zh ? "我的 RSS" : "My RSS", value: Fmt.gib(mem.mineGb))
                 .help(zh ? "各进程的 RSS 可能重复计算共享内存。" : "Process RSS may count shared pages more than once.")
@@ -260,6 +260,55 @@ struct OverviewView: View {
         }
     }
 
+    // The header and data rows share column widths so live readings never shift the layout.
+    private func workflowPreview(_ wf: WorkflowInfo?) -> some View {
+        let compact = width < 840
+        let elapsed = Fmt.duration(wf?.elapsedS, zh: zh, compact: true)
+        let cpu = Fmt.cores(wf?.cores)
+        let memory = Fmt.rss(wf?.rssGb)
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(wf?.name ?? (zh ? "工作流" : "Workflow"))
+                    .fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                    .help(wf?.name ?? "")
+                if compact, let wf {
+                    ViewThatFits(in: .horizontal) {
+                        Text("\(elapsed)  ·  CPU \(Fmt.cpuUsage(wf.cores, zh: zh))  ·  RSS \(memory)").fixedSize()
+                        Text(elapsed).fixedSize()
+                    }.font(.system(size: 12)).foregroundStyle(LFGN.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if !compact {
+                Group {
+                    if let wf { WorkflowStatus(status: wf.status, zh: zh) }
+                    else { Text(zh ? "状态" : "Status") }
+                }.frame(width: 108, alignment: .leading)
+                Text(wf == nil ? (zh ? "耗时" : "Elapsed") : elapsed)
+                    .frame(width: 74, alignment: .trailing)
+                if width >= 990 {
+                    Text(wf == nil ? (zh ? "进程" : "Processes") : (wf?.procCount.map(String.init) ?? "—"))
+                        .frame(width: 74, alignment: .trailing)
+                }
+                Text(wf == nil ? (zh ? "CPU（核）" : "CPU (cores)") : cpu)
+                    .frame(width: 82, alignment: .trailing)
+                Text(wf == nil ? "RSS" : memory).frame(width: 82, alignment: .trailing)
+            }
+            VStack(alignment: .trailing, spacing: 5) {
+                if let wf {
+                    if compact { WorkflowStatus(status: wf.status, zh: zh) }
+                    Text(wf.steps(zh)).font(.system(size: 12)).foregroundStyle(LFGN.secondary)
+                    if wf.hasProgress {
+                        ResourceBar(percent: wf.effectiveProgressPct, height: 4)
+                    }
+                } else { Text(zh ? "进度" : "Progress") }
+            }.frame(width: compact ? 165 : min(210, width * 0.20), alignment: .trailing)
+        }
+        .lineLimit(1).minimumScaleFactor(0.85)
+        .font(.system(size: wf == nil ? 12 : 13).monospacedDigit())
+        .foregroundStyle(wf == nil ? LFGN.label : LFGN.ink)
+        .padding(.horizontal, 14).padding(.vertical, wf == nil ? 8 : 10)
+    }
+
     private func myTasks(_ snap: Snapshot) -> some View {
         let workflows = snap.prioritizedWorkflows
         let other = snap.otherCount ?? 0
@@ -289,46 +338,41 @@ struct OverviewView: View {
                     Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
                 }.foregroundStyle(LFGN.label).contentShape(Rectangle())
             }.buttonStyle(.plain)
-            if snap.hasNoActiveTasks {
-                idleTasks(snap)
-            } else if !workflows.isEmpty || other > 0 {
-                NativeCard(padding: 0) {
-                    VStack(spacing: 0) {
-                        ForEach(workflows.prefix(3)) { wf in
-                            if wf.id != workflows.first?.id { Divider().padding(.horizontal, 14) }
-                            Button { store.openCurrent(wf.id) } label: {
-                                HStack(spacing: 12) {
-                                    Text(wf.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                                        .help(wf.name).frame(maxWidth: .infinity, alignment: .leading)
-                                    WorkflowStatus(status: wf.status, zh: zh)
-                                    if width >= 660 {
-                                        ResourceBar(percent: wf.effectiveProgressPct, height: 4)
-                                            .frame(width: min(width, 1280) * 0.18).opacity(wf.hasProgress ? 1 : 0)
+            Button { store.openCurrent() } label: {
+                Group {
+                    if snap.hasNoActiveTasks {
+                        idleTasks(snap)
+                    } else if !workflows.isEmpty || other > 0 {
+                        NativeCard(padding: 0) {
+                            VStack(spacing: 0) {
+                                if width >= 840 && !workflows.isEmpty {
+                                    workflowPreview(nil).background(LFGN.ink.opacity(0.025))
+                                    Divider()
+                                }
+                                ForEach(workflows.prefix(3)) { wf in
+                                    if wf.id != workflows.first?.id { Divider().padding(.horizontal, 14) }
+                                    workflowPreview(wf)
+                                }
+                                if workflows.isEmpty {
+                                    ForEach(snap.otherPreview ?? []) { p in
+                                        if p.id != snap.otherPreview?.first?.id { Divider().padding(.horizontal, 14) }
+                                        HStack(spacing: 14) {
+                                            Text(p.shortCmd).lineLimit(1).truncationMode(.middle).help(p.shortCmd)
+                                            Spacer()
+                                            if !p.devices.isEmpty {
+                                                let slots = p.cards.map { String($0.index) }.joined(separator: ", ")
+                                                Text("GPU \(slots) · \(Fmt.mib(p.vram))").foregroundStyle(LFGN.secondary)
+                                            }
+                                            Text(Fmt.cpuUsage(p.cores, zh: zh))
+                                            Text("\(Fmt.rss(p.rssGb)) RSS")
+                                        }.padding(.horizontal, 14).padding(.vertical, 11)
                                     }
-                                    Text(wf.steps(zh)).foregroundStyle(LFGN.label)
-                                        .frame(minWidth: width >= 660 ? 150 : 82, alignment: .trailing)
-                                    DisclosureArrow(open: false)
-                                }.padding(.horizontal, 14).padding(.vertical, 11).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+                                }
+                            }.font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.ink)
                         }
-                        if workflows.isEmpty {
-                            ForEach(snap.otherPreview ?? []) { p in
-                                if p.id != snap.otherPreview?.first?.id { Divider().padding(.horizontal, 14) }
-                                HStack(spacing: 14) {
-                                    Text(p.shortCmd).lineLimit(1).truncationMode(.middle).help(p.shortCmd)
-                                    Spacer()
-                                    if !p.devices.isEmpty {
-                                        let slots = p.cards.map { String($0.index) }.joined(separator: ", ")
-                                        Text("GPU \(slots) · \(Fmt.mib(p.vram))").foregroundStyle(LFGN.secondary)
-                                    }
-                                    Text(Fmt.cpuUsage(p.cores, zh: zh))
-                                    Text("\(Fmt.rss(p.rssGb)) RSS")
-                                }.padding(.horizontal, 14).padding(.vertical, 11)
-                            }
-                        }
-                    }.font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.ink)
-                }
-            }
+                    }
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
         }
     }
 
