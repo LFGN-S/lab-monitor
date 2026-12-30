@@ -3,6 +3,9 @@ import SwiftUI
 struct UsersView: View {
     @Bindable var store: MonitorStore
     let width: CGFloat
+    @State private var inspection = RowInspection()
+    @State private var searching = false
+    @FocusState private var focused: Bool
 
     private func sortedUsers(_ users: [UserUsage]) -> [UserUsage] {
         let filtered = store.userQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -20,11 +23,11 @@ struct UsersView: View {
             case .rss:
                 if lhs.rssGb != rhs.rssGb { return lhs.rssGb < rhs.rssGb }
                 if lhs.cores != rhs.cores { return lhs.cores < rhs.cores }
-            case .active:
-                if lhs.activeProcs != rhs.activeProcs { return lhs.activeProcs < rhs.activeProcs }
-                if lhs.cores != rhs.cores { return lhs.cores < rhs.cores }
             case .gpu:
-                if lhs.gpuMiB != rhs.gpuMiB { return (lhs.gpuMiB ?? -1) < (rhs.gpuMiB ?? -1) }
+                if a.gpuMiB == nil || b.gpuMiB == nil {
+                    if a.gpuMiB != b.gpuMiB { return a.gpuMiB != nil }
+                    if (a.gpuSlots ?? []).isEmpty != (b.gpuSlots ?? []).isEmpty { return a.gpuSlots?.isEmpty == false }
+                } else if let x = lhs.gpuMiB, let y = rhs.gpuMiB, x != y { return x < y }
             case .user:
                 return lhs.user.localizedStandardCompare(rhs.user) == .orderedAscending
             }
@@ -32,7 +35,7 @@ struct UsersView: View {
         }
     }
 
-    private var compact: Bool { width < 710 }
+    private var compact: Bool { width < 620 }
     private var metricWidth: CGFloat { compact ? 92 : 132 }
     private var columnGap: CGFloat { compact ? 6 : 14 }
 
@@ -43,6 +46,7 @@ struct UsersView: View {
             store.userSort = col
             store.userAscending = (col == .user)
         }
+        inspection.reorder(sortedUsers(store.snapshot?.users ?? []).map(\.id))
     }
 
     var body: some View {
@@ -52,11 +56,13 @@ struct UsersView: View {
                 StatusBanner(store: store)
 
                 if let snap = store.snapshot {
-                    let users = sortedUsers(snap.users ?? [])
+                    let sorted = sortedUsers(snap.users ?? [])
+                    let users = inspection.rows(sorted)
+                    let ids = sorted.map(\.id)
 
                     HStack(spacing: columnGap) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(zh ? "多用户占用分布" : "User Activity")
+                            Text(zh ? "用户占用" : "User Activity")
                                 .font(.system(size: 23, weight: .regular, design: .serif))
                                 .foregroundStyle(LFGN.ink)
                             Text("\(users.count) \(zh ? "位用户" : users.count == 1 ? "user" : "users")")
@@ -65,32 +71,21 @@ struct UsersView: View {
 
                         Spacer()
 
-                        HStack(spacing: 6) {
-                            Image(systemName: "magnifyingglass")
-                                .foregroundStyle(LFGN.label)
-                                .font(.system(size: 12))
-                            TextField(zh ? "筛选用户…" : "Filter user…", text: $store.userQuery)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 13))
-                                .frame(width: min(190, width * 0.32))
-                            if !store.userQuery.isEmpty {
-                                Button {
-                                    store.userQuery = ""
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(LFGN.controlLine)
-                                        .font(.system(size: 12))
-                                }
+                        if searching || !store.userQuery.isEmpty {
+                            TextField(zh ? "搜索用户…" : "Find a user…", text: $store.userQuery)
+                                .textFieldStyle(.roundedBorder).frame(width: min(190, width * 0.36))
+                                .focused($focused)
+                                .onAppear { DispatchQueue.main.async { focused = true } }
+                                .onExitCommand { store.userQuery = ""; searching = false }
+                            Button(zh ? "取消" : "Cancel") { store.userQuery = ""; searching = false }
                                 .buttonStyle(.plain)
-                            }
+                        } else {
+                            Button { searching = true } label: {
+                                Image(systemName: "magnifyingglass").frame(width: 22, height: 24)
+                            }.buttonStyle(.plain).keyboardShortcut("f", modifiers: .command)
+                                .accessibilityLabel(zh ? "搜索用户" : "Find user")
+                                .help(zh ? "搜索用户 (⌘F)" : "Find user (⌘F)")
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(LFGN.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(LFGN.line, lineWidth: 0.75)
-                        )
                     }
 
                     NativeCard(padding: 0) {
@@ -105,9 +100,12 @@ struct UsersView: View {
                                     .padding(20)
                             } else {
                                 ForEach(Array(users.enumerated()), id: \.element.id) { idx, user in
-                                    Button { store.openProcesses(owner: user.isMe ? .mine : .user(user.user)) } label: {
+                                    let expanded = inspection.expanded.contains(user.id)
+                                    Button { inspection.toggle(user.id, in: ids) } label: {
                                         userRow(user, snap: snap, zh: zh).contentShape(Rectangle())
-                                    }.buttonStyle(.plain).help(zh ? "查看该用户的进程" : "Show this user's processes")
+                                    }.buttonStyle(.plain)
+                                        .accessibilityValue(expanded ? (zh ? "已展开" : "Expanded") : (zh ? "已收起" : "Collapsed"))
+                                    if expanded { programs(user, zh: zh) }
                                     if idx < users.count - 1 {
                                         Divider().padding(.horizontal, 16)
                                     }
@@ -116,9 +114,10 @@ struct UsersView: View {
                         }
                     }
 
+                    .onChange(of: ids) { inspection.refresh(ids) }
                     .opacity(store.isStale ? 0.72 : 1)
-                    Text(zh ? "进程列显示活跃数 / 可见总数。占比按整机容量计算，RSS 可能重复统计共享页。显存只统计可归属的计算进程。" :
-                         "Processes show active / visible counts. Shares use host capacity. RSS may count shared pages twice. VRAM includes attributable compute processes only.")
+                    Text(zh ? "展开查看活跃程序汇总。RSS 可能重复统计共享页，显存仅统计可归属的计算进程。" :
+                         "Expand a user to see active programs. RSS can include shared pages more than once. VRAM covers attributable compute processes only.")
                         .font(.system(size: 12)).foregroundStyle(LFGN.label)
                 } else if store.isConnecting {
                     ContentUnavailableView(
@@ -137,15 +136,13 @@ struct UsersView: View {
     private func headerRow(zh: Bool) -> some View {
         HStack(spacing: columnGap) {
             sortHeader(zh ? "用户" : "User", col: .user, alignment: .leading)
-                .frame(minWidth: 72, maxWidth: compact ? .infinity : 120, alignment: .leading)
+                .padding(.leading, 20)
+                .frame(minWidth: 72, maxWidth: compact ? .infinity : 160, alignment: .leading)
 
             if !compact {
                 sortHeader(zh ? "显卡 / 显存" : "GPU / VRAM", col: .gpu, alignment: .trailing)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
-            sortHeader(zh ? "进程" : "Processes", col: .active, alignment: .trailing)
-                .frame(width: 72, alignment: .trailing)
-
             sortHeader(zh ? "CPU（核）" : "CPU (cores)", col: .cores, alignment: .trailing)
                 .frame(width: metricWidth, alignment: .trailing)
 
@@ -184,6 +181,7 @@ struct UsersView: View {
         return HStack(spacing: columnGap) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
+                    DisclosureArrow(open: inspection.expanded.contains(u.id))
                     Text(u.user)
                         .font(.system(size: 13))
                         .foregroundStyle(LFGN.ink)
@@ -194,14 +192,8 @@ struct UsersView: View {
                 }
                 if compact, !(u.gpuSlots ?? []).isEmpty { gpuUsage(u) }
             }
-            .frame(minWidth: 72, maxWidth: compact ? .infinity : 120, alignment: .leading)
+            .frame(minWidth: 72, maxWidth: compact ? .infinity : 160, alignment: .leading)
             if !compact { gpuUsage(u).frame(maxWidth: .infinity, alignment: .trailing) }
-
-            Text("\(u.activeProcs) / \(u.totalProcs.map(String.init) ?? "—")")
-                .help(zh ? "活跃 / 可见总数" : "Active / visible processes")
-                .font(.system(size: 13).monospacedDigit())
-                .foregroundStyle(LFGN.secondary)
-                .frame(width: 72, alignment: .trailing)
 
             metricCell(
                 amount: formatMetricAmount(u.cores),
@@ -218,6 +210,37 @@ struct UsersView: View {
         .padding(.horizontal, 16)
         .frame(minHeight: compact ? 52 : 40)
         .background(u.isMe ? LFGN.gold.opacity(0.065) : Color.clear)
+    }
+
+    private func programs(_ user: UserUsage, zh: Bool) -> some View {
+        let count = "\(user.activeProcs) / \(user.totalProcs.map(String.init) ?? "—")"
+        return VStack(alignment: .leading, spacing: 9) {
+            Text(zh ? "活跃进程 / 可见进程　\(count)" : "Active / visible processes   \(count)")
+                .foregroundStyle(LFGN.label)
+            ForEach(user.programs ?? []) { program in
+                let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                                     : AnyLayout(HStackLayout(spacing: 14))
+                layout {
+                    Text(program.name + (program.count > 1 ? " × \(program.count)" : ""))
+                        .fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(program.name)
+                    if !compact { Spacer(minLength: 0) }
+                    HStack(spacing: 12) {
+                        if !program.gpuSlots.isEmpty {
+                            Text("GPU " + program.gpuSlots.map(String.init).joined(separator: ", ") +
+                                 " · " + Fmt.mib(program.gpuMiB))
+                        }
+                        Text(Fmt.cpuUsage(program.cores, zh: zh))
+                            .frame(width: compact ? nil : metricWidth, alignment: .trailing)
+                        Text("\(Fmt.rss(program.rssGb)) RSS")
+                            .frame(width: compact ? nil : metricWidth, alignment: .trailing)
+                    }.foregroundStyle(LFGN.secondary)
+                }
+            }
+        }
+        .font(.system(size: 12).monospacedDigit())
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 36).padding(.trailing, 16).padding(.vertical, 10)
+        .background(LFGN.surfaceSub)
     }
 
     private func gpuUsage(_ user: UserUsage) -> some View {

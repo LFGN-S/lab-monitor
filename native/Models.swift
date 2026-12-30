@@ -48,11 +48,18 @@ struct Snapshot: Decodable {
     let gpus: [GPUMetrics]?
     let workflows: [WorkflowInfo]?
     let users: [UserUsage]?
-    let owners: [String]?
+    let sampleID: String?
+    let otherCount: Int?
+    let otherPreview: [LiveProcess]?
+
+    var prioritizedWorkflows: [WorkflowInfo] {
+        let rows = workflows ?? []
+        return rows.filter(\.hasWarning) + rows.filter { !$0.hasWarning }
+    }
 
     enum CodingKeys: String, CodingKey {
         case login, home, os, cpuName, tools, gpuStatus
-        case timestamp, hostname, user, cpu, memory, disk, gpus, workflows, users, owners
+        case timestamp, hostname, user, cpu, memory, disk, gpus, workflows, users, sampleID, otherCount, otherPreview
         case uptimeS = "uptime_s"
         case loadAvg = "load_avg"
     }
@@ -144,59 +151,17 @@ struct DiskMetrics: Decodable {
 }
 
 enum TaskView: String, CaseIterable {
-    case processes, snakemake, history
+    case current, history
+
     func label(_ zh: Bool) -> String {
-        switch self {
-        case .processes: return zh ? "实时进程" : "Live processes"
-        case .snakemake: return "Snakemake"
-        case .history: return zh ? "工作流历史" : "Workflow history"
-        }
+        self == .current ? (zh ? "当前" : "Current") : (zh ? "工作流历史" : "Workflow history")
     }
-}
-
-enum ProcessOwner: Hashable {
-    case mine, all, user(String)
-    func name(_ me: String) -> String? {
-        switch self {
-        case .mine: return me
-        case .user(let value): return value
-        case .all: return nil
-        }
-    }
-}
-
-enum ProcessSort: String, CaseIterable {
-    case cores, rss = "rss_gb", vram, pid, elapsed = "etimes", user, name = "short_cmd"
-    func label(_ zh: Bool) -> String {
-        switch self {
-        case .cores: return zh ? "CPU 核" : "CPU (cores)"
-        case .rss: return "RSS"
-        case .vram: return zh ? "显存" : "VRAM"
-        case .pid: return "PID"
-        case .elapsed: return zh ? "已运行" : "Elapsed"
-        case .user: return zh ? "用户" : "User"
-        case .name: return zh ? "进程" : "Process"
-        }
-    }
-}
-
-struct ProcessFilter: Equatable {
-    var owner: ProcessOwner = .mine
-    var gpu: String?
-    var workflow: String?
-    var workflowName: String?
-    var sort: ProcessSort = .cores
-    var descending = true
-    var query = ""
 }
 
 struct ProcessRequest: Encodable {
     let kind = "processes"
     let id = UUID()
-    let page: Int
-    let token, owner, gpu, workflow: String?
-    let sort, query: String
-    let descending: Bool
+    let sampleID: String
 }
 
 struct LiveProcess: Decodable, Identifiable {
@@ -205,27 +170,75 @@ struct LiveProcess: Decodable, Identifiable {
         let mib: Double?
     }
     let pid: Int
-    let user, stat, workflow: String?
+    let stat, workflow: String?
     let stamp: String
-    let args: String
+    let args: String?
     let shortCmd: String
-    let cores, rssGb: Double?
+    let cores, rssGb: Double
     let etimes: Int?
     let devices: [String: Device]
+    let active: Bool
     var id: String { "\(pid):\(stamp)" }
     var cards: [Device] { devices.values.sorted { $0.index < $1.index } }
+
+    var vram: Double? {
+        guard !devices.isEmpty, devices.values.allSatisfy({ $0.mib != nil }) else { return nil }
+        return devices.values.compactMap(\.mib).reduce(0, +)
+    }
+
+    func matches(_ text: String) -> Bool {
+        text.isEmpty || String(pid).contains(text) || shortCmd.localizedCaseInsensitiveContains(text)
+    }
+
     enum CodingKeys: String, CodingKey {
-        case pid, user, stat, workflow, stamp, args, cores, etimes, devices
+        case pid, stat, workflow, stamp, args, cores, etimes, devices, active
         case rssGb = "rss_gb", shortCmd = "short_cmd"
     }
 }
 
-struct ProcessPage: Decodable {
-    let page, limit, total: Int
-    let token: String?
-    let timestamp: Double?
-    let rows: [LiveProcess]
-    var pageCount: Int { max(1, (total + limit - 1) / limit) }
+enum ProcessSort: CaseIterable {
+    case cores, rss, vram, elapsed
+
+    private func value(_ row: LiveProcess) -> Double? {
+        switch self {
+        case .cores: return row.cores
+        case .rss: return row.rssGb
+        case .vram: return row.vram
+        case .elapsed: return row.etimes.map(Double.init)
+        }
+    }
+
+    func sorted(_ rows: [LiveProcess], ascending: Bool) -> [LiveProcess] {
+        rows.sorted { a, b in
+            let lhs = value(a), rhs = value(b)
+            if lhs == rhs { return a.pid < b.pid }
+            guard let lhs else { return false }
+            guard let rhs else { return true }
+            return ascending ? lhs < rhs : lhs > rhs
+        }
+    }
+}
+
+// A process belongs to one outermost run or to the independent list, never both.
+struct CurrentTasks {
+    let workflows: [WorkflowInfo]
+    private(set) var members: [String: [LiveProcess]] = [:]
+    private(set) var other: [LiveProcess] = []
+
+    init(workflows: [WorkflowInfo], rows: [LiveProcess]) {
+        self.workflows = workflows
+        for row in rows {
+            if let run = row.workflow { members[run, default: []].append(row) }
+            else { other.append(row) }
+        }
+    }
+
+    func workflows(matching text: String) -> [WorkflowInfo] {
+        guard !text.isEmpty else { return workflows }
+        return workflows.filter { wf in
+            wf.matches(text) || members[wf.id]?.contains { $0.matches(text) } == true
+        }
+    }
 }
 
 struct GPUMetrics: Decodable, Identifiable {
@@ -238,7 +251,11 @@ struct GPUMetrics: Decodable, Identifiable {
     let tempC: Double?
     let watts: Double?
     let limitW: Double?
-    let processCount: Int?
+    struct Owner: Decodable {
+        let user: String?
+        let mib: Double?
+    }
+    let owners: [Owner]?
 
     var id: Int { index }
 
@@ -252,47 +269,12 @@ struct GPUMetrics: Decodable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case index, name, processCount, watts, uuid
+        case index, name, owners, watts, uuid
         case utilPct = "util_pct"
         case usedMib = "used_mib"
         case totalMib = "total_mib"
         case tempC = "temp_c"
         case limitW = "limit_w"
-    }
-}
-
-struct ProcessRow: Decodable, Identifiable {
-    let pid: Int
-    let cores: Double
-    let rssGb: Double
-    let etimes: Int?
-    let shortCmd: String?
-    let args: String
-
-    var id: Int { pid }
-
-    var displayShortCmd: String {
-        if let shortCmd, !shortCmd.isEmpty { return shortCmd }
-        return args
-    }
-
-    // Keep paths and all arguments in args for the full view and clipboard.
-    var commandPreview: String {
-        let words = args.split(maxSplits: 8, whereSeparator: \.isWhitespace)
-        guard !words.isEmpty else { return displayShortCmd }
-        let summary = words.prefix(8).map { word -> String in
-            let pair = word.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            let value = pair.last ?? word
-            guard value.contains("/"), let file = value.split(separator: "/").last else { return String(word) }
-            return (pair.count == 2 ? String(pair[0]) + "=" : "") + file
-        }.joined(separator: " ")
-        return summary + (words.count > 8 ? " …" : "")
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case pid, cores, etimes, args
-        case rssGb = "rss_gb"
-        case shortCmd = "short_cmd"
     }
 }
 
@@ -316,13 +298,23 @@ struct WorkflowInfo: Decodable, Identifiable {
     let logAgeS: Int?
     let progressAt: Double?
     let errorSummary: String?
-    let children: [ProcessRow]?
     let gpuSlots: [Int]?
     let previousProgress: Bool?
     let runID: String?
 
     var id: String { runID ?? "\(pid)-\(start ?? "0")" }
-    var childCount: Int { max(children?.count ?? 0, (procCount ?? 1) - 1) }
+
+    func matches(_ text: String) -> Bool {
+        text.isEmpty || name.localizedCaseInsensitiveContains(text) || String(pid).contains(text)
+            || (rules ?? []).contains { $0.localizedCaseInsensitiveContains(text) }
+            || failedJobs?.keys.contains { $0.localizedCaseInsensitiveContains(text) } == true
+    }
+
+    func steps(_ zh: Bool) -> String {
+        guard let totalSteps, totalSteps > 0 else { return zh ? "暂无步数进度" : "Steps unavailable" }
+        let prefix = previousProgress == true ? (zh ? "上次确认 " : "Last seen ") : ""
+        return prefix + "\(finishedSteps.map(String.init) ?? "—") / \(totalSteps)" + (zh ? " 步" : " steps")
+    }
 
     var hasProgress: Bool {
         if let finishedSteps, let totalSteps, totalSteps > 0 {
@@ -358,7 +350,7 @@ struct WorkflowInfo: Decodable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case pid, start, name, cwd, status, cores, rules, children, gpuSlots, previousProgress, runID
+        case pid, start, name, cwd, status, cores, rules, gpuSlots, previousProgress, runID
         case rssGb = "rss_gb"
         case elapsedS = "elapsed_s"
         case procCount = "proc_count"
@@ -404,7 +396,7 @@ struct WorkflowSummary {
 }
 
 // Keep rows in place while details are open. Only retain IDs, never an old snapshot.
-struct WorkflowInspection {
+struct RowInspection {
     private(set) var expanded: Set<String> = []
     private var order: [String] = []
     private var lastIssue: [String: String] = [:]
@@ -427,6 +419,10 @@ struct WorkflowInspection {
         refresh(ids)
     }
 
+    mutating func reorder(_ ids: [String]) {
+        if !expanded.isEmpty { order = ids }
+    }
+
     mutating func refresh(_ ids: [String]) {
         let live = Set(ids)
         expanded.formIntersection(live)
@@ -435,7 +431,7 @@ struct WorkflowInspection {
         order = order.filter(live.contains) + ids.filter { !known.contains($0) }
     }
 
-    func rows(_ current: [WorkflowInfo]) -> [WorkflowInfo] {
+    func rows<Row: Identifiable>(_ current: [Row]) -> [Row] where Row.ID == String {
         guard !expanded.isEmpty else { return current }
         var live = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
         let kept = order.compactMap { live.removeValue(forKey: $0) }
@@ -479,7 +475,21 @@ struct RecentWorkflow: Decodable, Identifiable {
     }
 }
 
+struct ProgramUsage: Decodable, Identifiable {
+    let name: String
+    let count: Int
+    let cores, rssGb: Double
+    let gpuSlots: [Int]
+    let gpuMiB: Double?
+    var id: String { name }
+    enum CodingKeys: String, CodingKey {
+        case name, count, cores, gpuSlots, gpuMiB
+        case rssGb = "rss_gb"
+    }
+}
+
 struct UserUsage: Decodable, Identifiable {
+    let programs: [ProgramUsage]?
     let user: String
     let isMe: Bool
     let cores: Double
@@ -492,7 +502,7 @@ struct UserUsage: Decodable, Identifiable {
     var id: String { user }
 
     enum CodingKeys: String, CodingKey {
-        case user, cores, gpuSlots, gpuMiB
+        case user, cores, gpuSlots, gpuMiB, programs
         case isMe = "is_me"
         case rssGb = "rss_gb"
         case activeProcs = "active_procs"
@@ -778,7 +788,6 @@ struct CalendarRange: Equatable {
 enum UserSortColumn: String, CaseIterable {
     case cores
     case rss
-    case active
     case user
     case gpu
 }
@@ -1121,10 +1130,9 @@ struct NoticeRoute: Codable {
 struct WorkerMessage: Decodable {
     let state: MonitorState?
     let history: HistoryResponse?
-    let sparkline: [HistoryPoint]?
     let requestID: UUID?
     let workflows: WorkflowPage?
-    let processes: ProcessPage?
+    let processes: [LiveProcess]?
     let processError: Bool?
     let runs: [String]?
     let outcome: OutcomeTarget?

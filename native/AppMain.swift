@@ -550,7 +550,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if store.liveStatus != .online || store.state?.storageError != nil {
             store.selectedSection = .overview
         } else if let task = store.snapshot?.workflows?.first(where: { $0.hasWarning }) {
-            store.openWorkflow(task.id)
+            store.openCurrent(task.id)
         } else { store.selectedSection = .storage }
     }
     @objc func selectOverview() { store.selectedSection = .overview }

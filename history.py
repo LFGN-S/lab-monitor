@@ -591,20 +591,6 @@ class HistoryStore:
             self._last_query = (cache_key, start, end, data)
             return chart_data(data, start, end, step)
 
-    def sparkline(self):
-        # Overview needs three lines for six hours and no GPU/process data.
-        end = time.time()
-        with closing(read_only(self.db_path)) as db:
-            rows = db.execute("""SELECT ts, interval_s, mine_cores + others_cores, mem_used_gb,
-                                CASE WHEN disk_valid THEN disk_free_gb END FROM samples
-                                WHERE ts>=? AND ts<? ORDER BY ts""", (end-21600,end))
-            pts, last = [], None
-            for ts, interval, cpu, mem, disk in rows:
-                gap = last is not None and ts-last[0] > max(interval,last[1])*1.8+5
-                pts.append(dict(ts=ts, total_used_cores=cpu, mem_used_gb=mem, disk_free_gb=disk, gap=gap))
-                last = (ts, interval)
-            return pts
-
     def invalidate(self):
         # A separate local archive worker may have committed a manual cleanup.
         self._revision += 1

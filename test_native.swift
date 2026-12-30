@@ -77,16 +77,20 @@ enum NativeChecks {
         """.utf8))
         precondition(devices[0].utilPct == 0 && devices[0].vramPct == 100)
         precondition(devices[1].vramPct == 0 && devices[2].vramPct == nil)
-        let page = try JSONDecoder().decode(WorkerMessage.self, from: Data(#"""
-        {"processes":{"token":"stable","timestamp":1000,"page":0,"limit":100,"total":203,
-          "rows":[{"pid":9,"stamp":"init:1","user":"user2","args":"","short_cmd":"python3",
-            "devices":{"b":{"index":1,"mib":0},"a":{"index":0,"mib":42}}},
-            {"pid":11,"stamp":"1000","args":"","short_cmd":"—","devices":{"a":{"index":0}}}]}}
+        let processes = try JSONDecoder().decode(WorkerMessage.self, from: Data(#"""
+        {"processes":[
+          {"pid":9,"stamp":"a:1","args":"index job","short_cmd":"index","workflow":"100-start-a",
+           "cores":2,"rss_gb":1,"active":true,"devices":{"b":{"index":1,"mib":0},"a":{"index":0,"mib":42}}},
+          {"pid":11,"stamp":"a:2","short_cmd":"python","cores":1,"rss_gb":2,"active":true,
+           "devices":{"a":{"index":0}}},
+          {"pid":12,"stamp":"a:3","args":"bash wait.sh","short_cmd":"bash wait.sh","cores":0,"rss_gb":0.02,
+           "active":false,"devices":{}}]}
         """#.utf8)).processes!
-        precondition(page.pageCount == 3 && page.rows[0].cards.map(\.index) == [0,1])
-        precondition(page.rows[0].cards[1].mib == 0 && page.rows[1].cards[0].mib == nil)
-        precondition(page.rows[1].user == nil && page.rows[1].cores == nil)
-        precondition(ProcessOwner.mine.name("sample") == "sample" && ProcessOwner.all.name("sample") == nil)
+        precondition(processes[0].cards.map(\.index) == [0,1] && processes[0].vram == 42)
+        precondition(processes[1].vram == nil && processes[2].vram == nil)
+        precondition(ProcessSort.vram.sorted(processes, ascending: true).first?.pid == 9)
+        precondition(ProcessSort.rss.sorted(processes, ascending: false).first?.pid == 11)
+        precondition(ProcessSort.cores.sorted(processes, ascending: true).first?.pid == 12)
         let times = try JSONDecoder().decode([RecentWorkflow].self, from: Data(#"""
         [{"name":"example","status":"failed","ended":18000,"last_seen":10000},
          {"name":"example","status":"unknown","ended":18000}]
@@ -111,7 +115,7 @@ enum NativeChecks {
         precondition(WorkflowSummary([warning]).errors == 1)
         precondition(WorkflowSummary([stalled]).errors == 0 && WorkflowSummary([stalled]).hasWarning)
         let another = try task(501, "warning", 2, "error")
-        var jumping = WorkflowInspection()
+        var jumping = RowInspection()
         let issues = [a, warning, b, another, stalled]
         precondition(jumping.nextIssue("error", in: issues) == warning.id)
         jumping.reveal(warning, in: issues.map(\.id))
@@ -132,9 +136,11 @@ enum NativeChecks {
         """.utf8))
         precondition(partial.ruleText(failed: false, detail: false) == nil)
         precondition(partial.ruleText(failed: true, detail: true) == "render")
-        let cmd = "/opt/env/bin/python -u /tmp/scripts/test.py --file=/long/name.tsv --threads 4"
-        let proc = ProcessRow(pid: 1, cores: 1, rssGb: 0, etimes: 1, shortCmd: "python test.py", args: cmd)
-        precondition(proc.commandPreview == "python -u test.py --file=name.tsv --threads 4" && proc.args == cmd)
+        let current = CurrentTasks(workflows: [a,b], rows: processes)
+        precondition(current.members[a.id]?.map(\.pid) == [9] && current.other.map(\.pid) == [11,12])
+        precondition(current.workflows(matching: "INDEX").map(\.id) == [a.id])
+        precondition(current.workflows(matching: "9").map(\.id) == [a.id])
+        precondition(current.other.filter { $0.matches("Wait") && !$0.active }.first?.pid == 12)
         precondition(Fmt.rss(0.25) == "256 MiB" && Fmt.rss(1) == "1 GiB")
         precondition(Fmt.rss(0) == "0 MiB" && Fmt.rss(0.0002) == "<1 MiB" && Fmt.rss(nil) == "—")
         precondition(Fmt.cpuUsage(1, zh: false) == "1 core" && Fmt.cpuUsage(2, zh: true) == "2 核")
@@ -147,7 +153,7 @@ enum NativeChecks {
         precondition(!batch.append(profile: profile.id, now: minute.addingTimeInterval(60)))
         precondition(batch.body(false) == "2 workflows completed" && batch.body(true) == "2 个工作流已完成")
         let busy = try task(200, "start-b", 16), next = try task(300, "start-c", 2)
-        var inspection = WorkflowInspection()
+        var inspection = RowInspection()
         inspection.toggle(b.id, in: [a.id, b.id])
         let refreshed = [next, busy, a]
         inspection.refresh(refreshed.map(\.id))
@@ -283,26 +289,20 @@ enum NativeChecks {
         store.selectedSection = .trends
         precondition(store.plot?.id == cached && !store.loadingHistory)
         store.selectedSection = .overview
-        store.openWorkflow(b.id)
-        precondition(store.selectedSection == .workflows && store.workflowTarget == b.id && store.taskView == .snakemake)
-        store.openProcesses(owner: .mine, workflow: b)
-        precondition(store.processFilter.workflow == b.id)
-        store.returnFromProcesses()
-        precondition(store.taskView == .snakemake && store.workflowTarget == b.id && store.processFilter.workflow == nil)
-        store.selectedSection = .overview
-        store.processFilter.query = "saved"
-        store.openProcesses(gpu:"GPU-a",sort:.vram)
-        precondition(store.taskView == .processes && store.processFilter.owner == .all && store.processFilter.gpu == "GPU-a")
-        store.returnFromProcesses()
-        precondition(store.selectedSection == .overview && store.taskView == .snakemake)
-        precondition(store.processFilter.query == "saved" && store.processFilter.gpu == nil && store.processOrigin == nil)
+        store.openCurrent(b.id)
+        precondition(store.selectedSection == .workflows && store.workflowTarget == b.id && store.taskView == .current)
+        store.finishReveal()
+        precondition(store.workflowTarget == nil)
+        store.openCurrent(b.id)
         store.selectedSection = .users
+        precondition(store.workflowTarget == nil && store.currentTasks == nil)
         store.userQuery = "other"
         store.userSort = .gpu
-        store.openProcesses(owner: .user("other"))
-        store.returnFromProcesses()
-        precondition(store.selectedSection == .users && store.userSort == .gpu && store.userQuery == "other")
-        store.openProcesses(owner: .user("other"))
+        store.openCurrent()
+        precondition(store.taskView == .current && store.workflowTarget == nil)
+        precondition(store.userSort == .gpu && store.userQuery == "other")
+        precondition(TaskView.allCases == [.current, .history])
+        precondition(SidebarSection.workflows.title(zh: false) == "Tasks")
         let target=OutcomeTarget(pid: 42, time: 123456)
         var resultsBatch = CompletionBatch(profile: profile, detail: "example", now: minute, outcome: target)
         let nextTarget = OutcomeTarget(pid: 43, time: 123457)
@@ -311,7 +311,7 @@ enum NativeChecks {
         let decoded = try JSONDecoder().decode(NoticeRoute.self, from: JSONEncoder().encode(destination))
         precondition(decoded.outcomes == [target,nextTarget])
         store.navigate(NoticeRoute(profile:profile.id,event:"ruleError",runs:["finished"]))
-        precondition(store.notifiedRuns == ["finished"] && store.taskView == .history && store.processOrigin == nil)
+        precondition(store.notifiedRuns == ["finished"] && store.taskView == .history && store.workflowTarget == nil)
         store.navigate(NoticeRoute(profile:profile.id,event:"failed",outcomes:[target]))
         precondition(store.taskView == .history && store.taskFilter == "failed" && store.outcomeTargets == [target])
         store.navigate(NoticeRoute(profile:other.id,event:"disk"))

@@ -1,24 +1,24 @@
-# Lab Monitor 3.2.0
+# Lab Monitor 3.3.0
 
-Lab Monitor is a read-only macOS app for following computational work on a shared Linux server. Check capacity, identify visible processes, follow your Snakemake workflows and investigate alerts from the same sample. The app monitors one selected server at a time and leaves remote jobs under the owner's control.
+Lab Monitor is a read-only macOS app for following computational work on a shared Linux server. Check available capacity, follow your own tasks and see how users share CPU, memory and GPUs. The app monitors one selected server at a time and leaves remote jobs under the owner's control.
 
 ## Product scope and navigation
 
-Five destinations share the same sample. Use ⌘1 through ⌘5 to switch pages while the dashboard is active. Device cards and user rows open a filtered view of the same process list.
+Five destinations share the same sample. Use ⌘1 through ⌘5 to switch pages while the dashboard is active. Tasks follows the monitored account. Users groups shared resource use by account and program.
 
 | Page | Question | Responsibility |
 | --- | --- | --- |
-| Overview | Is there capacity, and what needs attention? | Host resources, device readings, freshness and clickable alert counts. Process names, PIDs, commands and individual workflow rows belong in Tasks. |
-| Tasks | What is running, and what happened to my workflows? | Live processes for the monitored user or the visible host, grouped Snakemake runs and searchable local workflow history. |
+| Overview | Is there capacity, and what needs attention? | Idle CPU, available memory, free volume space, GPU readings and owners, and a summary of your current work. |
+| Tasks | What am I running, and what happened to my workflows? | Snakemake runs with their processes, other personal processes and searchable local workflow history. |
 | Trends | When did resource use change? | Synchronized time ranges, per-device comparisons, sample gaps and summary ranges. |
-| Users | Who is using the server? | Per-user CPU, RSS, visible process counts and attributable GPU memory, with links to Tasks. |
+| Users | Who is using the server? | Per-user CPU, RSS and attributable GPU memory. Expand a user to see active programs and process counts in place. |
 | Storage | Which volume or directory needs attention? | Shared volume capacity, changes and alert threshold, plus a separately timed personal directory scan with coverage status. |
 
 ### Design goals and operating limits
 
 1. Keep live readings useful during local history failures. Protect previous observations from truncated logs, time changes, overlapping summaries and stale date caches. Display the evidence for progress, outcomes and completion times.
-2. Use one process inventory per successful sample. Search and sort before paging. Count a process once even when it uses several cards. Keep workflow counts separate from process counts. Show device utilization independently of the memory attributed to each visible compute process.
-3. Route resource cards, workflow alerts and notifications to the relevant view. Offer optional early rule-error warnings, recovery after sleep or network changes, and on-demand detail for longer trends.
+2. Use one process inventory per successful sample. Group every known workflow member before choosing the short preview. Count a process once even when it uses several cards. Keep workflow counts separate from process counts. Show device utilization independently of the memory attributed to each visible compute process.
+3. Open the relevant task, history result or storage page directly from an alert. Offer optional early rule-error warnings, recovery after sleep or network changes, and on-demand detail for longer trends.
 
 Visibility depends on the SSH account, operating system permissions and driver reporting. A process that starts and ends between samples can be missed. Lab Monitor does not install a continuous job recorder or infer outcomes for unseen jobs. Only the monitored user's Snakemake runs have workflow history. General process details are for live inspection.
 
@@ -31,7 +31,7 @@ The native SwiftUI dashboard runs a bundled Python worker over private pipes. No
 | `native/AppMain.swift` | Windows, keyboard shortcuts, menu bar, wake and network events, local notification delivery and routing. |
 | `native/MonitorStore.swift` | Owns the selected profile, worker session, foreground queries, chart cache, freshness and diagnostics. A new session rejects messages from a retired worker. |
 | `native/Models.swift` | Shared message types, display units, workflow identity, selection and notification batches. |
-| `server.py` | Uses system OpenSSH to sample the host, validate identity, correlate process trees and GPU reports, classify workflows, and serve pages from memory. |
+| `server.py` | Uses system OpenSSH to sample the host, validate identity, correlate process trees and GPU reports, classify workflows, and serve personal process details from memory. |
 | `history.py` | Maintains each profile's SQLite database, migration, time-series indexes, local result queries, retention and CSV export. |
 | `native/*View.swift` and `native/Components.swift` | Render the five destinations, settings and shared controls. A view change requests different local data without starting another SSH session. |
 
@@ -41,7 +41,7 @@ The worker collects host counters, volume readings, GPU devices and compute proc
 
 The worker associates each visible process with its user and, where possible, the monitored user's outermost Snakemake ancestor. A run identifier survives refreshes and restarts through the active-run cache. A changed boot ID or kernel start tick separates reused PIDs. An unavailable duration is shown as a dash. Driver-reported PIDs missing from the process table keep their GPU readings with unknown ownership. GPU UUIDs distinguish physical cards even when a slot is reused. Card utilization belongs to the device. User attribution is limited to memory reported for visible compute PIDs.
 
-The current inventory stays in worker memory. Live process queries use their own request identifiers and can pin one additional sample for inspection. Chart and workflow history queries share a separate coalescing reader. Hiding or minimizing the dashboard releases process pages and suspends range queries while sampling continues. A completed custom date range is queried again after its upper boundary passes. Changes to archived history invalidate cached plots.
+The worker builds GPU owners, program summaries and the personal preview from one inventory. It keeps the monitored account's process list in memory. Only the visible Current tab requests the list with full commands. Request and sample IDs tie replies to the correct sample. Hiding or minimizing the dashboard releases personal process details and suspends range queries while sampling continues. Chart and workflow history queries share a coalescing reader. A completed custom date range is queried again after its upper boundary passes. Changes to archived history invalidate cached plots.
 
 ### Failure handling
 
@@ -61,12 +61,12 @@ Settings opens centered over the dashboard, adjusting at display edges to stay v
 - **General** controls language, theme, detail zoom, landing page, launch at login and menu bar. System language selects Simplified Chinese for Chinese locales and English otherwise. Zoom shortcuts are ⌘+ or ⌘=, ⌘− and ⌘0. The Edit menu routes standard editing shortcuts to the focused field. The menu bar can include the CPU percentage. The icon signals connection loss or outstanding alerts, with shortcuts to refresh and review issues.
 - **Launch at login** is optional. Enable it in General to start monitoring with just the menu bar icon after login. Choose **Open Dashboard** or open the app manually to bring up the window and Dock icon. If you usually hide the menu bar icon, it remains available until you open the dashboard. The switch reflects macOS login item status. If approval is needed, use the System Settings button. Demo mode cannot change login items.
 - **Monitoring** offers 15, 30, 60, 120 or 300 second samples, manual or periodic directory scans, per-server history and notification preferences. Apply sampling changes explicitly. Completions for the active server are grouped by the minute in which they arrive. One result keeps its task name. Several results share a count. Failures and other alerts are sent immediately. Delivery depends on macOS permission and Focus.
-- **Overview** shows six-hour resource curves with gaps for missed readings. Each GPU has separate utilization and VRAM meters. Select the CPU or memory card to sort all visible processes by cores or RSS. Select a GPU to see its visible compute processes across users, or the volume to open Storage. Alert counts open the matching workflow or volume. The sidebar badge counts active workflows.
-- **Tasks → Live processes** starts with the monitored user. Choose **All visible**, another user, a GPU or all GPUs. Search by PID, short process name or user. Results include waiting and low-CPU processes. A page holds up to 100 rows. Inspecting a row holds that snapshot while the details are open. Paging keeps the snapshot even if you return to the first page. Use **Resume live** to see the newest readings. Opening a GPU from Overview sorts by memory on that card. Expand a row to see additional devices. Only the monitored user's rows expose full arguments.
-- **Back to Overview**, **Back to Users** and **Back to Snakemake** return from a linked process list. The app restores the previous process filters and remembers the user table's search and sort within the current server session. Leaving the list releases the held sample.
-- **Tasks → Snakemake** keeps workflow order stable while details are open. Expand a workflow to copy its directory or log path, inspect up to five children and see the total child count. **Related processes** opens the full process group including the parent. Command previews shorten paths. Copy uses the full command. RSS below 1 GiB is shown in MiB.
-- **Tasks → Workflow history** searches workflow names and filters by status and the local date the outcome was observed. Notification filters can be cleared to return to the full list.
-- **Users** summarizes CPU, RSS, attributable VRAM and active versus visible process counts. A user with visible GPU activity remains in the summary even at low CPU and RSS. Select a user to see their processes. The live inventory also includes users below the summary thresholds.
+- **Overview** shows remaining capacity on the CPU, memory and storage bars. Select the volume to open Storage. GPU bars show device utilization and used VRAM. Each device lists visible compute memory owners with your account first. A missing process list, an unknown owner and a report with no visible compute processes are separate states. Device totals can differ from attributed memory.
+- **My tasks** on Overview shows up to three workflows, with errors and possible stalls first. Without workflows it shows up to three active personal processes, prioritizing GPU use. Select the heading to open Current or a workflow row to expand it directly. Use Trends for six-hour curves.
+- **Tasks → Current** groups each visible Snakemake parent with its descendants. Expand a workflow to see running and failed rules, copy the working directory or log path and inspect all associated processes. Other processes appear separately. Expand a process to view its state and copy its full command. Readings refresh while you inspect a row. Surviving rows keep their order until you close the details or choose another sort.
+- **Low-usage processes** are folded in the independent list. A process counts as active at 0.05 CPU cores, 0.1 GiB RSS or any reported GPU compute allocation. These thresholds govern presentation. Waiting and low-usage processes remain available. Select a column heading to sort by cores, RSS, VRAM or elapsed time. Use the magnifier or ⌘F to search all personal rows by workflow, rule, program or PID. Matching children appear in their workflow.
+- **Tasks → Workflow history** searches workflow names and filters by outcome and the local date the result was observed. The calendar opens date controls. Notification filters can be cleared to return to the full list. Only Snakemake outcomes have history.
+- **Users** shows CPU, RSS and attributable VRAM totals for the monitored account and other visible accounts using at least 0.05 cores, 0.2 GiB RSS or a GPU. Expand a row to compare active and visible counts and see active programs grouped by executable name. Counts refer to processes. A single process can use several devices. Other accounts' command arguments stay out of the dashboard.
 - **Trends** covers 6 hours to 90 days, plus custom local calendar dates. The selected range controls what you see and has no effect on retention. Hover or drag to compare the plots at one time. The shared header shows the selected time or interval and sample count. A bracketed range beside a mean gives the minimum and maximum in that interval. Expand the sensor section for one-minute load, GPU temperature and power. A refresh keeps the selected instant while it remains available. Missing data breaks the curve. GPU comparisons use device UUIDs to distinguish cards that reuse a slot.
 - **GPU charts** show GPU 0 in solid blue and GPU 1 in dashed violet. Both colors match Overview. With more than two devices, choose either comparison slot independently. The black and gold pair compares personal and total CPU or memory.
 - **Storage** reuses the local 24-hour trend. Red sections show free space below the current limit. Historical thresholds were never recorded. The personal directory table uses a separate scan time and reports each directory's share of the personal total. It lists the largest entries returned by the scan. Older cached sizes rounded to zero appear as <0.01 GiB. A partial scan shows the available entries without a total or percentages. The last complete scan stays cached. Failed or truncated scans cannot replace it.
@@ -75,7 +75,7 @@ Settings opens centered over the dashboard, adjusting at display edges to stay v
 
 ## Reading workflow status
 
-The gray sidebar count includes all active workflows. An amber triangle flags workflows with errors or possible stalls. Hover over the count for a breakdown. Overview, Tasks and the menu bar show how many workflows are affected. Click an amber count to open the matching workflow. Click it again in Snakemake to cycle through the others.
+The gray sidebar count includes all active workflows. An amber triangle flags workflows with errors or possible stalls. Hover over the count for a breakdown. Overview puts affected workflows first. Select an amber count in Current to cycle through matching workflows.
 
 - **Running with errors** means a live workflow logged a job error. Independent jobs may still run. Parallel jobs of the same rule are distinguished by job ID. A new attempt supersedes the previous failure for that ID.
 - **Possibly stalled** means the workflow is using less than 0.05 CPU cores and the log has been quiet for over 15 minutes. This can also happen while waiting for other work. Linked GPUs are shown for context. An allocation alone cannot establish progress.
@@ -114,6 +114,8 @@ The remote host needs Bash, Linux procfs and compatible ps/coreutils. Personal s
 
 The app stores `config.json` and `history/<profile UUID>.db` under `~/Library/Application Support/Lab Monitor`. Keep this directory private. Live monitoring can cache host details, paths and process arguments. The long-term workflow table stores task labels, times, status, progress and peak resource usage. It excludes command lines, working directories and log files. Error excerpts are excluded from exports and expire on successful sampling after the profile's short retention period (1, 3 or 7 days, default 7).
 
+Version 3.3 uses the same configuration, profiles, history schema and retention policies as 3.2. Keep the native app and bundled worker together when upgrading. Quit the earlier instance before starting the new version against the same history.
+
 Version 3.2 keeps existing profile IDs, sampling intervals and retention policies. The prior `workflows` navigation key still opens Tasks. The workflow table gains optional last-seen times and opaque run identifiers for notification lookup. Existing result timestamps retain their original observation meaning. The migration runs transactionally and can be reopened safely.
 
 To roll back, quit Lab Monitor and keep the current support directory in a separate safe location. Restore the prior app together with its matching pre-upgrade configuration and history directory. Restoring a backup alone cannot bring back samples collected after that backup.
@@ -144,21 +146,20 @@ open -n "dist/Lab Monitor.app" --args --demo
 
 Demo mode uses simulated data, isolated temporary history and no SSH or notifications. The build runs the Python suite and a standalone Swift test executable in a temporary directory. Tests cover migration, saved identities, cancellation, malformed messages, EOF, profile changes, SSH alias parsing, retry timing, sampling, GPU identities, retention and workflow tracking.
 
-### 3.2.0 verification
+### 3.3.0 verification
 
-The release passed all 44 Python tests and the native Swift checks. Additional checks used disposable databases and simulated telemetry.
+All 45 Python tests and the native Swift checks passed on Apple silicon running macOS 27.3.1. The build verified the ad hoc signature. Additional checks used simulated telemetry and disposable history.
 
 | Area | Checks and results |
 | --- | --- |
-| Data preservation | Reopened an upgraded 3.1.4 database copy twice. SQLite integrity checks passed. Configuration bytes and all original columns in samples, devices, workflow results, history blocks and cached values matched. Both CSV exports had the expected record counts. All six preset trend ranges agreed with direct SQL queries for sample counts, means and extrema. |
-| Reliability | Simulated long logs, local write failures, a backward clock change and a custom date range that closed while hidden. Confirmed that earlier progress survived truncation, storage failures stayed separate from connectivity, archived data survived overlap and the closed range refreshed on reopening. |
-| Navigation | Confirmed that moving forward and back through process pages while new samples arrived kept a single snapshot. Resuming switched to current data. Resource, user and related-process links restored the prior filters on return. |
-| Interface | Inspected native SwiftUI views offscreen in Chinese and English, with light and dark appearances, narrow windows and zoom. Checked multiple GPUs, incomplete directory scans, stale readings, validation errors and chart readouts. Simulated notification grouping, deduplication and navigation without delivering system alerts. |
-| Installed app | On Apple silicon running macOS 27.3.1, verified the extracted bundle's signature and minimum OS metadata. Read-only sampling confirmed that the paged inventory contained unique PIDs, per-GPU counts matched and other users' arguments stayed hidden. After replacement, the app preserved existing records and continued sampling on schedule. |
+| Personal scope | In a sample with 1,508 visible processes, the personal list held five rows. Four were active, one was folded and Overview showed three. A separate case grouped all 13 members of a workflow and retained more than 200 independent rows. A replaced sample identifier was rejected. |
+| Shared resources | Repeated GPU reports for one PID counted once per device. Tests distinguished zero memory from unknown memory, unknown owners, an empty compute list and an unavailable list. Other users' script paths and arguments stayed out of the summaries. |
+| Refresh and navigation | The bundled demo worker and native store kept workflow IDs stable across a refresh while CPU readings changed. Hiding released personal details and restoring reloaded them. Workflow detail and history navigation, search matching, sorting and notification routes were checked. |
+| Layout | Inspected offscreen SwiftUI renders in English and Chinese with light and dark appearances, including 480, 760 and 990 point detail areas. A narrow history row clipped the end interval during review. It now wraps the time onto its own line when needed. |
+| Installed upgrade | Replaced 3.2.0 after making a private backup. The installed app reconnected over SSH, refreshed manually and sampled on the configured schedule. SQLite integrity passed. The original configuration, server identity, raw readings, device rows, permanent summaries and workflow outcomes were preserved. |
+| Live dashboard | Checked GPU owners, a single low-space warning, grouped user programs, personal process folding, RSS sorting and history pagination. Fixed initial search focus and confirmed that ⌘F followed by typing found a folded process in Current. |
 
-The deployment target is macOS 14.0. Startup on macOS 14, real sleep and network transitions, system notification delivery and energy savings were not measured. Earlier testing on macOS 27.3 found AppKit geometry warnings in the system sharing indicator during window sharing.
-
-Earlier release measurements remain in the tagged READMEs. Use `git show v3.1.4:README.md` for the previous test history and trend benchmarks.
+The deployment target is macOS 14.0. The live check used independent processes. Active Snakemake groups and notification routes were tested with simulated data. These checks did not exercise macOS 14 or system notification delivery. Earlier verification results are in the tagged READMEs.
 
 ## License
 

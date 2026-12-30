@@ -366,11 +366,79 @@ def parse_gpus(sections, procs, me):
             proc = procs.get(pid, {})
             cards[row[0]]["processes"].append(dict(
                 pid=pid, user=proc.get("user"), is_me=proc.get("user") == me,
-                command=proc.get("short_cmd") if proc.get("user") == me else proc.get("executable"),
                 used_mib=number(row[2])))
     except (csv.Error, ValueError):
         return []
     return sorted(cards.values(), key=lambda card: card["index"])
+
+
+def active_process(row):
+    return row["cores"] >= 0.05 or row["rss_gb"] >= 0.1 or bool(row["devices"])
+
+
+def user_summaries(rows, me):
+    """Count each PID once. Only active executables contribute to program groups."""
+    def usage():
+        return dict(cores=0.0, rss_gb=0.0, count=0, gpuSlots=set(), gpuMiB=0)
+
+    def add(summary, row):
+        summary["count"] += 1
+        summary["cores"] += row["cores"]
+        summary["rss_gb"] += row["rss_gb"]
+        for device in row["devices"].values():
+            summary["gpuSlots"].add(device["index"])
+            value = device["mib"]
+            if value is None or summary["gpuMiB"] is None:
+                summary["gpuMiB"] = None
+            else:
+                summary["gpuMiB"] += value
+
+    def finish(summary):
+        summary["cores"] = round(summary["cores"], 2)
+        summary["gpuSlots"] = sorted(summary["gpuSlots"])
+        if not summary["gpuSlots"]:
+            summary["gpuMiB"] = None
+        return summary
+
+    users = {}
+    for row in rows:
+        name = row["user"]
+        if name is None:
+            continue
+        if name not in users:
+            users[name] = dict(usage(), user=name, is_me=name == me, active_procs=0, programs={})
+        user = users[name]
+        add(user, row)
+        if active_process(row):
+            user["active_procs"] += 1
+            programs = user["programs"]
+            program = row.get("executable") or row["short_cmd"].partition(" ")[0] or "—"
+            if program not in programs:
+                programs[program] = dict(usage(), name=program)
+            add(programs[program], row)
+
+    result = []
+    for user in users.values():
+        if user["is_me"] or user["cores"] >= 0.05 or user["rss_gb"] >= 0.2 or user["gpuSlots"]:
+            user["total_procs"] = user.pop("count")
+            user["programs"] = sorted((finish(g) for g in user["programs"].values()),
+                                      key=lambda g: (not g["gpuSlots"], -g["cores"], -g["rss_gb"], g["name"]))
+            result.append(finish(user))
+    return sorted(result, key=lambda u: (-u["cores"], -u["rss_gb"], u["user"]))
+
+
+def gpu_owners(apps, me):
+    """Unknown compute visibility, no compute PIDs and unowned PIDs are distinct."""
+    if apps is None:
+        return None
+    owners = {}
+    for app in {item["pid"]: item for item in apps}.values():
+        name = app["user"]
+        owner = owners.setdefault(name, dict(user=name, mib=0))
+        value = app["used_mib"]
+        owner["mib"] = None if value is None or owner["mib"] is None else owner["mib"] + value
+    return sorted(owners.values(), key=lambda u: (u["user"] != me, u["user"] is None,
+                                                 -(u["mib"] or 0), u["user"] or ""))
 
 
 def process_age(seconds, ticks, hz, uptime, now):
@@ -642,8 +710,6 @@ def parse_probe_output(
         else:
             status = "running"
 
-        child_rows = sorted((p for p in members if p["pid"] != root_pid),
-                            key=lambda x: (x["cores"], x["rss_gb"]), reverse=True)[:5]
         devices = sorted({d["index"] for p in members for d in gpu_by_pid.get(p["pid"], {}).values()})
 
         workflows.append(
@@ -671,53 +737,13 @@ def parse_probe_output(
                 "latest_rule": meta_info.get("latest_rule"),
                 "log_file": meta_info.get("log_file", ""),
                 "log_age_s": log_age_s,
-                "children": child_rows,
             }
         )
 
     workflows.sort(key=lambda w: (w["cores"], w["rss_gb"]), reverse=True)
-    user_map: dict[str, dict[str, Any]] = {}
     for p in procs.values():
-        u = p["user"]
-        entry = user_map.setdefault(
-            u,
-            {
-                "user": u,
-                "is_me": u == me,
-                "cores": 0.0,
-                "rss_gb": 0.0,
-                "active_procs": 0,
-                "total_procs": 0,
-                "gpuSlots": set(),
-                "gpuMiB": 0,
-            },
-        )
-        entry["cores"] += p["cores"]
-        entry["rss_gb"] += p["rss_gb"]
-        entry["total_procs"] += 1
-        for device in gpu_by_pid.get(p["pid"], {}).values():
-            entry["gpuSlots"].add(device["index"])
-            v = device["mib"]
-            entry["gpuMiB"] = None if v is None or entry["gpuMiB"] is None else entry["gpuMiB"] + v
-        if p["cores"] >= 0.05 or p["rss_gb"] >= 0.1 or p["pid"] in gpu_by_pid:
-            entry["active_procs"] += 1
-
-    users_list: list[dict[str, Any]] = []
-    for entry in user_map.values():
-        if entry["is_me"] or entry["cores"] >= 0.05 or entry["rss_gb"] >= 0.2 or entry["gpuSlots"]:
-            users_list.append(
-                {
-                    "user": entry["user"],
-                    "is_me": entry["is_me"],
-                    "cores": round(entry["cores"], 2),
-                    "rss_gb": round(entry["rss_gb"], 2),
-                    "active_procs": entry["active_procs"],
-                    "total_procs": entry["total_procs"],
-                    "gpuSlots": sorted(entry["gpuSlots"]),
-                    "gpuMiB": entry["gpuMiB"] if entry["gpuSlots"] else None,
-                }
-            )
-    users_list.sort(key=lambda u: (u["cores"], u["rss_gb"]), reverse=True)
+        p["devices"] = gpu_by_pid.get(p["pid"], {})
+    users_list = user_summaries(procs.values(), me)
 
     my_cores = sum(p["cores"] for p in procs.values() if p["user"] == me)
     proc_others = sum(p["cores"] for p in procs.values() if p["user"] != me)
@@ -729,11 +755,11 @@ def parse_probe_output(
         # Keep the full list in worker memory, separate from the dashboard pipe
         # and the persisted workflow cache. Never guess an owner for a GPU-only PID.
         for pid in gpu_by_pid.keys() - procs.keys():
-            procs[pid] = dict(pid=pid, user=None, cores=None, rss_gb=None, short_cmd="—", args="")
-        for pid, p in procs.items():
+            procs[pid] = dict(pid=pid, user=None, cores=None, rss_gb=None, short_cmd="—", args="",
+                              devices=gpu_by_pid[pid])
+        for p in procs.values():
             start = p.get("start")
             p["stamp"] = meta.get("boot", "") + ":" + start if start else str(now_s)
-            p["devices"] = gpu_by_pid.get(pid, {})
             inventory.append(p)
     gpu_status = next(iter(sections.get("GPU_STATUS", [])), "ok" if cards else "absent")
     snapshot = {
@@ -879,8 +905,7 @@ class LabMonitorService:
         self._prev_ticks: dict[int, tuple[int, float, str]] = {}
         self._prev_total_cpu: tuple[int, int, int] | None = None
         self._latest_snapshot: dict[str, Any] | None = None
-        self._inventory = None
-        self._page_snapshot = None
+        self._personal = []
         self._pending_results = []
         self._storage_error = None
         self._saved_at = None
@@ -906,64 +931,38 @@ class LabMonitorService:
 
     def _publish(self, snap, rows, probe_ms):
         runs = {w["pid"]: w["runID"] for w in snap["workflows"] if "runID" in w}
-        for row in rows:
-            row["workflow"] = runs.get(row.get("root"))
-        # The dashboard only needs counts. Names, commands and GPU ownership
-        # are available through the bounded, on-demand process query.
+        me = snap["user"]
         for card in snap["gpus"]:
-            apps = card.pop("processes", None)
-            card["processCount"] = len({p["pid"] for p in apps}) if apps is not None else None
-        snap["owners"] = sorted({p["user"] for p in rows if p.get("user")})
+            card["owners"] = gpu_owners(card.pop("processes", None), me)
+
+        # Group the whole inventory before choosing a short dashboard preview.
+        # Only the current Tasks view requests personal commands over the pipe.
+        personal = []
+        for row in rows:
+            if row["user"] == me:
+                row["workflow"] = runs.get(row.get("root"))
+                row["active"] = active_process(row)
+                personal.append(row)
+        other = [p for p in personal if not p["workflow"] and p["active"]]
+        snap["otherCount"] = len(other)
+        snap["otherPreview"] = []
+        if not snap["workflows"]:
+            other.sort(key=lambda p: (not p["devices"], -p["cores"], -p["rss_gb"], p["pid"]))
+            snap["otherPreview"] = [{k: p[k] for k in ("pid", "stamp", "short_cmd", "cores", "rss_gb", "devices", "active")}
+                                    for p in other[:3]]
+        snap["sampleID"] = uuid.uuid4().hex
         with self._lock:
-            self._inventory = (uuid.uuid4().hex, snap["timestamp"], rows)
+            self._personal = personal
             self._latest_snapshot = snap
             self._received = time.time()
             self._last_probe_ms = probe_ms
             self._last_error = None
 
-    def processes(self, request):
-        """Filter the whole visible sample first. Navigation pins a single snapshot."""
-        token = request.get("token")
-        if token and (not self._page_snapshot or token != self._page_snapshot[0]):
-            raise ValueError("Process snapshot expired")
-        if not token:
-            with self._lock:
-                self._page_snapshot = self._inventory
-        if not self._page_snapshot:
-            return dict(page=0, limit=100, total=0, rows=[])
-        token, at, rows = self._page_snapshot
-        owner, gpu = request.get("owner"), request.get("gpu")
-        workflow = request.get("workflow")
-        query = request.get("query", "").strip().casefold()
-        sort = request.get("sort", "cores")
-        if sort not in ("cores", "rss_gb", "vram", "pid", "etimes", "user", "short_cmd"):
-            raise ValueError("Invalid sort column")
-        def matches(p):
-            return ((owner is None or p["user"] == owner)
-                    and (not workflow or p.get("workflow") == workflow)
-                    and (not gpu or (p["devices"] if gpu == "*" else gpu in p["devices"]))
-                    and (not query or query in f"{p['pid']} {p['user'] or ''} {p['short_cmd']}".casefold()))
-        def key(p):
-            if sort == "vram":
-                values = [d["mib"] for uid,d in p["devices"].items() if gpu in (None, "*", uid)]
-                return sum(values) if values and None not in values else None
-            value = p.get(sort)
-            return value.casefold() if isinstance(value, str) else value
-        known, missing = [], []
-        for p in rows:
-            if matches(p):
-                value = key(p)
-                if value is None:
-                    missing.append(p)
-                else:
-                    known.append((value, p))
-        known.sort(key=lambda item: item[1]["pid"])
-        known.sort(key=lambda item: item[0], reverse=request.get("descending", True))
-        items = [p for _,p in known] + sorted(missing, key=lambda p: p["pid"])
-        limit = 100
-        page = max(0, min(request.get("page", 0), (len(items)-1)//limit))
-        return dict(page=page, limit=limit, total=len(items), token=token, timestamp=at,
-                    rows=items[page*limit:(page+1)*limit])
+    def processes(self, sample_id):
+        with self._lock:
+            if not self._latest_snapshot or self._latest_snapshot["sampleID"] != sample_id:
+                raise ValueError("Process sample expired")
+            return self._personal
 
     def _ssh_base_cmd(self) -> list[str]:
         # A fresh connection after repeated transport failures leaves a running
@@ -1222,7 +1221,7 @@ class LabMonitorService:
         me = snap["user"]
         rows = snap.pop("other_my_procs")
         for wf in snap["workflows"]:
-            children = wf["children"]
+            children = wf.pop("children")
             for child in children:
                 child["root"] = wf["pid"]
             rows.extend(children)
@@ -1230,7 +1229,6 @@ class LabMonitorService:
                              cores=round(wf["cores"]-sum(p["cores"] for p in children),2),
                              rss_gb=max(0, wf["rss_gb"]-sum(p["rss_gb"] for p in children)),etimes=wf["elapsed_s"]))
         for i,u in enumerate(snap["users"]):
-            u["active_procs"] = u["total_procs"] = 1 if i else len(rows)
             if i:
                 rows.append(dict(pid=17229+i, user=u["user"], cores=u["cores"],rss_gb=u["rss_gb"],
                                  short_cmd=["", "python3","worker","Rscript"][i],args="",etimes=4100-i*117))
@@ -1241,10 +1239,9 @@ class LabMonitorService:
                 for item in g["processes"]:
                     if item["pid"] == p["pid"]:
                         p["devices"][g["uuid"]] = dict(index=g["index"],mib=item["used_mib"])
-            if p["devices"]:
-                owner = next(u for u in snap["users"] if u["user"]==p["user"])
-                owner.update(gpuSlots=[v["index"] for v in p["devices"].values()],
-                             gpuMiB=sum(v["mib"] for v in p["devices"].values()))
+        rows.append(dict(pid=28777, user=me, short_cmd="bash wait.sh", args="bash wait.sh",
+                         cores=0, rss_gb=0.004, etimes=2700, stamp="demo", stat="S", devices={}))
+        snap["users"] = user_summaries(rows, me)
         return rows
 
     def _final_checks(self):
@@ -1630,10 +1627,6 @@ class LabMonitorService:
                 self.emit(state=state, sampled=True)
                 if state["ok"]:
                     self._scan.set()
-                    try:
-                        self.emit(sparkline=self.store.sparkline())
-                    except sqlite3.Error:
-                        self.emit(sparkline=[], diagnostic="database")
                 delay = self.retry or self.interval_s
                 self._wake.wait(None if self.paused else max(1, delay - (time.monotonic() - start)))
                 if self._wake.is_set():
@@ -1683,15 +1676,9 @@ class LabMonitorService:
                 elif command == "pruned":
                     latest = None
                     self.store.invalidate()
-                    try:
-                        self.emit(sparkline=self.store.sparkline())
-                    except sqlite3.Error:
-                        self.emit(sparkline=[], diagnostic="database")
-                elif command == "release":
-                    self._page_snapshot = None
                 elif isinstance(command, dict) and command.get("kind") == "processes":
                     try:
-                        self.emit(requestID=command["id"], processes=self.processes(command))
+                        self.emit(requestID=command["id"], processes=self.processes(command["sampleID"]))
                     except (KeyError, ValueError, TypeError):
                         self.emit(requestID=command.get("id"), processError=True)
                 elif isinstance(command, dict) and command.get("kind") in ("trends", "tasks", "cancel"):

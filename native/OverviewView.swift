@@ -3,6 +3,7 @@ import SwiftUI
 struct OverviewView: View {
     let store: MonitorStore
     let width: CGFloat
+    private var zh: Bool { store.zh }
 
     var body: some View {
         ScrollView {
@@ -11,24 +12,20 @@ struct OverviewView: View {
 
                 if let snap = store.snapshot {
                     hostSummaryStrip(snap)
-                    if !store.isStale && (store.workflowSummary.hasWarning || store.diskAlertActive) {
-                        attention
-                    }
-
                     let columns = monitorColumns(width)
-                    VStack(spacing: 14) {
+                    let cards = snap.gpus ?? []
+                    let tasksFirst = columns.count == 1 || cards.count > 2
+                    VStack(alignment: .leading, spacing: 15) {
+                        if tasksFirst { myTasks(snap) }
                         LazyVGrid(columns: columns, spacing: 14) {
-                            resourceLink(store.zh ? "查看 CPU 占用" : "Show CPU usage by process", action: { store.openProcesses() }) { cpuCard(snap.cpu) }
-                            resourceLink(store.zh ? "按 RSS 查看进程" : "Show processes by RSS", action: { store.openProcesses(sort: .rss) }) { memoryCard(snap.memory) }
+                            cpuCard(snap.cpu)
+                            memoryCard(snap.memory)
                             if columns.count != 2 { storageLink(snap.disk) }
                         }
                         if columns.count == 2 { storageLink(snap.disk) }
-                    }
-                    .opacity(store.isStale ? 0.65 : 1)
-
-                    gpuSection(snap.gpus ?? [])
-                        .opacity(store.isStale ? 0.65 : 1)
-
+                        gpuSection(cards)
+                        if !tasksFirst { myTasks(snap) }
+                    }.opacity(store.isStale ? 0.65 : 1)
                 } else if store.isConnecting {
                     loadingPlaceholder
                 }
@@ -64,7 +61,7 @@ struct OverviewView: View {
 
     private func resourceCard<Stats: View>(
         _ title: String, summary: String, value: String, unit: String,
-        segments: [BarSegment], metric: KeyPath<HistoryPoint, Double?>, capacity: Double?,
+        available: Double,
         alert: Bool = false, @ViewBuilder stats: () -> Stats
     ) -> some View {
         let details = stats()
@@ -82,14 +79,9 @@ struct OverviewView: View {
                         .foregroundStyle(alert ? LFGN.danger : LFGN.ink)
                     Text(unit).font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.label)
                 }.lineLimit(1).minimumScaleFactor(0.85)
-                SegmentedResourceBar(segments: segments)
-                HStack(spacing: 8) {
-                    MiniSparkline(points: store.sparklineHistory, extractor: { $0[keyPath: metric] },
-                                  end: max(store.snapshot?.timestamp ?? 0, store.sparklineHistory.last?.ts ?? 0),
-                                  capacity: capacity, threshold: capacity == nil ? store.diskThreshold : nil)
-                    Text(store.zh ? "6 小时" : "6h")
-                        .font(.system(size: 12)).foregroundStyle(LFGN.muted).fixedSize()
-                }
+                SegmentedResourceBar(segments: [
+                    BarSegment(fraction: available, color: alert ? LFGN.danger : LFGN.ink)
+                ])
                 HStack(alignment: .top, spacing: 4) { details }
             }
             .foregroundStyle(LFGN.ink)
@@ -97,217 +89,215 @@ struct OverviewView: View {
     }
 
     private func cpuCard(_ cpu: CPUMetrics) -> some View {
-        let zh = store.zh
         let total = max(1, Double(cpu.totalCores))
-        let pct = (cpu.estimated == true ? (zh ? "估算 " : "Estimate ") : "") + Fmt.pct(cpu.effectiveBusyPct)
-        return resourceCard("CPU", summary: pct, value: Fmt.cores(cpu.usedCores),
+        let label = (cpu.estimated == true ? (zh ? "估算" : "Est. ") : "") + (zh ? "空闲" : "Idle")
+        return resourceCard("CPU", summary: label, value: Fmt.cores(cpu.idleCores),
                             unit: "/ \(cpu.totalCores) \(zh ? "核" : "cores")",
-                            segments: [BarSegment(fraction: cpu.mineCores/total, color: LFGN.ink),
-                                       BarSegment(fraction: cpu.othersCores/total, color: LFGN.controlLine)],
-                            metric: \.totalUsedCores, capacity: total) {
-            MicroStat(label: zh ? "我的" : "Mine", value: Fmt.cores(cpu.mineCores), swatchColor: LFGN.ink)
-            Spacer(minLength: 0)
-            MicroStat(label: zh ? "其他及系统" : "Other + sys", value: Fmt.cores(cpu.othersCores), swatchColor: LFGN.controlLine)
-            Spacer(minLength: 0)
-            MicroStat(label: zh ? "空闲" : "Idle", value: Fmt.cores(cpu.idleCores), swatchColor: LFGN.line, swatchOutlined: true)
-            Spacer(minLength: 0)
-            MicroStat(label: zh ? "I/O 等待" : "I/O wait", value: Fmt.pct(cpu.iowaitPct),
-                      alignment: .trailing, valueColor: LFGN.label)
+                            available: cpu.idleCores / total) {
+            MicroStat(label: zh ? "我的" : "Mine", value: Fmt.cpuUsage(cpu.mineCores, zh: zh))
+            Spacer()
+            MicroStat(label: zh ? "已用" : "Busy", value: Fmt.pct(cpu.effectiveBusyPct))
+            Spacer()
+            MicroStat(label: zh ? "I/O 等待" : "I/O wait", value: Fmt.pct(cpu.iowaitPct), alignment: .trailing)
         }
     }
 
     private func memoryCard(_ mem: MemoryMetrics) -> some View {
-        let zh = store.zh
-        let total = max(1, mem.totalGb)
-        return resourceCard(zh ? "内存" : "Memory", summary: Fmt.pct(mem.usedPct),
-                            value: Fmt.gib(mem.effectiveUsedGb), unit: "/ \(Fmt.gib(mem.totalGb))",
-                            segments: [BarSegment(fraction: mem.effectiveUsedGb / total, color: LFGN.series)],
-                            metric: \.memUsedGb, capacity: total) {
+        resourceCard(zh ? "内存" : "Memory", summary: zh ? "可用" : "Available",
+                     value: Fmt.gib(mem.freeGb), unit: "/ \(Fmt.gib(mem.totalGb))",
+                     available: mem.freeGb / max(1, mem.totalGb)) {
             MicroStat(label: zh ? "我的 RSS" : "My RSS", value: Fmt.gib(mem.mineGb))
                 .help(zh ? "各进程的 RSS 可能重复计算共享内存。" : "Process RSS may count shared pages more than once.")
-            Spacer(minLength: 0)
-            MicroStat(label: zh ? "可用" : "Available", value: Fmt.gib(mem.freeGb))
-            Spacer(minLength: 0)
-            MicroStat(label: "Swap", value: Fmt.gib(mem.swapUsed), alignment: .trailing, valueColor: LFGN.label)
+            Spacer()
+            MicroStat(label: zh ? "已用" : "Used", value: Fmt.pct(mem.usedPct))
+            Spacer()
+            MicroStat(label: "Swap", value: Fmt.gib(mem.swapUsed), alignment: .trailing)
                 .help("\(Fmt.gib(mem.swapUsed)) / \(Fmt.gib(mem.swapTotal))")
         }
     }
 
-    @ViewBuilder private func storageCard(_ disk: DiskMetrics) -> some View {
-        let zh = store.zh
-        if disk.available == false {
-            NativeCard(fillHeight: true) {
-                Label(disk.unavailable(zh), systemImage: "internaldrive").foregroundStyle(LFGN.danger)
+    private func storageLink(_ disk: DiskMetrics) -> some View {
+        Button { store.selectedSection = .storage } label: {
+            if disk.available == false {
+                NativeCard(fillHeight: true) {
+                    Label(disk.unavailable(zh), systemImage: "internaldrive").foregroundStyle(LFGN.danger)
+                }
+            } else {
+                resourceCard("\(zh ? "存储" : "Storage") (\(disk.mount))",
+                             summary: disk.alert ? (zh ? "剩余空间紧张" : "Low free space") : (zh ? "剩余" : "Free"),
+                             value: Fmt.gib(disk.freeGb), unit: "/ \(Fmt.gib(disk.totalGb))",
+                             available: disk.freePct / 100, alert: disk.alert) {
+                    DiskChange(disk: disk, hours: 1, zh: zh, alignment: .leading)
+                    Spacer()
+                    DiskChange(disk: disk, hours: 24, zh: zh)
+                }.contentShape(Rectangle())
             }
-        } else {
-            let used = String(format: "%.2f%%", disk.usedPct) + (zh ? " 已用" : " used")
-            resourceCard("\(zh ? "存储" : "Storage") (\(disk.mount))",
-                         summary: disk.alert ? (zh ? "剩余空间紧张" : "Low free space") : used,
-                         value: Fmt.gib(disk.freeGb), unit: zh ? "剩余" : "Free",
-                         segments: [BarSegment(fraction: disk.usedPct / 100, color: disk.alert ? LFGN.danger : LFGN.controlLine)],
-                         metric: \.diskFreeGb, capacity: nil, alert: disk.alert) {
-                MicroStat(label: zh ? "总容量" : "Total", value: Fmt.gib(disk.totalGb)).help(used)
-                Spacer(minLength: 0)
-                DiskChange(disk: disk, hours: 1, zh: zh, alignment: .leading)
-                Spacer(minLength: 0)
-                DiskChange(disk: disk, hours: 24, zh: zh)
+        }.buttonStyle(.plain).help(zh ? "查看存储分析" : "Show storage")
+    }
+
+    // MARK: - GPU devices
+
+    @ViewBuilder private func gpuSection(_ cards: [GPUMetrics]) -> some View {
+        if let issue = gpuIssue(store.snapshot?.gpuStatus, zh) {
+            NativeCard(padding: 14) { Text(issue).font(.system(size: 13)).foregroundStyle(LFGN.label) }
+        } else if cards.count > 4 {
+            NativeCard(padding: 14) {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(cards) { gpu in
+                        if gpu.index != cards.first?.index { Divider() }
+                        HStack(spacing: 12) {
+                            Text("GPU \(gpu.index)").fontWeight(.semibold)
+                            Text(Fmt.pct(gpu.utilPct)).frame(width: 55, alignment: .trailing)
+                            Text(memoryReading(gpu))
+                            Spacer(minLength: 0)
+                            if width >= 700 { Text(sensors(gpu)).foregroundStyle(LFGN.label) }
+                        }.font(.system(size: 13).monospacedDigit())
+                        ownership(gpu)
+                    }
+                }
+            }
+        } else if !cards.isEmpty {
+            LazyVGrid(columns: monitorColumns(width, limit: min(2, cards.count)), spacing: 14) {
+                ForEach(cards) { gpu in gpuCard(gpu) }
             }
         }
     }
 
-    // MARK: - GPU Section
-
-    private func gpuSection(_ gpus: [GPUMetrics]) -> some View {
-        let zh = store.zh
-        return VStack(alignment: .leading, spacing: 10) {
-            if let issue = gpuIssue(store.snapshot?.gpuStatus, zh) {
-                NativeCard(padding: 14) {
-                    Text(issue)
-                        .font(.system(size: 13))
-                        .foregroundStyle(LFGN.label)
-                }
-            } else if gpus.count > 4 {
-                NativeCard(padding: 14) {
-                    VStack(spacing: 9) {
-                        ForEach(gpus) { gpu in
-                            if gpu.id != gpus.first?.id { Divider() }
-                            Button { store.openProcesses(gpu: gpu.uuid, sort: .vram) } label: {
-                                HStack(spacing: 12) {
-                                    Text("GPU \(gpu.index)").fontWeight(.semibold)
-                                    if width > 640 {
-                                        Text(gpu.shortName).foregroundStyle(LFGN.label).lineLimit(1)
-                                    }
-                                    Spacer(minLength: 0)
-                                    VStack(alignment: .trailing, spacing: 4) {
-                                        Text(Fmt.pct(gpu.utilPct))
-                                        gpuMeter(gpu.utilPct, slot: gpu.index)
-                                    }.frame(width: 54, alignment: .trailing)
-                                    VStack(alignment: .trailing, spacing: 4) {
-                                        Text("\(Fmt.mib(gpu.usedMib)) / \(Fmt.mib(gpu.totalMib))")
-                                        gpuMeter(gpu.vramPct, slot: gpu.index)
-                                    }.frame(width: 164, alignment: .trailing)
-                                    if width > 410 {
-                                        Text(gpu.tempC.map { "\(Int($0.rounded())) °C" } ?? "—")
-                                            .frame(width: 52, alignment: .trailing)
-                                    }
-                                    if width > 540 {
-                                        Text(gpu.watts.map { "\(Int($0.rounded())) W" } ?? "—")
-                                            .frame(width: 62, alignment: .trailing)
-                                    }
-                                    if width > 740 { gpuCount(gpu).frame(width: zh ? 127 : 158, alignment: .trailing) }
-                                    else { Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(LFGN.label) }
-                                }.font(.system(size: 13).monospacedDigit()).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                        }
-                    }
-                }
-            } else if !gpus.isEmpty {
-                LazyVGrid(columns: monitorColumns(width, limit: 2), spacing: 14) {
-                    ForEach(gpus) { gpu in
-                        resourceLink(zh ? "查看此卡的全机计算进程" : "Show visible processes on this GPU",
-                                     action: { store.openProcesses(gpu: gpu.uuid, sort: .vram) }) {
-                            gpuCard(gpu)
-                        }
-                    }
-                }
-            }
-        }
+    private func memoryReading(_ gpu: GPUMetrics) -> String {
+        "\(Fmt.mib(gpu.usedMib)) / \(Fmt.mib(gpu.totalMib))"
     }
 
-    private func gpuMeter(_ percent: Double?, slot: Int) -> some View {
-        SegmentedResourceBar(segments: [BarSegment(fraction: min(1, (percent ?? 0) / 100),
-                                                   color: LFGN.gpu(slot))], height: 5)
-            .opacity(percent == nil ? 0 : 1)
+    private func sensors(_ gpu: GPUMetrics) -> String {
+        let temp = gpu.tempC.map { "\(Int($0.rounded())) °C" } ?? "—"
+        let watts = gpu.watts.map { "\(Int($0.rounded()))" } ?? "—"
+        return temp + " · " + watts + (gpu.limitW.map { " / \(Int($0.rounded()))" } ?? "") + " W"
     }
 
     private func gpuCard(_ gpu: GPUMetrics) -> some View {
-        let zh = store.zh
-
-        return NativeCard(padding: 14, fillHeight: true) {
+        NativeCard(padding: 14, fillHeight: true) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("GPU \(gpu.index)").font(.system(size: 14, weight: .semibold))
-                    Spacer()
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text("GPU \(gpu.index)").font(.system(size: 14, weight: .semibold)).fixedSize()
                     Text(gpu.shortName.replacingOccurrences(of: " Generation", with: ""))
-                        .font(.system(size: 13)).foregroundStyle(LFGN.label).lineLimit(1)
-                }
-                HStack(alignment: .firstTextBaseline) {
-                    Text(Fmt.pct(gpu.utilPct))
-                    Spacer()
-                    Text(Fmt.mib(gpu.usedMib))
-                    Text("/ \(Fmt.mib(gpu.totalMib))").font(.system(size: 13)).foregroundStyle(LFGN.label)
-                }.font(.system(size: 20, weight: .medium).monospacedDigit())
-                HStack {
-                    Text(zh ? "利用率" : "Utilization")
-                    Spacer()
-                    Text(zh ? "显存" : "VRAM")
-                }.font(.system(size: 12)).foregroundStyle(LFGN.label)
-                HStack(spacing: 20) {
-                    gpuMeter(gpu.utilPct, slot: gpu.index)
-                    gpuMeter(gpu.vramPct, slot: gpu.index)
-                }
-                HStack {
-                    Text(gpu.tempC.map { "\(Int($0.rounded())) °C" } ?? "—")
-                    let watts = gpu.watts.map { "\(Int($0.rounded())) W" } ?? "—"
-                    Text(watts + (gpu.limitW.map { " / \(Int($0.rounded())) W" } ?? "")).lineLimit(1)
+                        .foregroundStyle(LFGN.label).lineLimit(1).help(gpu.name)
                     Spacer(minLength: 0)
-                    gpuCount(gpu).fixedSize()
-                }.font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.secondary)
+                    Text(sensors(gpu)).foregroundStyle(LFGN.label).fixedSize()
+                }
+                gauge(zh ? "利用率" : "Utilization", Fmt.pct(gpu.utilPct), gpu.utilPct, LFGN.gpu(gpu.index))
+                gauge(zh ? "显存" : "VRAM", memoryReading(gpu), gpu.vramPct, LFGN.gpu(gpu.index).opacity(0.7))
+                Divider()
+                ownership(gpu)
+            }.font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.ink)
+        }
+    }
+
+    private func gauge(_ title: String, _ reading: String, _ pct: Double?, _ color: Color) -> some View {
+        HStack(spacing: 9) {
+            Text(title).foregroundStyle(LFGN.label).frame(width: zh ? 38 : 59, alignment: .leading)
+            SegmentedResourceBar(segments: [BarSegment(fraction: (pct ?? 0) / 100, color: color)], height: 5)
+                .opacity(pct == nil ? 0 : 1)
+            Text(reading).fontWeight(.medium).lineLimit(1).minimumScaleFactor(0.85)
+                .frame(width: 128, alignment: .trailing)
+        }
+    }
+
+    private func ownership(_ gpu: GPUMetrics) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(zh ? "可归属显存" : "Compute VRAM").foregroundStyle(LFGN.label).fixedSize()
+            Spacer(minLength: 0)
+            if let owners = gpu.owners {
+                if owners.isEmpty {
+                    Text(zh ? "未见计算进程" : "No visible compute processes").foregroundStyle(LFGN.label)
+                } else {
+                    let labels = owners.map { item in
+                        let mine = item.user != nil && item.user == store.snapshot?.user
+                        let name = mine ? (zh ? "我" : "Me") : item.user ?? (zh ? "归属未知" : "Unknown owner")
+                        return Text("\(name) \(Fmt.mib(item.mib))")
+                            .foregroundColor(mine ? LFGN.series : LFGN.ink)
+                            .fontWeight(mine ? .semibold : .regular)
+                    }
+                    labels.dropFirst().reduce(labels[0]) { $0 + Text("  ·  ") + $1 }
+                        .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text(zh ? "进程信息不可用" : "Process list unavailable").foregroundStyle(LFGN.label)
             }
         }
+        .font(.system(size: 12).monospacedDigit())
+        .help(zh ? "按可见计算进程统计，可能与整卡显存读数不同。" :
+                   "Visible compute processes only. Their memory may differ from the device reading.")
     }
 
-    private func resourceLink<Content: View>(_ hint: String, action: @escaping () -> Void,
-                                              @ViewBuilder content: () -> Content) -> some View {
-        Button(action: action) { content().contentShape(Rectangle()) }
-            .buttonStyle(.plain).help(hint).accessibilityHint(hint)
-    }
+    // MARK: - Current work
 
-    private func storageLink(_ disk: DiskMetrics) -> some View {
-        resourceLink(store.zh ? "查看存储分析" : "Show storage", action: { store.selectedSection = .storage }) {
-            storageCard(disk)
-        }
-    }
-
-    private func gpuCount(_ gpu: GPUMetrics) -> some View {
-        let label: String
-        if let count = gpu.processCount {
-            label = store.zh ? "\(count) 个计算进程" : "\(count) compute \(count == 1 ? "process" : "processes")"
+    private func myTasks(_ snap: Snapshot) -> some View {
+        let workflows = snap.prioritizedWorkflows
+        let other = snap.otherCount ?? 0
+        let summary: String
+        if workflows.isEmpty && other == 0 {
+            summary = zh ? "未发现活跃任务" : "No visible active tasks"
         } else {
-            label = store.zh ? "计算进程信息不可用" : "Process list unavailable"
+            var parts: [String] = []
+            if !workflows.isEmpty {
+                parts.append(zh ? "\(workflows.count) 个工作流" :
+                             "\(workflows.count) \(workflows.count == 1 ? "workflow" : "workflows")")
+            }
+            if other > 0 {
+                let prefix = workflows.isEmpty ? "" : (zh ? "其他" : "other ")
+                parts.append(zh ? "\(other) 个\(prefix)活跃进程" :
+                             "\(other) \(prefix)active \(other == 1 ? "process" : "processes")")
+            }
+            summary = parts.joined(separator: " · ")
         }
-        return HStack(spacing: 4) {
-            Text(label)
-            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
-        }.font(.system(size: 12, weight: .medium)).foregroundStyle(LFGN.series)
-    }
-
-    private var attention: some View {
-        let zh = store.zh
-        let summary = store.workflowSummary
-        let layout = width < 570 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 7))
-                                 : AnyLayout(HStackLayout(spacing: 20))
-        return NativeCard(padding: 10) {
-            layout {
-                if summary.hasWarning {
-                    ForEach(["error", "stalled"], id: \.self) { status in
-                        if let wf = store.snapshot?.workflows?.first(where: { $0.status == status }) {
-                            Button { store.openWorkflow(wf.id) } label: {
-                                let count = status == "error" ? summary.errors : summary.stalled
-                                let label = status == "error"
-                                    ? (zh ? "\(count) 个工作流有报错" : "\(count) \(count == 1 ? "workflow" : "workflows") with errors")
-                                    : (zh ? "\(count) 个疑似停滞" : "\(count) possibly stalled")
-                                Label(label + "  ›", systemImage: status == "error" ? "exclamationmark.triangle" : "clock")
-                            }.foregroundStyle(LFGN.warning)
+        return VStack(alignment: .leading, spacing: 9) {
+            Button { store.openCurrent() } label: {
+                HStack {
+                    Text(zh ? "我的任务" : "My tasks").font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(LFGN.ink)
+                    Spacer()
+                    Text(summary).font(.system(size: 12).monospacedDigit())
+                    Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
+                }.foregroundStyle(LFGN.series).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if !workflows.isEmpty || other > 0 {
+                NativeCard(padding: 0) {
+                    VStack(spacing: 0) {
+                        ForEach(workflows.prefix(3)) { wf in
+                            if wf.id != workflows.first?.id { Divider().padding(.horizontal, 14) }
+                            Button { store.openCurrent(wf.id) } label: {
+                                HStack(spacing: 12) {
+                                    Text(wf.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                                        .help(wf.name).frame(maxWidth: .infinity, alignment: .leading)
+                                    WorkflowStatus(status: wf.status, zh: zh)
+                                    if width >= 660 {
+                                        SegmentedResourceBar(segments: [
+                                            BarSegment(fraction: wf.effectiveProgressPct / 100, color: LFGN.ink)
+                                        ], height: 4).frame(width: width * 0.18).opacity(wf.hasProgress ? 1 : 0)
+                                    }
+                                    Text(wf.steps(zh)).foregroundStyle(LFGN.label)
+                                        .frame(minWidth: width >= 660 ? 150 : 82, alignment: .trailing)
+                                    DisclosureArrow(open: false)
+                                }.padding(.horizontal, 14).padding(.vertical, 11).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
                         }
-                    }
+                        if workflows.isEmpty {
+                            ForEach(snap.otherPreview ?? []) { p in
+                                if p.id != snap.otherPreview?.first?.id { Divider().padding(.horizontal, 14) }
+                                HStack(spacing: 14) {
+                                    Text(p.shortCmd).lineLimit(1).truncationMode(.middle).help(p.shortCmd)
+                                    Spacer()
+                                    if !p.devices.isEmpty {
+                                        let slots = p.cards.map { String($0.index) }.joined(separator: ", ")
+                                        Text("GPU \(slots) · \(Fmt.mib(p.vram))").foregroundStyle(LFGN.series)
+                                    }
+                                    Text(Fmt.cpuUsage(p.cores, zh: zh))
+                                    Text("\(Fmt.rss(p.rssGb)) RSS")
+                                }.padding(.horizontal, 14).padding(.vertical, 11)
+                            }
+                        }
+                    }.font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.ink)
                 }
-                if store.diskAlertActive {
-                    Button { store.selectedSection = .storage } label: {
-                        Label(zh ? "存储空间不足  ›" : "Low disk space  ›", systemImage: "internaldrive")
-                    }.foregroundStyle(LFGN.danger)
-                }
-            }.buttonStyle(.plain).font(.system(size: 13, weight: .medium))
+            }
         }
     }
 

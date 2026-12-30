@@ -218,32 +218,17 @@ final class MonitorStore {
     private(set) var outcomeTargets: [OutcomeTarget]?
     private(set) var notifiedRuns: [String]?
     @ObservationIgnored private var pendingNotice: NoticeRoute?
-    private(set) var processPage: ProcessPage?
-    private(set) var loadingProcesses = false
+    private(set) var currentTasks: CurrentTasks?
     private(set) var processError = false
-    private(set) var pagingProcesses = false
-    var holdingProcesses: Bool { pagingProcesses || inspectingProcess != nil }
-    private(set) var processOrigin: (section: SidebarSection, tab: TaskView, filter: ProcessFilter, run: String?)?
+    @ObservationIgnored private var processRequest: ProcessRequest?
     var userQuery = ""
     var userSort: UserSortColumn = .cores
     var userAscending = false
-    @ObservationIgnored private var processID: UUID?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
-    var inspectingProcess: String?
-    var processFilter = ProcessFilter() {
-        didSet {
-            guard oldValue != processFilter else { return }
-            inspectingProcess = nil
-            guard showingProcesses else { return }
-            if oldValue.query == processFilter.query { requestProcesses() }
-            else { scheduleSearch() }
-        }
-    }
-    var taskView: TaskView = .processes {
+    var taskView: TaskView = .current {
         didSet {
             guard oldValue != taskView else { return }
-            if oldValue == .processes { restoreProcessFilter() }
-            if taskView != .snakemake { workflowTarget = nil }
+            if taskView != .current { workflowTarget = nil }
             updatePage()
         }
     }
@@ -251,18 +236,11 @@ final class MonitorStore {
     @ObservationIgnored var dashboardVisible = true {
         didSet { if dashboardVisible != oldValue { updatePage() } }
     }
-    var sparklineHistory: [HistoryPoint] = []
     private(set) var workflowTarget: WorkflowInfo.ID?
     var selectedSection: SidebarSection = .overview {
         didSet {
             guard oldValue != selectedSection else { return }
-            if selectedSection != .workflows {
-                workflowTarget = nil
-                if let tab = processOrigin?.tab {
-                    restoreProcessFilter()
-                    taskView = tab
-                }
-            }
+            if selectedSection != .workflows { workflowTarget = nil }
             if !demoMode { UserDefaults.standard.set(selectedSection.rawValue, forKey: "lm.section") }
             updatePage()
         }
@@ -448,9 +426,11 @@ final class MonitorStore {
         worker = nil
         state = nil
         staleByClock = false
-        releaseProcesses()
-        processOrigin = nil
-        processFilter = ProcessFilter()
+        searchTask?.cancel()
+        processRequest = nil
+        currentTasks = nil
+        processError = false
+        taskView = .current
         userQuery = ""
         userSort = .cores
         userAscending = false
@@ -467,7 +447,6 @@ final class MonitorStore {
         workflowTarget = nil
         taskPageIndex = 0
         taskFilter = "all"
-        sparklineHistory = []
         isRefreshing = false
         isScanningDisk = false
         connectionError = nil
@@ -519,7 +498,7 @@ final class MonitorStore {
                     self.isRefreshing = false
                     self.isScanningDisk = false
                     self.loadingHistory = false
-                    self.loadingProcesses = false
+                    self.processRequest = nil
                     self.worker = nil
                     self.onStateUpdated?(nil)
                 }
@@ -555,17 +534,16 @@ final class MonitorStore {
             if msg.scanned == true { isScanningDisk = false }
             onStateUpdated?(data)
             if msg.sampled == true && data.ok && (displayWindow != nil || selectedSection == .workflows) {
-                requestRange()
-                if !holdingProcesses { requestProcesses() }
+                updatePage()
             }
         }
-        if let points = msg.sparkline { sparklineHistory = points }
-        if let id = msg.requestID, id == processID {
-            loadingProcesses = false
-            processError = msg.processError == true
-            processPage = msg.processes
-            if let key = inspectingProcess, !(processPage?.rows.contains(where: { $0.id == key }) ?? false) {
-                inspectingProcess = nil
+        if let request = processRequest, msg.requestID == request.id {
+            processRequest = nil
+            if msg.processError != true, let snap = snapshot, request.sampleID == snap.sampleID, let rows = msg.processes {
+                currentTasks = CurrentTasks(workflows: snap.prioritizedWorkflows, rows: rows)
+            } else {
+                currentTasks = nil
+                processError = true
             }
         }
         if let id = msg.requestID, id == requestID {
@@ -592,92 +570,37 @@ final class MonitorStore {
         if selectedSection == .trends { requestRange() }
     }
 
-    func openWorkflow(_ id: WorkflowInfo.ID) {
-        workflowTarget = id
-        taskView = .snakemake
+    func openCurrent(_ workflow: WorkflowInfo.ID? = nil) {
+        taskView = .current
+        workflowTarget = workflow
         selectedSection = .workflows
     }
 
-    func openProcesses(owner: ProcessOwner = .all, gpu: String? = nil, workflow: WorkflowInfo? = nil,
-                       sort: ProcessSort = .cores) {
-        if selectedSection != .workflows || (taskView == .snakemake && workflow != nil) {
-            processOrigin = (selectedSection, taskView, processFilter, workflow?.id)
-        }
-        let next = ProcessFilter(owner: owner, gpu: gpu, workflow: workflow?.id,
-                                 workflowName: workflow?.name, sort: sort)
-        let alreadyHere = showingProcesses && next == processFilter
-        processFilter = next
-        taskView = .processes
-        selectedSection = .workflows
-        if alreadyHere { followProcesses() }
-    }
-
-    func returnFromProcesses() {
-        guard let origin = processOrigin else { return }
-        if let run = origin.run { openWorkflow(run) }
-        else { selectedSection = origin.section }
-    }
-
-    private func restoreProcessFilter() {
-        guard let origin = processOrigin else { return }
-        processOrigin = nil
-        processFilter = origin.filter
-    }
-
-    private var showingProcesses: Bool {
-        dashboardVisible && selectedSection == .workflows && taskView == .processes
-    }
+    func finishReveal() { workflowTarget = nil }
 
     private func updatePage() {
         searchTask?.cancel()
-        if showingProcesses { requestProcesses() }
-        else { releaseProcesses() }
+        if dashboardVisible && selectedSection == .workflows && taskView == .current {
+            requestProcesses()
+        } else {
+            processRequest = nil
+            currentTasks = nil
+            processError = false
+        }
         requestRange()
     }
 
-    private func releaseProcesses() {
-        searchTask?.cancel()
-        if processID != nil { try? worker?.send("release") }
-        processID = nil
-        processPage = nil
-        pagingProcesses = false
-        inspectingProcess = nil
-        processError = false
-        loadingProcesses = false
-    }
-
-    private func scheduleSearch() {
-        searchTask?.cancel()
-        searchTask = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
-            guard let self else { return }
-            if self.showingProcesses { self.requestProcesses() }
-            else if self.taskView == .history { self.requestRange() }
-        }
-    }
-
-    func followProcesses() {
-        inspectingProcess = nil
-        pagingProcesses = false
-        requestProcesses()
-    }
-
-    func requestProcesses(page: Int? = nil) {
-        guard showingProcesses, let worker, let snapshot else { return }
-        // Page zero can also be part of a pinned traversal after going back.
-        if page != nil { pagingProcesses = processPage?.token != nil }
-        let filter = processFilter
-        let req = ProcessRequest(page: page ?? 0, token: pagingProcesses ? processPage?.token : nil,
-                                 owner: filter.owner.name(snapshot.user), gpu: filter.gpu, workflow: filter.workflow,
-                                 sort: filter.sort.rawValue, query: filter.query, descending: filter.descending)
-        if req.page != processPage?.page { inspectingProcess = nil }
-        processID = req.id
+    func requestProcesses() {
+        guard dashboardVisible, selectedSection == .workflows, taskView == .current,
+              let worker, let sampleID = snapshot?.sampleID, processRequest?.sampleID != sampleID else { return }
+        let request = ProcessRequest(sampleID: sampleID)
+        processRequest = request
         processError = false
         do {
-            try worker.send(req)
-            loadingProcesses = true
+            try worker.send(request)
         } catch {
-            loadingProcesses = false
+            processRequest = nil
+            currentTasks = nil
             processError = true
         }
     }
@@ -686,7 +609,12 @@ final class MonitorStore {
         guard historyQuery != text else { return }
         historyQuery = text
         taskPageIndex = 0
-        scheduleSearch()
+        searchTask?.cancel()
+        searchTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            guard let self, self.taskView == .history else { return }
+            self.requestRange()
+        }
     }
 
     func filterDates(_ range: CalendarRange?) {
@@ -716,7 +644,7 @@ final class MonitorStore {
         case "ruleError":
             if isConnecting { pendingNotice = route; return }
             if let id = route.runs.first(where: { id in snapshot?.workflows?.contains { $0.id == id } == true }) {
-                openWorkflow(id)
+                openCurrent(id)
             } else { showResults(runs: route.runs) }
         case "completed", "failed", "interrupted": showResults(route.outcomes, status: route.event)
         default: selectedSection = .overview
@@ -734,7 +662,6 @@ final class MonitorStore {
         guard id == profile?.id else { return }
         plots = [:]
         plot = nil
-        sparklineHistory = []
         workflowPage = nil
         taskPageIndex = 0
         try? worker?.send("pruned")

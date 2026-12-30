@@ -159,60 +159,17 @@ struct SegmentedResourceBar: View {
     }
 }
 
-// MARK: - Gap-aware Sparkline
+// MARK: - Task and disclosure headers
 
-struct MiniSparkline: View {
-    let points: [HistoryPoint]
-    let extractor: (HistoryPoint) -> Double?
-    let end: Double
-    let capacity: Double?
-    let threshold: Double?
+struct DisclosureArrow: View {
+    let open: Bool
 
     var body: some View {
-        Canvas { ctx, size in
-            let start = end - 6 * 3600
-            let rows = points.filter { $0.ts >= start && $0.ts <= end }
-            let values = rows.compactMap(extractor).filter(\.isFinite)
-            guard let high = values.max(), let low = values.min() else { return }
-            let range = capacity.map { 0...max(1, $0, high) } ?? TrendValue.diskRange(low, high)
-            let color = capacity == nil ? LFGN.ink : LFGN.series
-            func y(_ value: Double) -> CGFloat {
-                1 + (size.height-2) * (range.upperBound-value) / (range.upperBound-range.lowerBound)
-            }
-            var line = Path(), fill = Path(), previous: CGFloat?
-            func finish() {
-                guard let x = previous else { return }
-                fill.addLine(to: CGPoint(x: x, y: size.height))
-                fill.closeSubpath()
-                previous = nil
-            }
-            for row in rows {
-                if row.gap == true { finish() }
-                guard let value = extractor(row), value.isFinite else { finish(); continue }
-                let p = CGPoint(x: (row.ts-start)/(end-start) * (size.width-2)+1, y: y(value))
-                if previous == nil {
-                    line.move(to: p)
-                    fill.move(to: CGPoint(x: p.x, y: size.height))
-                }
-                line.addLine(to: p)
-                fill.addLine(to: p)
-                previous = p.x
-            }
-            finish()
-            ctx.fill(fill, with: .color(color.opacity(0.08)))
-            let stroke = StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round)
-            ctx.stroke(line, with: .color(color), style: stroke)
-            if let threshold, low < threshold {
-                let top = max(0, y(threshold))
-                ctx.clip(to: Path(CGRect(x: 0, y: top, width: size.width, height: size.height-top)))
-                ctx.stroke(line, with: .color(LFGN.danger), style: stroke)
-            }
-        }
-        .frame(height: 30)
+        Image(systemName: open ? "chevron.down" : "chevron.right")
+            .font(.system(size: 10, weight: .semibold)).foregroundStyle(LFGN.label)
+            .frame(width: 12).accessibilityHidden(true)
     }
 }
-
-// MARK: - Section Title Header (Restrained Serif Accent + Crisp Mono Count)
 
 struct WorkflowHeading: View {
     let summary: WorkflowSummary
@@ -239,8 +196,8 @@ struct WorkflowHeading: View {
 
     var body: some View {
         let heading = HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(zh ? "Snakemake 任务" : "Snakemake Workflows")
-                .font(.system(size: 18, design: .serif)).foregroundStyle(LFGN.ink)
+            Text("Snakemake")
+                .font(.system(size: 14, weight: .semibold)).foregroundStyle(LFGN.ink)
             Text(summary.activeLabel(zh))
                 .font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.label)
         }.fixedSize()
@@ -408,34 +365,15 @@ struct StatusBanner: View {
 struct MicroStat: View {
     let label: String
     let value: String
-    var swatchColor: Color? = nil
-    var swatchOutlined: Bool = false
     var alignment: HorizontalAlignment = .leading
-    var valueColor: Color = LFGN.ink
     var emphasized = false
 
     var body: some View {
         VStack(alignment: alignment, spacing: 2) {
-            HStack(spacing: 4.5) {
-                if let swatchColor {
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(swatchColor)
-                        .overlay {
-                            if swatchOutlined {
-                                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                                    .strokeBorder(LFGN.controlLine, lineWidth: 0.75)
-                            }
-                        }
-                        .frame(width: 7, height: 7)
-                }
-                Text(label)
-                    .font(.system(size: 12))
-                    .foregroundStyle(LFGN.label)
-                    .lineLimit(1)
-            }
+            Text(label).font(.system(size: 12)).foregroundStyle(LFGN.label).lineLimit(1)
             Text(value)
                 .font(.system(size: emphasized ? 17 : 13, weight: emphasized ? .semibold : .regular).monospacedDigit())
-                .foregroundStyle(valueColor)
+                .foregroundStyle(LFGN.ink)
                 .lineLimit(1).minimumScaleFactor(0.9)
         }
     }
