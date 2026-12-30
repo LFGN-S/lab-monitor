@@ -107,7 +107,8 @@ class TestLabMonitor(unittest.TestCase):
         # Second sample: 10s elapsed, clk_tck=100 -> 1000 ticks == 1.0 core
         # PID 1001: +16000 ticks -> 16.0 cores; PID 1002: +8000 -> 8.0 cores; PID 1000: +20 -> 0.02 cores
         # PID 1050: +1000 -> 1.0 core; PID 2000 (user2): +24000 -> 24.0 cores
-        snap2, _, _ = server.parse_probe_output(SAMPLE_PROBE_T2, "demo", ticks1, cpu1)
+        inventory = []
+        snap2, _, _ = server.parse_probe_output(SAMPLE_PROBE_T2, "demo", ticks1, cpu1, inventory=inventory)
         self.assertEqual(snap2["cpu"]["idle_cores"], 75)
         self.assertEqual(snap2["cpu"]["mine_cores"] + snap2["cpu"]["others_cores"], 21)
         self.assertEqual([u["cores"] for u in snap2["users"]], [25.02, 24.0])
@@ -122,9 +123,9 @@ class TestLabMonitor(unittest.TestCase):
         self.assertAlmostEqual(wf["cores"], 24.02, delta=0.05)
         self.assertEqual(len(wf["children"]), 2)
 
-        # Non-Snakemake personal process preserved separately
-        self.assertEqual(len(snap2["other_my_procs"]), 1)
-        self.assertEqual(snap2["other_my_procs"][0]["pid"], 1050)
+        self.assertEqual([p["pid"] for p in inventory if p["user"]=="demo" and not p.get("root")], [1050])
+        self.assertNotIn("other_my_procs",snap2)
+        self.assertEqual(next(p for p in inventory if p["pid"]==2000)["args"],"")
 
     def test_disk_alert_uses_only_free_space(self):
         for gib in (499.9, 500, 524.5):
@@ -163,6 +164,8 @@ total                   4
 rule cellranger_count:
     input: read_1.fq.gz
 ---SM_LOG_MID---
+---SM_LOG_FULL---
+rule cellranger_count:
 [Fri Dec 18 08:01:00 2026]
 Waiting for job...
 """
@@ -172,6 +175,9 @@ Waiting for job...
         self.assertEqual(parsed["progress_pct"], 0.0)
         self.assertEqual(parsed["latest_rule"], "cellranger_count")
         self.assertFalse(parsed["has_error"])
+        truncated = server.parse_snakemake_log(log.replace("---SM_LOG_FULL---",""))
+        self.assertIsNone(truncated["finished_steps"])
+        self.assertIsNone(truncated["progress_pct"])
 
     def test_parallel_rules_track_only_unresolved_job_ids(self):
         log = """localrule render:
@@ -355,6 +361,8 @@ Finished jobid: 13 (Rule: compute)
             with sqlite3.connect(db) as conn:
                 conn.execute("ALTER TABLE samples RENAME COLUMN mem_used_gb TO mem_others_gb")
                 conn.execute("INSERT INTO samples VALUES (?,8,1,2,512,45.5,-3.5,100,1,60,1)", (now,))
+                conn.execute("ALTER TABLE workflow_results DROP COLUMN last_seen")
+                conn.execute("ALTER TABLE workflow_results DROP COLUMN run_id")
                 conn.execute("INSERT INTO workflow_results VALUES (?,1,-100,'demo','completed',7,7,1,1,NULL)", (now,))
             conn.close()
             with patch.object(history, "migrate_results", side_effect=sqlite3.OperationalError), self.assertRaises(sqlite3.Error):
@@ -380,13 +388,24 @@ Finished jobid: 13 (Rule: compute)
                              [(45.5, 42), (340, 125)])
 
     def test_database_error_and_recovery(self):
+        events=[]
         with tempfile.TemporaryDirectory() as tmp:
-            svc = server.LabMonitorService("example","demo","/home","/home/demo",60,Path(tmp)/"app.db")
+            svc = server.LabMonitorService("example","demo","/home","/home/demo",60,Path(tmp)/"app.db",
+                                           emit=lambda **msg: events.append(msg["event"]))
             with patch.object(svc, "_run_ssh", return_value=subprocess.CompletedProcess([],0,SAMPLE_PROBE_T1+"===END===\n")):
                 with patch.object(svc.store, "insert", side_effect=sqlite3.OperationalError("unavailable")):
-                    self.assertEqual(svc.poll_once()["errorKind"], "database")
+                    for _ in range(4):
+                        state=svc.poll_once()
+                        self.assertTrue(state["ok"])
+                        self.assertEqual(state["storageError"], "database")
+                        self.assertIsNone(state["retry"])
+                        self.assertIsNone(state["errorKind"])
                 recovered = svc.poll_once()
                 self.assertTrue(recovered["ok"])
+                self.assertIsNone(recovered["storageError"])
+                self.assertEqual(events,["disk"])
+                self.assertEqual(svc.store.load("identity")["hostname"], "demo-node")
+                self.assertTrue(svc.store.load("low"))
                 self.assertIsNone(recovered["errorKind"])
 
     def test_sqlite_history_and_scan(self) -> None:
@@ -417,9 +436,171 @@ Finished jobid: 13 (Rule: compute)
             svc = server.LabMonitorService(ssh_host="example", target_user="demo", home_dir="/home/demo",
                                            mount_point="/home", interval_s=60, db_path=Path(tmp) / "test.db")
             svc._latest_snapshot = {"timestamp": time.time()}
-            run.return_value = subprocess.CompletedProcess([], 0, "4096\t/home/demo\n4096\t/home/demo/cache\n")
+            output = "4096\t/home/demo\0" + "4096\t/home/demo/cache\0"
+            run.return_value = subprocess.CompletedProcess([], 0, output+"===SCAN_END===0\n")
             data = svc.scan_home_disk()
             self.assertEqual(data["entries"][1], {"name": "cache", "gb": 4096 / 1024**3})
+            run.return_value.stdout=output+"===SCAN_END===1\n"
+            partial=svc.scan_home_disk()
+            self.assertTrue(partial["partial"])
+            self.assertEqual(partial["lastComplete"],data["scanned_at"])
+            self.assertEqual(partial["entries"],data["entries"][1:])
+            self.assertEqual(svc.store.load(),data)
+            run.return_value.stdout=output
+            self.assertFalse(svc.scan_home_disk()["ok"])
+            run.return_value.stdout=output+"===SCAN_END===0\n"
+            run.return_value.returncode=255
+            self.assertFalse(svc.scan_home_disk()["ok"])
+
+    def test_host_inventory_gpu_scope_and_paging(self):
+        raw=SAMPLE_PROBE_T1.replace("hostname=demo-node","hostname=demo-node\nprobe=555")
+        raw=raw.replace("===PS===", """===GPU===
+0, GPU-x, Test, 99, 12400, 48000, 88, 230, 280
+1, GPU-y, Test, 96, 7800, 48000, 85, 220, 280
+===GPU_APPS===
+GPU-x, 4100, 2000
+GPU-x, 1001, 3200
+GPU-y, 4100, 4200
+GPU-y, 7042, [N/A]
+===PS===
+  556 555 demo 50.0 2048 0 R ps -ww -eo pid=
+  4100 1 user3 0.0 1024 1800 S python /private/job.py --key private
+"""+ "".join(f" {n+5000} 1 demo 0.0 1024 90 S bash task{n}.sh\n" for n in range(220)))
+        rows=[]
+        snap=server.parse_probe_output(raw,"demo",{},None,inventory=rows)[0]
+        self.assertNotIn(556,[p["pid"] for p in rows])
+        self.assertIn(5219,[p["pid"] for p in rows])
+        self.assertEqual(snap["workflows"][0]["gpuSlots"],[0])
+        self.assertEqual(next(u for u in snap["users"] if u["user"]=="user3")["gpuMiB"],6200)
+        with tempfile.TemporaryDirectory() as tmp:
+            svc=server.LabMonitorService("node","demo","/home","",60,Path(tmp)/"sample.db")
+            svc._record(snap)
+            svc._publish(snap,rows,1)
+            self.assertEqual([c["processCount"] for c in snap["gpus"]],[2,2])
+            self.assertFalse(any("processes" in c for c in snap["gpus"]))
+            self.assertEqual(svc.processes({"workflow":snap["workflows"][0]["runID"]})["total"],3)
+            gpu=svc.processes({"gpu":"*","sort":"vram"})
+            self.assertEqual([p["pid"] for p in gpu["rows"]],[4100,1001,7042])
+            self.assertNotIn("private",json.dumps(gpu))
+            self.assertIsNone(gpu["rows"][-1]["user"])
+            self.assertEqual(svc.processes({"gpu":"GPU-y","owner":"demo"})["total"],0)
+            self.assertEqual(svc.processes({"query":"TASK219"})["total"],1)
+            self.assertEqual(svc.processes({"query":"4100"})["rows"][0]["devices"]["GPU-y"]["mib"],4200)
+            page=svc.processes({"sort":"pid","descending":False})
+            self.assertEqual(len(page["rows"]),100)
+            svc._publish(snap,[],1)
+            more=svc.processes({"token":page["token"],"page":1,"sort":"pid","descending":False})
+            self.assertEqual(len(more["rows"]),100)
+            self.assertLess(page["rows"][-1]["pid"],more["rows"][0]["pid"])
+            self.assertEqual(svc.processes({"token":page["token"],"page":0,"sort":"pid","descending":False}),page)
+            self.assertEqual(svc.processes({})["total"],0)
+            with self.assertRaises(ValueError):
+                svc.processes({"token":page["token"]})
+
+    def test_progress_warning_identity_and_history_bounds(self):
+        for command in ("python3 -u -m snakemake","python3 -u /opt/bin/snakemake"):
+            raw=SAMPLE_PROBE_T1.split("===SNAKEMAKE===")[0].replace("snakemake --cores 24 -d ",command+" --directory=")
+            self.assertEqual(server.parse_probe_output(raw,"demo",{},None)[0]["workflows"][0]["name"],
+                             "workflows/example-run")
+        self.assertEqual(server.parse_snakemake_log("localcheckpoint render:\n jobid: 8")["running_jobs"],{"render":[8]})
+        self.assertIsNone(server.parse_snakemake_log("KeyboardInterrupt")["terminal"])
+        self.assertEqual(server.parse_snakemake_log("Terminating processes on user request.")["terminal"],"interrupted")
+        with tempfile.TemporaryDirectory() as tmp:
+            notices=[]
+            svc=server.LabMonitorService("node","demo","/home","",60,Path(tmp)/"sample.db",
+                                         emit=lambda **msg:notices.append(msg))
+            first=server.parse_probe_output(SAMPLE_PROBE_T1,"demo",{},None)[0]
+            first["workflows"][0].update(status="error",start="123")
+            svc._record(first)
+            run=first["workflows"][0]["runID"]
+            tail=SAMPLE_PROBE_T1.split("---SM_LOG_START---")[0]+"---SM_LOG_START---\nJob stats:\ntotal 40\n---SM_LOG_MID---\n---SM_LOG_END---\n"
+            following=server.parse_probe_output(tail,"demo",{},None)[0]
+            following["timestamp"]+=60
+            wf=following["workflows"][0]
+            wf.update(status="error",start="123")
+            svc._record(following)
+            self.assertEqual(wf["runID"],run)
+            self.assertTrue(wf["previousProgress"])
+            self.assertEqual(wf["finished_steps"],12)
+            last=following["timestamp"]
+            following["workflows"]=[]
+            following["timestamp"]+=28800
+            with patch.object(svc.store,"insert",side_effect=sqlite3.OperationalError("busy")):
+                svc._record(following,"===FINAL===\nFINAL|1000\nWorkflowError:\n===END===\n")
+            following["timestamp"]+=60
+            svc._record(following)
+            self.assertEqual([n["event"] for n in notices],["ruleError","failed"])
+            self.assertEqual(notices[0]["runs"],[run])
+            match=svc.store.workflows("failed",query="EXAMPLE-RUN",start=last,end=last+29000,
+                                      targets=[notices[-1]["outcome"]])
+            self.assertEqual(match["total"],1)
+            self.assertEqual(svc.store.workflows(runs=[run])["total"],1)
+            self.assertEqual(svc.store.workflows(runs=["stale"])["total"],0)
+            row=match["rows"][0]
+            self.assertEqual((row["last_seen"],row["ended"],row["finished_steps"]),(last,last+28800,12))
+            self.assertEqual(svc.store.workflows(query="%")["total"],0)
+            self.assertEqual(svc.store.workflows(start=last,end=last+28800)["total"],0)
+            self.assertEqual(svc.store.workflows(targets=[{"pid":1001,"time":row["ended"]}])["total"],0)
+            dest=Path(tmp)/"tasks.csv"
+            svc.store.export(dest,"workflows",last,last+29000)
+            with dest.open() as f:
+                entry=next(csv.DictReader(f))
+                self.assertEqual(entry["last_seen_utc"],history.iso(last))
+                self.assertEqual(entry["observed_end_utc"],history.iso(last+28800))
+
+    def test_compacted_clock_conflicts_do_not_replace_or_double_count(self):
+        for mode in ("compact5","compact15"):
+            with tempfile.TemporaryDirectory() as tmp:
+                path=Path(tmp)/"compact.db"
+                s=server.HistoryStore(path,60,1,mode)
+                now=int(time.time()//3600)*3600
+                old=now-3*86400
+                snap=server.parse_probe_output(SAMPLE_PROBE_T1,"demo",{},None)[0]
+                for ts in (old,old+60,old+120,now):
+                    snap["timestamp"]=ts
+                    self.assertFalse(s.insert(snap))
+                for ts in (old,old+15):
+                    snap["timestamp"]=ts
+                    self.assertTrue(s.insert(snap))
+                for ts in (now+60,now+120):
+                    snap["timestamp"]=ts
+                    self.assertFalse(s.insert(snap))
+                s=server.HistoryStore(path,60,1,mode)
+                info=s.archive_info()
+                self.assertEqual((info["samples"],info["bins"],info["conflicts"]),(3,1,2))
+                data=s.trends(0,60,start=old,end=old+3600)
+                self.assertEqual([p["count"] for p in data["points"]],[3])
+                self.assertEqual(data["stats"]["load_1m"],[42.5]*3)
+                s.purge(old+180)
+                s.reclaim()
+                self.assertEqual(s.archive_info()["conflicts"],0)
+                self.assertEqual(s.count(),3)
+
+    def test_fresh_probe_waits_for_scans_and_honors_paused_identity(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("server.close_master") as close:
+            svc=server.LabMonitorService("sample","demo","/home","",60,Path(tmp)/"a.db",socket=Path(tmp)/"sock")
+            ok=subprocess.CompletedProcess([],0,SAMPLE_PROBE_T1+"===END===\n","")
+            error=subprocess.CompletedProcess([],255,"","Connection timed out")
+            alternate=subprocess.CompletedProcess([],0,ok.stdout.replace("demo-node","different"),"")
+            channels=[]
+            replies=iter((ok,error,error,alternate,ok,ok))
+            def run(*args):
+                command=svc._ssh_base_cmd()
+                channels.append(command[command.index("-S")+1])
+                return next(replies)
+            with patch.object(svc,"_run_ssh",side_effect=run):
+                self.assertTrue(svc.poll_once()["ok"])
+                self.assertEqual(svc.poll_once()["retry"],60)
+                self.assertEqual(svc.poll_once()["retry"],120)
+                self.assertTrue(svc.poll_once()["paused"])
+                close.assert_not_called()
+                with svc._disk_lock:
+                    self.assertTrue(svc.poll_once()["ok"])
+                    close.assert_not_called()
+                self.assertTrue(svc.poll_once()["ok"])
+                close.assert_called_once_with(svc.socket,"sample")
+                self.assertEqual(channels,[str(svc.socket)]*3+["none"]*3)
+                self.assertIn(str(svc.socket),svc._ssh_base_cmd())
 
     def test_private_pipe(self):
         msg = dict(mode="demo", profile=dict(id=str(server.uuid.uuid4()), host="sample",

@@ -68,7 +68,18 @@ private struct TrendTimestamp: NSViewRepresentable {
         override func draw(_ dirtyRect: NSRect) {
             guard let model, let data = model.plot, let i = model.cursor.selection(data) else { return }
             let point = data.points[i]
-            let time = NSAttributedString(string: Fmt.stamp(point.ts), attributes: [
+            var stamp = Fmt.stamp(point.ts)
+            if let from = point.first, let to = point.last {
+                let first = Date(timeIntervalSince1970: from), last = Date(timeIntervalSince1970: to)
+                let range = Fmt.shortClock(first) + "–" + Fmt.shortClock(last)
+                let day = Fmt.archiveDay(first)
+                stamp = bounds.width >= 170 ? day + " " + range : range
+                if !Calendar.current.isDate(first, inSameDayAs: last) {
+                    stamp = bounds.width >= 205 ? Fmt.fullStamp(from) + "–" + Fmt.fullStamp(to) :
+                        Fmt.archiveDay(first).suffix(5) + "–" + Fmt.archiveDay(last).suffix(5)
+                }
+            }
+            let time = NSAttributedString(string: stamp, attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium),
                 .foregroundColor: NSColor(LFGN.secondary)])
             var y = (bounds.height - time.size().height) / 2
@@ -97,7 +108,9 @@ struct TrendsView: View {
     let store: MonitorStore
     let width: CGFloat
     @State private var cursor = TrendCursor()
-    @State private var selectedPair = 0
+    @State private var firstCard: String?
+    @State private var secondCard: String?
+    @State private var showSensors = false
     @State private var showDates = false
     @State private var dates = CalendarRange(first: Calendar.current.date(byAdding: .day, value: -6, to: Date())!, last: Date())
 
@@ -186,9 +199,9 @@ struct TrendsView: View {
             }
         }
         .onChange(of: width, initial: true) { _, w in store.chartWidth(w / 2) }
-        .onChange(of: store.trendWindow) { cursor.clear(); selectedPair = 0 }
+        .onChange(of: store.trendWindow) { cursor.clear() }
         .onChange(of: store.plot?.id) { cursor.refresh(store.plot) }
-        .onChange(of: gpuIDs.count) { _, count in selectedPair = min(selectedPair, max(0, count - 1) / 2) }
+
     }
 
     private var chartContent: some View {
@@ -231,28 +244,68 @@ struct TrendsView: View {
             Text(issue).font(.system(size: 13)).foregroundStyle(LFGN.danger)
         }
         let ids = gpuIDs
-        if let first = ids.first {
-            let pair = min(selectedPair, (ids.count - 1) / 2)
-            if ids.count > 2 {
-                Picker(zh ? "显卡组" : "Compare", selection: Binding(get: { pair }, set: { selectedPair = $0; cursor.clear() })) {
-                    ForEach(0..<((ids.count + 1) / 2), id: \.self) { index in
-                        Text(ids.dropFirst(index * 2).prefix(2).map(label).joined(separator: "  /  ")).tag(index)
-                    }
-                }.fixedSize()
-            }
-            let group = ids.dropFirst(pair*2).prefix(2)
-            let a = group.first ?? first, b = group.dropFirst().first
+        let a = firstCard.flatMap { ids.contains($0) ? $0 : nil } ?? ids.first
+        let b = secondCard.flatMap { ids.contains($0) && $0 != a ? $0 : nil } ?? ids.first { $0 != a }
+        if let a {
+            if ids.count > 2 { comparison(ids, first: a, second: b) }
+            let group = [a, b].compactMap { $0 }
             let capacity = group.compactMap { data.capacities[$0+"_capacity"] }.max() ??
                 ((store.snapshot?.gpus ?? []).filter { group.contains($0.uuid ?? "") }.compactMap(\.totalMib).max() ?? 0) / 1024
             row {
-                TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "GPU 利用率（%）" : "GPU usage (%)",
-                          primary: a+"_pct", primaryLabel: label(a), secondary: b.map { $0+"_pct" },
-                          secondaryLabel: b.map(label), capacity: 100, gpuSlots: group.compactMap { data.cards[$0] })
-                TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "显存（GiB）" : "VRAM (GiB)",
-                          primary: a+"_gib", primaryLabel: label(a), secondary: b.map { $0+"_gib" },
-                          secondaryLabel: b.map(label), capacity: ceil(capacity), gpuSlots: group.compactMap { data.cards[$0] })
+                deviceTrend(data, a, b, "_pct", zh ? "GPU 利用率（%）" : "GPU usage (%)", 100)
+                deviceTrend(data, a, b, "_gib", zh ? "显存（GiB）" : "VRAM (GiB)", ceil(capacity))
             }
         }
+        DisclosureGroup(isExpanded: $showSensors) {
+            if showSensors {
+                VStack(spacing: 14) {
+                    if data.stats["load_1m"] != nil {
+                        TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "系统负载（1 分钟）" : "System load (1 min)",
+                                  primary: "load_1m", primaryLabel: zh ? "负载" : "Load")
+                    }
+                    if let a {
+                        row {
+                            deviceTrend(data, a, b, "_temp", zh ? "GPU 温度（°C）" : "GPU temperature (°C)", 100)
+                            deviceTrend(data, a, b, "_watts", zh ? "GPU 功耗（W）" : "GPU power (W)", 0)
+                        }
+                    }
+                }.padding(.top, 10)
+            }
+        } label: {
+            Text(a == nil ? (zh ? "系统负载" : "System load") :
+                 (zh ? "负载、GPU 温度与功耗" : "Load, GPU temperature and power"))
+                .font(.system(size: 14, weight: .medium))
+        }
+    }
+
+    private func comparison(_ ids: [String], first: String, second: String?) -> some View {
+        HStack {
+            Text(zh ? "显卡对比" : "Compare GPUs")
+            Picker("GPU A", selection: Binding(get: { first }, set: { next in
+                if next == second { secondCard = first }
+                firstCard = next
+                cursor.clear()
+            })) {
+                ForEach(ids, id: \.self) { Text(label($0)).tag($0) }
+            }
+            if let second {
+                Picker("GPU B", selection: Binding(get: { second }, set: { next in
+                    if next == first { firstCard = second }
+                    secondCard = next
+                    cursor.clear()
+                })) {
+                    ForEach(ids, id: \.self) { Text(label($0)).tag($0) }
+                }
+            }
+            Spacer(minLength: 0)
+        }.labelsHidden().fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func deviceTrend(_ data: HistoryResponse, _ a: String, _ b: String?, _ suffix: String,
+                             _ title: String, _ capacity: Double) -> some View {
+        TrendCard(data: data, cursor: cursor, zh: zh, title: title,
+                  primary: a + suffix, primaryLabel: label(a), secondary: b.map { $0 + suffix },
+                  secondaryLabel: b.map(label), capacity: capacity, gpuSlots: [a,b].compactMap { $0 }.compactMap { data.cards[$0] })
     }
 }
 
@@ -512,7 +565,7 @@ private struct StaticCurves: View, Equatable {
         func finishLine() {
             finishPixel()
             if let a = first, let b = previous {
-                if a.x == b.x {
+                if Int(a.x * 2) == Int(b.x * 2) {
                     dots.addEllipse(in: CGRect(x: a.x-1.7,y: a.y-1.7,width: 3.4,height: 3.4))
                 }
                 fill.addLine(to: CGPoint(x: b.x,y: rect.maxY))
@@ -628,7 +681,8 @@ private final class ReadoutView: NSView {
         NSRect(x: -1, y: top-2, width: bounds.width+2, height: 59).fill()
 
         func row(_ key: String, _ label: String, _ color: Color, _ secondary: Bool) {
-            let value = model.data.series[key]?[i]?.mean
+            let sample = model.data.series[key]?[i]
+            let value = sample?.mean
             if let value {
                 let size: CGFloat = secondary ? 8 : 6
                 let y = model.scale.y(value, in: rect)
@@ -645,11 +699,17 @@ private final class ReadoutView: NSView {
             }
             text(label, y: y+1, x: 19)
             let reading: String
-            if key.hasSuffix("_gib") { reading = Fmt.mib(value.map { $0 * 1024 }) }
+            if let sample, point.count != nil {
+                // All three numbers use the axis unit printed in the card title.
+                reading = Fmt.cores(sample.mean) + "  [" + Fmt.cores(sample.low) + " – " + Fmt.cores(sample.high) + "]"
+            } else if key.hasSuffix("_gib") { reading = Fmt.mib(value.map { $0 * 1024 }) }
             else if key.hasSuffix("_pct") { reading = Fmt.pct(value) }
             else if key.hasSuffix("_gb") { reading = Fmt.gib(value) }
+            else if key.hasSuffix("_temp") { reading = value.map { Fmt.cores($0) + " °C" } ?? "—" }
+            else if key.hasSuffix("_watts") { reading = value.map { Fmt.cores($0) + " W" } ?? "—" }
             else { reading = Fmt.cores(value) }
-            text(reading, y: y)
+            let inset = (label as NSString).size(withAttributes: [.font:labelFont]).width + 25
+            text(reading, y: y, available: max(20,bounds.width-inset))
         }
 
         if let label = model.secondaryLabel, let key = style.secondary {
@@ -658,9 +718,16 @@ private final class ReadoutView: NSView {
         row(style.primary, model.primaryLabel, style.ink, false)
     }
 
-    private func text(_ string: String, y: CGFloat, x: CGFloat? = nil) {
+    private func text(_ string: String, y: CGFloat, x: CGFloat? = nil, available: CGFloat? = nil) {
+        var font = x == nil ? valueFont : labelFont
+        if let available {
+            let size = (string as NSString).size(withAttributes: [.font:font]).width
+            if size > available {
+                font = .monospacedDigitSystemFont(ofSize: max(10,floor(font.pointSize*available/size)), weight:.medium)
+            }
+        }
         let label = NSAttributedString(string: string, attributes: [
-            .font: x == nil ? valueFont : labelFont, .foregroundColor: NSColor(LFGN.ink)])
+            .font: font, .foregroundColor: NSColor(LFGN.ink)])
         label.draw(at: CGPoint(x: x ?? (bounds.width - label.size().width), y: y))
     }
 }

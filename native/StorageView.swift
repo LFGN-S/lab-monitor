@@ -12,7 +12,7 @@ struct StorageView: View {
         let layout = sideBySide ? AnyLayout(HStackLayout(alignment: .top, spacing: 24))
                                 : AnyLayout(VStackLayout(alignment: .leading, spacing: 22))
         let entries = store.state?.diskScan?.entries ?? []
-        let total = entries.first(where: { $0.name == "~ (total)" })?.gb
+        let total = store.state?.diskScan?.partial == true ? nil : entries.first(where: { $0.name == "~ (total)" })?.gb
         let items = entries.filter { $0.name != "~ (total)" }
             .sorted { $0.gb == $1.gb ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : $0.gb > $1.gb }
         ScrollView {
@@ -23,7 +23,7 @@ struct StorageView: View {
                         sharedStorage(rowCount: items.count)
                             .frame(width: sideBySide ? min(400, width * 0.355) : nil)
                         personalStorage(items, total: total)
-                    }
+                    }.opacity(store.isStale ? 0.72 : 1)
                 } else if store.isConnecting {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 160)
                 }
@@ -151,6 +151,12 @@ struct StorageView: View {
             if let err = store.state?.diskError, !scanning {
                 Text("\(zh ? "扫描失败" : "Scan failed") · \(err)")
                     .font(.system(size: 13)).foregroundStyle(LFGN.danger)
+            }
+            if scan?.partial == true {
+                let last = scan?.lastComplete.map { (zh ? " 上次完整扫描 " : " Last complete scan ") + Fmt.stamp($0) } ?? ""
+                Text((zh ? "扫描不完整，目录大小可能偏低。总量与占比暂不可用。" :
+                      "Partial scan. Sizes may be understated. Totals and shares are unavailable.") + last)
+                    .font(.system(size: 13)).foregroundStyle(LFGN.warning)
             }
             NativeCard(padding: 0) {
                 if items.isEmpty {

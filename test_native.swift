@@ -57,12 +57,14 @@ enum NativeChecks {
                      day.end == Calendar.current.date(byAdding: .day, value: 1, to: day.start))
         let payload = #"""
         {"history":{"start":0,"end":4000,"cards":{"sample":0},"stats":{"sample_pct":[0,20,100]},
-        "points":[{"ts":10,"interval":60,"devices":{"sample":{"pct":0}}},
+        "points":[{"ts":10,"interval":60,"load_1m":1.25,"devices":{"sample":{"pct":0,"temp":72,"watts":166}}},
         {"ts":3600,"first":3300,"last":3900,"count":11,"interval":60,"gap":true,"devices":{"sample":{"pct":20}},
          "bands":{"sample_pct":[0,100]}}]}}
         """#
         let plot = try JSONDecoder().decode(WorkerMessage.self, from: Data(payload.utf8)).history!
         precondition(plot.series["sample_pct"]?[0]?.mean == 0 && plot.series["sample_pct"]?[1]?.high == 100)
+        precondition(plot.series["sample_temp"]?[0]?.mean == 72 && plot.series["load_1m"]?[0]?.mean == 1.25)
+        precondition(plot.series["sample_watts"]?[0]?.mean == 166 && plot.series["sample_temp"]?[1] == nil)
         precondition(plot.index(at: 1200) == nil && plot.index(at: 3301) == 1 && plot.index(at: 9) == 0)
         precondition(plot.index(at: 4100) == nil && plot.series["disk_free_gb"]?[0] == nil)
         precondition(TrendValue.diskRange(99_950, 100_000) == 99_945...100_005)
@@ -75,6 +77,21 @@ enum NativeChecks {
         """.utf8))
         precondition(devices[0].utilPct == 0 && devices[0].vramPct == 100)
         precondition(devices[1].vramPct == 0 && devices[2].vramPct == nil)
+        let page = try JSONDecoder().decode(WorkerMessage.self, from: Data(#"""
+        {"processes":{"token":"stable","timestamp":1000,"page":0,"limit":100,"total":203,
+          "rows":[{"pid":9,"stamp":"init:1","user":"user2","args":"","short_cmd":"python3",
+            "devices":{"b":{"index":1,"mib":0},"a":{"index":0,"mib":42}}},
+            {"pid":11,"stamp":"1000","args":"","short_cmd":"—","devices":{"a":{"index":0}}}]}}
+        """#.utf8)).processes!
+        precondition(page.pageCount == 3 && page.rows[0].cards.map(\.index) == [0,1])
+        precondition(page.rows[0].cards[1].mib == 0 && page.rows[1].cards[0].mib == nil)
+        precondition(page.rows[1].user == nil && page.rows[1].cores == nil)
+        precondition(ProcessOwner.mine.name("sample") == "sample" && ProcessOwner.all.name("sample") == nil)
+        let times = try JSONDecoder().decode([RecentWorkflow].self, from: Data(#"""
+        [{"name":"example","status":"failed","ended":18000,"last_seen":10000},
+         {"name":"example","status":"unknown","ended":18000}]
+        """#.utf8))
+        precondition(times[0].endLabel(true).contains(" – ") && times[1].endLabel(false).hasPrefix("Observed "))
 
         // Inspection must preserve order, use new measurements and drop a reused PID.
         func task(_ pid: Int, _ start: String, _ cores: Double, _ status: String = "running") throws -> WorkflowInfo {
@@ -253,7 +270,11 @@ enum NativeChecks {
             try await Task.sleep(for: .milliseconds(10))
         }
         precondition(store.plot?.end == 86400 && store.trendWindow == .preset(.days90))
-        store.selectedSection = .workflows
+        let session = store.session
+        var renamed = store.preferences
+        renamed.profiles[0].name = "Renamed"
+        precondition(store.save(renamed) && store.session == session && store.plot?.end == 86400)
+        store.showResults()
         for _ in 0..<200 {
             if store.workflowPage != nil { break }
             try await Task.sleep(for: .milliseconds(10))
@@ -263,7 +284,40 @@ enum NativeChecks {
         precondition(store.plot?.id == cached && !store.loadingHistory)
         store.selectedSection = .overview
         store.openWorkflow(b.id)
-        precondition(store.selectedSection == .workflows && store.workflowTarget == b.id)
+        precondition(store.selectedSection == .workflows && store.workflowTarget == b.id && store.taskView == .snakemake)
+        store.openProcesses(owner: .mine, workflow: b)
+        precondition(store.processFilter.workflow == b.id)
+        store.returnFromProcesses()
+        precondition(store.taskView == .snakemake && store.workflowTarget == b.id && store.processFilter.workflow == nil)
+        store.selectedSection = .overview
+        store.processFilter.query = "saved"
+        store.openProcesses(gpu:"GPU-a",sort:.vram)
+        precondition(store.taskView == .processes && store.processFilter.owner == .all && store.processFilter.gpu == "GPU-a")
+        store.returnFromProcesses()
+        precondition(store.selectedSection == .overview && store.taskView == .snakemake)
+        precondition(store.processFilter.query == "saved" && store.processFilter.gpu == nil && store.processOrigin == nil)
+        store.selectedSection = .users
+        store.userQuery = "other"
+        store.userSort = .gpu
+        store.openProcesses(owner: .user("other"))
+        store.returnFromProcesses()
+        precondition(store.selectedSection == .users && store.userSort == .gpu && store.userQuery == "other")
+        store.openProcesses(owner: .user("other"))
+        let target=OutcomeTarget(pid: 42, time: 123456)
+        var resultsBatch = CompletionBatch(profile: profile, detail: "example", now: minute, outcome: target)
+        let nextTarget = OutcomeTarget(pid: 43, time: 123457)
+        precondition(resultsBatch.append(profile: profile.id, now: minute, outcome: nextTarget))
+        let destination = NoticeRoute(profile:profile.id,event:"completed",outcomes:resultsBatch.outcomes)
+        let decoded = try JSONDecoder().decode(NoticeRoute.self, from: JSONEncoder().encode(destination))
+        precondition(decoded.outcomes == [target,nextTarget])
+        store.navigate(NoticeRoute(profile:profile.id,event:"ruleError",runs:["finished"]))
+        precondition(store.notifiedRuns == ["finished"] && store.taskView == .history && store.processOrigin == nil)
+        store.navigate(NoticeRoute(profile:profile.id,event:"failed",outcomes:[target]))
+        precondition(store.taskView == .history && store.taskFilter == "failed" && store.outcomeTargets == [target])
+        store.navigate(NoticeRoute(profile:other.id,event:"disk"))
+        precondition(store.selectedSection == .workflows && store.profile?.id == profile.id)
+        store.navigate(NoticeRoute(profile:profile.id,event:"disk"))
+        precondition(store.selectedSection == .storage)
         store.selectedSection = .overview
         precondition(store.workflowTarget == nil)
         store.historyWasPruned(profile.id)

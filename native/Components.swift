@@ -218,7 +218,6 @@ struct WorkflowHeading: View {
     let summary: WorkflowSummary
     let zh: Bool
     let onIssue: (String) -> Void
-    var viewAll: (() -> Void)?
 
     private func issueButton(_ status: String) -> some View {
         let stalled = status == "stalled"
@@ -249,20 +248,10 @@ struct WorkflowHeading: View {
             if summary.errors > 0 { issueButton("error") }
             if summary.stalled > 0 { issueButton("stalled") }
         }
-        let link = Group {
-            if let viewAll {
-                Button(action: viewAll) {
-                    HStack(spacing: 3) {
-                        Text(zh ? "查看全部" : "View all")
-                        Image(systemName: "chevron.right").font(.system(size: 11))
-                    }.font(.system(size: 13, weight: .medium)).foregroundStyle(LFGN.series)
-                }.buttonStyle(.plain).fixedSize()
-            }
-        }
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) { heading; issues; Spacer(minLength: 0); link }
+            HStack(spacing: 12) { heading; issues; Spacer(minLength: 0) }
             VStack(alignment: .leading, spacing: 8) {
-                HStack { heading; Spacer(minLength: 4); link }
+                heading
                 issues
             }
         }
@@ -275,6 +264,7 @@ private func workflowStatusBadge(_ status: String, zh: Bool) -> (String, Color) 
     case "stalled": return (zh ? "疑似停滞" : "Possibly stalled", LFGN.warning)
     case "completed": return (zh ? "已完成" : "Completed", LFGN.online)
     case "failed": return (zh ? "失败" : "Failed", LFGN.danger)
+    case "interrupted": return (zh ? "已中断" : "Interrupted", LFGN.warning)
     case "running": return (zh ? "运行中" : "Running", LFGN.controlLine)
     default: return (zh ? "结果未知" : "Unknown", LFGN.controlLine)
     }
@@ -346,7 +336,10 @@ struct StatusBanner: View {
 
     var body: some View {
         let zh = store.zh
-        if let err = store.connectionError ?? store.state?.issue(zh) {
+        if store.liveStatus == .localError {
+            bannerView(color: LFGN.danger, title: zh ? "本地数据异常" : "Local data error",
+                       message: store.connectionError ?? "—")
+        } else if let err = store.connectionError ?? store.state?.issue(zh) {
             bannerView(
                 color: LFGN.danger,
                 title: store.isStale
@@ -357,15 +350,24 @@ struct StatusBanner: View {
             )
         } else if store.isStale {
             let ref = store.state?.received ?? store.snapshot?.timestamp ?? 0
-            let age = max(0, store.now.timeIntervalSince1970 - ref)
-            bannerView(
-                color: LFGN.danger,
-                title: zh ? "数据过期 · \(Fmt.stamp(store.snapshot?.timestamp))" : "Stale · \(Fmt.stamp(store.snapshot?.timestamp))",
-                message: Fmt.ago(age, zh: zh)
-            )
+            TimelineView(.periodic(from: Date(), by: 30)) { clock in
+                bannerView(
+                    color: LFGN.danger,
+                    title: zh ? "数据过期 · \(Fmt.stamp(store.snapshot?.timestamp))" : "Stale · \(Fmt.stamp(store.snapshot?.timestamp))",
+                    message: Fmt.ago(max(0, clock.date.timeIntervalSince1970 - ref), zh: zh)
+                )
+            }
         } else if store.liveStatus == .offline {
             bannerView(color: LFGN.danger, title: zh ? "连接中断" : "Disconnected",
                        message: zh ? "暂时无法获取采样。" : "No live readings available.")
+        } else if let failure = store.state?.storageError {
+            let conflict = failure == "clockConflict"
+            let last = store.state?.savedAt.map { (zh ? "上次保存 " : "Last saved ") + Fmt.stamp($0) }
+            bannerView(color: LFGN.warning,
+                       title: conflict ? (zh ? "采样时间与归档重叠" : "Overlapping sample time")
+                                       : (zh ? "本地历史暂停保存" : "Local history not saved"),
+                       message: conflict ? (zh ? "异常样本已单独保留。" : "This sample was kept separately.")
+                                         : (last ?? (zh ? "实时采样继续，正在重试。" : "Live readings continue. Retrying.")))
         } else if store.state?.demo == true {
             bannerView(
                 color: LFGN.gold,
@@ -452,6 +454,7 @@ struct DiskChange: View {
         let age = disk.changeAges?[key]
         let duration = age.map { seconds -> String in
             let minutes = Int((seconds/60).rounded())
+            if minutes == hours * 60 { return zh ? "\(hours) 小时" : "\(hours)h" }
             if hours == 1 { return zh ? "\(minutes) 分钟" : "\(minutes)m" }
             return zh ? "\(minutes/60)时\(minutes%60)分" : "\(minutes/60)h \(minutes%60)m"
         }

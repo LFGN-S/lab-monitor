@@ -6,6 +6,7 @@ import heapq
 import json
 import math
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -29,7 +30,7 @@ ARCHIVE_STEPS = {"compact5": 300, "compact15": 900}
 BASE = ("total_cores", "mine_cores", "others_cores", "total_used_cores", "mem_total_gb",
         "mem_mine_gb", "mem_used_gb", "disk_free_gb", "load_1m")
 GPU = ("pct", "gib", "capacity", "temp", "watts")
-PLOT = ("mine_cores", "total_used_cores", "mem_mine_gb", "mem_used_gb", "disk_free_gb")
+PLOT = ("mine_cores", "total_used_cores", "mem_mine_gb", "mem_used_gb", "disk_free_gb", "load_1m")
 
 
 def discontinuous(previous, current):
@@ -171,9 +172,39 @@ def index_samples(db, timestamp):
 def write_blocks(db, start, end, resolution):
     if resolution < 0:
         db.execute("DELETE FROM history_blocks WHERE resolution=? AND ts>=? AND ts<?", (resolution, start, end))
-    rows = grouped(raw_records(db, start, end), abs(resolution))
+    # Do not aggregate across an existing permanent summary, even when a clock
+    # correction leaves valid raw readings on both edges of the same time bin.
+    def chunks():
+        cursor = start
+        if resolution > 0:
+            for first, last in summary_intervals(db, start, end):
+                if cursor < first:
+                    yield from grouped(raw_records(db, cursor, first), resolution)
+                cursor = max(cursor, math.nextafter(last, math.inf))
+        if cursor < end:
+            yield from grouped(raw_records(db, cursor, end), abs(resolution))
     db.executemany("INSERT INTO history_blocks VALUES (?,?,?,?)",
-                   ((resolution, b.start, b.end, b.encode()) for b in rows))
+                   ((resolution, b.start, b.end, b.encode()) for b in chunks()))
+
+
+def summary_intervals(db, start, end):
+    # A summary cannot cross its own UTC bin. Bound the search on both indexes.
+    return db.execute("""SELECT ts,through FROM history_blocks WHERE resolution IN (?,?)
+        AND ts>=? AND ts<? AND through>=? ORDER BY ts""",
+        (300, 900, start - max(ARCHIVE_STEPS.values()), end, start)).fetchall()
+
+
+def isolate_overlaps(db, start, end):
+    """Preserve ambiguous samples separately. Never replace a summary with a late reading."""
+    moved = False
+    for first, last in summary_intervals(db, start, end):
+        blocks = list(raw_records(db, max(first, start), min(end, math.nextafter(last, math.inf))))
+        for b in blocks:
+            db.execute("INSERT INTO clock_conflicts VALUES (?,?)", (b.start, b.encode()))
+            db.execute("DELETE FROM devices WHERE ts=?", (b.start,))
+            db.execute("DELETE FROM samples WHERE ts=?", (b.start,))
+            moved = True
+    return moved
 
 
 def workflow_name(value):
@@ -188,11 +219,12 @@ def valid_start(started, ended):
 
 def add_results(db, rows):
     db.executemany("""INSERT OR IGNORE INTO workflow_results
-            (ended,pid,started,name,status,finished_steps,total_steps,peak_cores,peak_rss_gb,error_summary)
-            VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (ended,pid,started,name,status,finished_steps,total_steps,peak_cores,peak_rss_gb,error_summary,last_seen,run_id)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         ((row["ended"], row.get("pid") or 0, valid_start(row.get("started"), row["ended"]) or 0,
           workflow_name(row.get("name")), row.get("status") or "unknown", row.get("finished_steps"),
-          row.get("total_steps"), row.get("peak_cores"), row.get("peak_rss_gb"), row.get("error_summary"))
+          row.get("total_steps"), row.get("peak_cores"), row.get("peak_rss_gb"), row.get("error_summary"),
+          valid_start(row.get("last_seen"), row["ended"]),row.get("runID"))
          for row in rows if row.get("ended") is not None))
 
 
@@ -210,6 +242,7 @@ def delete_before(db, cutoff):
     db.execute("DELETE FROM samples WHERE ts<?", (cutoff,))
     db.execute("""DELETE FROM history_blocks WHERE ts<? AND (resolution<0 OR through<?)""", (cutoff,cutoff))
     db.execute("DELETE FROM workflow_results WHERE ended<?", (cutoff,))
+    db.execute("DELETE FROM clock_conflicts WHERE ts<?", (cutoff,))
     for width in INDEXES:
         end = math.ceil(cutoff/width)*width
         if cutoff < end <= indexed_until(db, width):
@@ -246,7 +279,7 @@ def chart_data(blocks, start, end, step):
             if key in ("total_cores", "mem_total_gb") or key.endswith("_capacity"):
                 capacities[key] = max(mx, capacities.get(key, 0))
                 continue
-            if key not in PLOT and not key.endswith(("_pct", "_gib")):
+            if key not in PLOT and not key.endswith(("_pct", "_gib", "_temp", "_watts")):
                 continue
             if key not in totals:
                 totals[key] = [mn, total, mx, n]
@@ -263,7 +296,7 @@ def chart_data(blocks, start, end, step):
         pt.setdefault("disk_free_gb", None)
         for uid, index in b.cards.items():
             metrics = {}
-            for suffix in ("pct", "gib"):
+            for suffix in ("pct", "gib", "temp", "watts"):
                 stats = b.metrics.get(uid + "_" + suffix)
                 metrics[suffix] = stats[1]/stats[3] if stats else None
             pt["devices"][uid] = metrics
@@ -351,13 +384,28 @@ class HistoryStore:
                          ended REAL NOT NULL, pid INTEGER NOT NULL, started REAL NOT NULL,
                          name TEXT NOT NULL, status TEXT NOT NULL, finished_steps INTEGER,
                          total_steps INTEGER, peak_cores REAL, peak_rss_gb REAL, error_summary TEXT,
+                         last_seen REAL, run_id TEXT,
                          PRIMARY KEY(ended,pid,started)) WITHOUT ROWID""")
+                    columns = {r[1] for r in conn.execute("PRAGMA table_info(workflow_results)")}
+                    if "last_seen" not in columns:
+                        # 'ended' is the observation that found the process gone.
+                        # Legacy results have no trustworthy lower bound.
+                        conn.execute("ALTER TABLE workflow_results ADD COLUMN last_seen REAL")
+                    if "run_id" not in columns:
+                        conn.execute("ALTER TABLE workflow_results ADD COLUMN run_id TEXT")
+                    conn.execute("CREATE TABLE IF NOT EXISTS clock_conflicts (ts REAL NOT NULL,payload BLOB NOT NULL)")
                     conn.execute("CREATE INDEX IF NOT EXISTS workflow_status ON workflow_results(status,ended)")
                     conn.execute("CREATE INDEX IF NOT EXISTS workflow_errors ON workflow_results(ended) WHERE error_summary IS NOT NULL")
                     if "mem_others_gb" in cols:
                         # Zero encodes unknown in this non-null key. Keep both rows on a collision.
                         conn.execute("UPDATE OR IGNORE workflow_results SET started=0 WHERE started<0 OR started>ended")
                     migrate_results(conn)
+                    # A previous worker may have left a raw reading inside a summary
+                    # after a failed compaction. Rebuild only the disposable indexes.
+                    earliest = conn.execute("SELECT min(ts) FROM samples").fetchone()[0]
+                    if earliest is not None and isolate_overlaps(conn, earliest, math.inf):
+                        conn.execute("DELETE FROM history_blocks WHERE resolution < 0")
+                        conn.execute("DELETE FROM kv_cache WHERE key IN ('indexed_300','indexed_3600')")
                     latest = conn.execute("SELECT MAX(ts) FROM samples").fetchone()[0]
                     self._latest_ts = latest or 0
                     if latest is not None:
@@ -388,7 +436,7 @@ class HistoryStore:
             finally:
                 conn.close()
 
-    def insert(self, snap: dict[str, Any], *, runs_key=None, active=None, finished=()) -> None:
+    def insert(self, snap: dict[str, Any], *, runs_key=None, active=None, finished=(), metadata=None) -> bool:
         cutoff = min(time.time(), snap["timestamp"]) - self.retention
         with self._lock:
             conn = self._connect()
@@ -420,17 +468,25 @@ class HistoryStore:
                         conn.execute("INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                             (snap["timestamp"], g["uuid"], g["index"],
                              g.get("util_pct"), g.get("used_mib"), g.get("total_mib"), g.get("temp_c"), g.get("watts")))
-                    if runs_key:
+                    if finished:
                         add_results(conn, finished)
+                    if runs_key:
                         conn.execute("INSERT OR REPLACE INTO kv_cache VALUES (?,?)",
                                      (runs_key, json.dumps({"active": active})))
+                    if metadata:
+                        conn.executemany("INSERT OR REPLACE INTO kv_cache VALUES (?,?)",
+                                         ((k, json.dumps(v)) for k, v in metadata.items()))
                     ts = snap["timestamp"]
+                    conflict = isolate_overlaps(conn, ts, math.nextafter(ts, math.inf))
                     index_samples(conn, ts)
                     # Keep only the recent error excerpt. It never enters CSV or long-term summaries.
                     conn.execute("UPDATE workflow_results SET error_summary=NULL WHERE error_summary IS NOT NULL AND ended<?",
                                  (cutoff,))
                     if self.policy == "rolling":
+                        before = conn.total_changes
                         delete_before(conn, cutoff)
+                        if conn.total_changes != before:
+                            self._revision += 1
                     elif self.policy in ARCHIVE_STEPS:
                         # Finish whole hours so an archive interval is never split on a poll boundary.
                         stop = int(cutoff // HOUR) * HOUR
@@ -445,22 +501,51 @@ class HistoryStore:
                 if ts <= self._latest_ts:
                     self._revision += 1
                 self._latest_ts = max(self._latest_ts, ts)
+                return conflict
             finally:
                 conn.close()
 
-    def workflows(self, status="all", page=0, limit=20):
-        if status not in ("all", "completed", "failed", "unknown") or type(page) is not int or page < 0:
+    @property
+    def revision(self):
+        return self._revision
+
+    def workflows(self, status="all", page=0, limit=20, *, query="", start=None, end=None, targets=None, runs=None):
+        if status not in ("all", "completed", "failed", "interrupted", "unknown") or type(page) is not int or page < 0:
             raise ValueError("Invalid task filter")
-        where = "" if status == "all" else " WHERE status=?"
-        args = () if status == "all" else (status,)
+        clauses, args = [], []
+        if status != "all":
+            clauses.append("status=?")
+            args.append(status)
+        if query.strip():
+            clauses.append("instr(fold(name),?)>0")
+            args.append(query.strip().casefold())
+        if start is not None or end is not None:
+            check_dates(start, end)
+            clauses.append("ended>=? AND ended<?")
+            args.extend((start, end))
+        if targets:
+            # A notification addresses the batch's observation times and PIDs,
+            # never a name or command. Avoid a large variable-length IN list.
+            clauses.append("EXISTS (SELECT 1 FROM selected WHERE t=ended AND p=pid)")
+        if runs:
+            clauses.append("run_id IN (SELECT id FROM notified)")
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with closing(read_only(self.db_path)) as db:
             db.row_factory = sqlite3.Row
+            db.create_function("fold", 1, str.casefold)
             db.execute("BEGIN")
+            if targets:
+                db.execute("CREATE TEMP TABLE selected(t REAL, p INTEGER, PRIMARY KEY(t,p))")
+                db.executemany("INSERT OR IGNORE INTO selected VALUES (?,?)",
+                               ((v["time"], v["pid"]) for v in targets))
+            if runs:
+                db.execute("CREATE TEMP TABLE notified(id TEXT PRIMARY KEY)")
+                db.executemany("INSERT OR IGNORE INTO notified VALUES (?)", ((v,) for v in runs))
             count = db.execute("SELECT COUNT(*) FROM workflow_results"+where, args).fetchone()[0]
             page = min(page, max(0, (count-1)//limit))
             rows = db.execute("SELECT * FROM workflow_results" + where +
                               " ORDER BY ended DESC, pid DESC, started DESC LIMIT ? OFFSET ?",
-                              args+(limit, limit*page))
+                              (*args, limit, limit*page))
             return dict(status=status, page=page, limit=limit, total=count,
                         rows=[dict(row, started=valid_start(row["started"], row["ended"])) for row in rows])
 
@@ -535,11 +620,26 @@ class HistoryStore:
                                               WHERE resolution>0""").fetchone()
             start, finish, tasks = db.execute("""SELECT (SELECT MIN(ended) FROM workflow_results),
                 (SELECT MAX(ended) FROM workflow_results),(SELECT COUNT(*) FROM workflow_results)""").fetchone()
-            used = (db.execute("PRAGMA page_count").fetchone()[0] - db.execute("PRAGMA freelist_count").fetchone()[0])
-            size = used*db.execute("PRAGMA page_size").fetchone()[0]
+            page_bytes = db.execute("PRAGMA page_size").fetchone()[0]
+            reusable = db.execute("PRAGMA freelist_count").fetchone()[0] * page_bytes
+            size = db.execute("PRAGMA page_count").fetchone()[0] * page_bytes - reusable
+            conflicts = db.execute("SELECT COUNT(*) FROM clock_conflicts").fetchone()[0]
+            # Previously overlapping permanent summaries cannot be disentangled
+            # without their raw originals. Report them without touching either.
+            overlaps = db.execute("""SELECT count(*) FROM (
+                SELECT ts,max(through) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prior
+                FROM history_blocks WHERE resolution>0) WHERE ts<=prior""").fetchone()[0] if bins else 0
             return dict(first=min((x for x in (first,old,start) if x is not None), default=None),
                         last=max((x for x in (last,through,finish) if x is not None), default=None),
-                        samples=n, bins=bins, tasks=tasks, size=size)
+                        samples=n, bins=bins, tasks=tasks, size=size, conflicts=conflicts,
+                        fileBytes=self.db_path.stat().st_size, reusable=reusable, overlaps=overlaps)
+
+    def reclaim(self):
+        with self._cache_lock, self._lock, closing(self._connect()) as db:
+            if shutil.disk_usage(self.db_path.parent).free < self.db_path.stat().st_size * 2 + 64*1024**2:
+                raise OSError("Insufficient temporary space for database maintenance")
+            db.execute("VACUUM")
+            db.execute("PRAGMA wal_checkpoint(PASSIVE)")
 
     def purge(self, cutoff):
         if not math.isfinite(cutoff) or not 0 < cutoff <= time.time():
@@ -562,13 +662,13 @@ class HistoryStore:
                 db.execute("BEGIN")
                 writer = csv.writer(tmp)
                 if kind == "workflows":
-                    writer.writerow(["ended_utc","pid","started_utc","task","result","finished_steps","total_steps",
-                                     "peak_cpu_cores","peak_rss_gib"])
+                    writer.writerow(["observed_end_utc","pid","started_utc","task","result","finished_steps","total_steps",
+                                     "peak_cpu_cores","peak_rss_gib","last_seen_utc"])
                     for ended,pid,started,name,status,*stats in db.execute("""SELECT ended,pid,started,name,status,
-                        finished_steps,total_steps,peak_cores,peak_rss_gb FROM workflow_results
+                        finished_steps,total_steps,peak_cores,peak_rss_gb,last_seen FROM workflow_results
                         WHERE ended>=? AND ended<? ORDER BY ended,pid,started""",(start,end)):
                         writer.writerow([iso(ended),pid,iso(started) if valid_start(started, ended) else "",
-                                         csv_text(name),csv_text(status),*stats])
+                                         csv_text(name),csv_text(status),*stats[:-1],iso(stats[-1]) if stats[-1] else ""])
                         count += 1
                 else:
                     count = export_resources(db, writer, start, end)

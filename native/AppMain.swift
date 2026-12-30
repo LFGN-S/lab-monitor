@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import SwiftUI
 @preconcurrency import UserNotifications
 
@@ -77,6 +78,8 @@ struct MainContentView: View {
                 return (zh ? "数据过期" : "Stale", LFGN.danger, true)
             case .offline:
                 return (zh ? "已断开" : "Offline", LFGN.danger, true)
+            case .localError:
+                return (zh ? "本地数据异常" : "Local data error", LFGN.danger, true)
             case .connecting:
                 return (zh ? "连接中" : "Connecting", LFGN.controlLine, false)
             case .unconfigured:
@@ -322,19 +325,27 @@ final class MenuReadingsView: NSView {
 // MARK: - AppKit Delegate & Service Lifecycle
 
 @MainActor
-final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
+final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation, UNUserNotificationCenterDelegate {
     let demoMode = CommandLine.arguments.contains("--demo")
     lazy var store = MonitorStore(demoMode: demoMode)
     var settingsWindow: NSWindow?
     private var lastNotice: [String: Date] = [:]
     private var completions: CompletionBatch?
     private var completionTimer: Task<Void, Never>?
+    private let pathMonitor = NWPathMonitor()
+    private var lastPath: String?
+    private var recovery: Task<Void, Never>?
+    private var lastResume = Date.distantPast
+    private var symbolName = ""
     private lazy var window = makeWindow()
     private var menuOnly = false
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let statusMenu = NSMenu()
     private let readings = NSMenuItem()
     private let openItem = NSMenuItem(title: "Open Dashboard", action: #selector(openDashboardAction), keyEquivalent: "")
+    private let refreshItem = NSMenuItem(title: "", action: #selector(refreshAction), keyEquivalent: "")
+    private let issueItem = NSMenuItem(title: "", action: #selector(showIssue), keyEquivalent: "")
+    private let switchItem = NSMenuItem()
     private let quitItem = NSMenuItem(title: "Quit Lab Monitor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     private var menuDirty = true
 
@@ -375,6 +386,47 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         store.onEvent = { [weak self] message in self?.notify(message) }
         applyPreferences()
         store.start()
+        if !demoMode {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
+                name: NSWorkspace.didWakeNotification, object: nil)
+            pathMonitor.pathUpdateHandler = { [weak self] path in
+                let available = path.status == .satisfied
+                let next = available ? path.availableInterfaces.filter { path.usesInterfaceType($0.type) }
+                    .map(\.name).sorted().joined(separator: ",") : "offline"
+                Task { @MainActor in
+                    guard let self else { return }
+                    defer { self.lastPath = next }
+                    if available, let previous = self.lastPath, previous != next { self.recover() }
+                }
+            }
+            pathMonitor.start(queue: DispatchQueue(label: "monitor.network"))
+        }
+    }
+
+    @objc private func didWake(_ note: Notification) { recover() }
+
+    private func recover() {
+        store.checkFreshness()
+        recovery?.cancel()
+        let session = store.session
+        recovery = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let self, self.store.session == session, self.store.state?.paused != true,
+                  Date().timeIntervalSince(self.lastResume) > 5 else { return }
+            self.lastResume = Date()
+            self.store.resumeMonitoring()
+        }
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item === refreshItem { return store.profile != nil && !store.isConnecting && !store.isRefreshing }
+        if item.menu === statusMenu || item.action == #selector(settingsAction) ||
+            item.action == #selector(switchServer(_:)) { return true }
+        guard NSApp.keyWindow == nil || NSApp.keyWindow === window else { return false }
+        if item.action == #selector(refreshAction) {
+            return store.profile != nil && !store.isConnecting && !store.isRefreshing
+        }
+        return true
     }
 
     @objc private func larger() { store.zoomStep = min(3, store.zoomStep + 1) }
@@ -449,6 +501,10 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         statusMenu.addItem(.separator())
         openItem.target = self
         statusMenu.addItem(openItem)
+        for item in [issueItem, refreshItem, switchItem] {
+            item.target = self
+            statusMenu.addItem(item)
+        }
         statusMenu.addItem(.separator())
         statusMenu.addItem(quitItem)
         statusMenu.delegate = self
@@ -485,6 +541,18 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     @objc func openDashboardAction() { showWindow() }
     @objc func refreshAction() { Task { await store.manualRefresh() } }
+    @objc private func switchServer(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? UUID,
+           store.preferences.profiles.contains(where: { $0.id == id }) { store.select(id) }
+    }
+    @objc private func showIssue() {
+        showWindow()
+        if store.liveStatus != .online || store.state?.storageError != nil {
+            store.selectedSection = .overview
+        } else if let task = store.snapshot?.workflows?.first(where: { $0.hasWarning }) {
+            store.openWorkflow(task.id)
+        } else { store.selectedSection = .storage }
+    }
     @objc func selectOverview() { store.selectedSection = .overview }
     @objc func selectWorkflows() { store.selectedSection = .workflows }
     @objc func selectTrends() { store.selectedSection = .trends }
@@ -494,6 +562,27 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func updateStatusTip(_ state: MonitorState?) {
         menuDirty = true
         let zh = store.zh
+        let issue = store.workflowSummary.hasWarning || store.diskAlertActive
+        let symbol: String
+        switch store.liveStatus {
+        case .offline, .stale: symbol = "wifi.slash"
+        case .localError: symbol = "exclamationmark.triangle"
+        case .online where store.state?.storageError != nil: symbol = "externaldrive.badge.exclamationmark"
+        case .online where issue: symbol = "exclamationmark.triangle"
+        default: symbol = "waveform.path.ecg"
+        }
+        if symbol != symbolName {
+            symbolName = symbol
+            statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Lab Monitor")
+                ?? NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Lab Monitor")
+        }
+        let text = store.preferences.compactMenu == true && store.liveStatus == .online
+            ? store.snapshot.map { " " + Fmt.pct($0.cpu.effectiveBusyPct) } ?? "" : ""
+        if statusItem.button?.title != text {
+            statusItem.length = text.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
+            statusItem.button?.imagePosition = text.isEmpty ? .imageOnly : .imageLeading
+            statusItem.button?.title = text
+        }
         let message: String
         if let snap = store.snapshot {
             let stale = store.liveStatus != .online
@@ -510,13 +599,19 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 message = store.preferences.profiles.isEmpty ? (zh ? "未配置服务器" : "No server configured") : (zh ? "未选择服务器" : "No server selected")
             case .connecting: message = zh ? "正在连接…" : "Connecting…"
             case .stale: message = zh ? "数据过期" : "Stale data"
+            case .localError: message = zh ? "无法打开本地数据" : "Local data unavailable"
             default:
                 if state?.paused == true { message = zh ? "已暂停重试" : "Retries paused" }
                 else if state?.retry != nil { message = zh ? "连接中断，等待重试" : "Disconnected · Retry pending" }
                 else { message = zh ? "连接中断" : "Disconnected" }
             }
         }
-        if statusItem.button?.toolTip != message { statusItem.button?.toolTip = message }
+        var tip = message
+        if store.liveStatus == .online {
+            if store.state?.storageError != nil { tip += zh ? " · 历史保存异常" : " · History warning" }
+            if store.workflowSummary.hasWarning { tip += " · " + store.workflowSummary.issueDescription(zh) }
+        }
+        if statusItem.button?.toolTip != tip { statusItem.button?.toolTip = tip }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -524,6 +619,24 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         menuDirty = false
         let zh = store.zh
         openItem.title = zh ? "打开监测面板" : "Open Dashboard"
+        refreshItem.title = zh ? "立即刷新" : "Refresh Now"
+        issueItem.isHidden = store.profile == nil || store.liveStatus == .connecting ||
+            (store.liveStatus == .online && !store.diskAlertActive && !store.workflowSummary.hasWarning &&
+             store.state?.storageError == nil)
+        issueItem.title = store.state?.storageError == nil ? (zh ? "查看异常" : "Review Issues")
+                                                          : (zh ? "检查历史保存" : "Check History Storage")
+        switchItem.title = zh ? "切换服务器" : "Switch Server"
+        switchItem.isHidden = store.preferences.profiles.count < 2
+        if !switchItem.isHidden {
+            let choices = NSMenu()
+            for profile in store.preferences.profiles {
+                let item = choices.addItem(withTitle: profile.title, action: #selector(switchServer(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = profile.id
+                item.state = store.profile?.id == profile.id ? .on : .off
+            }
+            switchItem.submenu = choices
+        }
         quitItem.title = zh ? "退出 Lab Monitor" : "Quit Lab Monitor"
         if let snap = store.snapshot {
             readings.view = MenuReadingsView(snap, zh: zh, demo: store.state?.demo == true,
@@ -609,17 +722,18 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func notify(_ message: WorkerMessage) {
         let prefs = store.preferences
         guard let event = message.event, let profile = store.profile, !demoMode,
-              prefs.notify, prefs.events.contains(event) else { return }
+              prefs.notify, prefs.events.contains(event == "interrupted" ? "failed" : event) else { return }
         let id = profile.id.uuidString + (message.key ?? event)
         let now = Date()
         lastNotice = lastNotice.filter { now.timeIntervalSince($0.value) < Double(prefs.cooldown) }
         guard lastNotice[id] == nil else { return }
         lastNotice[id] = now
-        let detail = message.detail ?? ""
+        let count = message.runs?.count ?? 0
+        let detail = count > 1 ? (store.zh ? "\(count) 个工作流" : "\(count) workflows") : (message.detail ?? "")
         if event == "completed" {
-            if completions?.append(profile: profile.id, now: now) == true { return }
+            if completions?.append(profile: profile.id, now: now, outcome: message.outcome) == true { return }
             flushCompletions()
-            let batch = CompletionBatch(profile: profile, detail: detail, now: now)
+            let batch = CompletionBatch(profile: profile, detail: detail, now: now, outcome: message.outcome)
             completions = batch
             let delay = batch.deadline.timeIntervalSince(now)
             completionTimer = Task { [weak self] in
@@ -629,7 +743,9 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             return
         }
         let label = eventTitle(event, store.zh)
-        postNotice(profile.title, detail.isEmpty ? label : "\(label) · \(detail)" + (event == "disk" ? " GiB" : ""))
+        postNotice(profile.title, detail.isEmpty ? label : "\(label) · \(detail)" + (event == "disk" ? " GiB" : ""),
+                   route: NoticeRoute(profile: profile.id, event: event, runs: message.runs ?? [],
+                                      outcomes: message.outcome.map { [$0] } ?? []))
     }
 
     private func flushCompletions() {
@@ -638,14 +754,16 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         guard let batch = completions else { return }
         completions = nil
         if store.preferences.notify && store.preferences.events.contains("completed") {
-            postNotice(batch.title, batch.body(store.zh))
+            postNotice(batch.title, batch.body(store.zh), route:
+                       NoticeRoute(profile: batch.profileID, event: "completed", outcomes: batch.outcomes))
         }
     }
 
-    private func postNotice(_ title: String, _ body: String) {
+    private func postNotice(_ title: String, _ body: String, route: NoticeRoute) {
         let content = UNMutableNotificationContent()
         content.title = "Lab Monitor · \(title)"
         content.body = body
+        if let data = try? JSONEncoder().encode(route) { content.userInfo = ["destination": data] }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 
@@ -662,8 +780,18 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         didReceive response: UNNotificationResponse,
         withCompletionHandler complete: @escaping () -> Void
     ) {
+        let data = response.notification.request.content.userInfo["destination"] as? Data
         Task { @MainActor in
             self.showWindow()
+            if let data, let route = try? JSONDecoder().decode(NoticeRoute.self, from: data) {
+                if route.profile != self.store.profile?.id {
+                    let alert = NSAlert()
+                    let title = self.store.preferences.profiles.first { $0.id == route.profile }?.title ?? "—"
+                    alert.messageText = self.store.zh ? "来自其他服务器的通知" : "Notification from another server"
+                    alert.informativeText = title + (self.store.zh ? " · 当前监控未切换。" : " · Monitoring has not switched.")
+                    alert.runModal()
+                } else { self.store.navigate(route) }
+            }
             complete()
         }
     }
@@ -674,6 +802,9 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        recovery?.cancel()
+        pathMonitor.cancel()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         flushCompletions()
         store.stop()
         WorkerDiagnostics.flush()

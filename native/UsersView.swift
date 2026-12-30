@@ -1,24 +1,19 @@
 import SwiftUI
 
 struct UsersView: View {
-    let store: MonitorStore
+    @Bindable var store: MonitorStore
     let width: CGFloat
 
-    @State private var sortColumn: UserSortColumn = .cores
-    @State private var ascending: Bool = false
-    @State private var query: String = ""
-
     private func sortedUsers(_ users: [UserUsage]) -> [UserUsage] {
-        let filtered = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let filtered = store.userQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? users
             : users.filter {
-                $0.user.localizedCaseInsensitiveContains(query) ||
-                $0.topCmd.localizedCaseInsensitiveContains(query)
+                $0.user.localizedCaseInsensitiveContains(store.userQuery)
             }
         return filtered.sorted { a, b in
-            let lhs = ascending ? a : b
-            let rhs = ascending ? b : a
-            switch sortColumn {
+            let lhs = store.userAscending ? a : b
+            let rhs = store.userAscending ? b : a
+            switch store.userSort {
             case .cores:
                 if lhs.cores != rhs.cores { return lhs.cores < rhs.cores }
                 if lhs.rssGb != rhs.rssGb { return lhs.rssGb < rhs.rssGb }
@@ -28,6 +23,8 @@ struct UsersView: View {
             case .active:
                 if lhs.activeProcs != rhs.activeProcs { return lhs.activeProcs < rhs.activeProcs }
                 if lhs.cores != rhs.cores { return lhs.cores < rhs.cores }
+            case .gpu:
+                if lhs.gpuMiB != rhs.gpuMiB { return (lhs.gpuMiB ?? -1) < (rhs.gpuMiB ?? -1) }
             case .user:
                 return lhs.user.localizedStandardCompare(rhs.user) == .orderedAscending
             }
@@ -40,11 +37,11 @@ struct UsersView: View {
     private var columnGap: CGFloat { compact ? 6 : 14 }
 
     private func toggleSort(_ col: UserSortColumn) {
-        if sortColumn == col {
-            ascending.toggle()
+        if store.userSort == col {
+            store.userAscending.toggle()
         } else {
-            sortColumn = col
-            ascending = (col == .user)
+            store.userSort = col
+            store.userAscending = (col == .user)
         }
     }
 
@@ -72,13 +69,13 @@ struct UsersView: View {
                             Image(systemName: "magnifyingglass")
                                 .foregroundStyle(LFGN.label)
                                 .font(.system(size: 12))
-                            TextField(zh ? "筛选用户或进程…" : "Filter user or process…", text: $query)
+                            TextField(zh ? "筛选用户…" : "Filter user…", text: $store.userQuery)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 13))
                                 .frame(width: min(190, width * 0.32))
-                            if !query.isEmpty {
+                            if !store.userQuery.isEmpty {
                                 Button {
-                                    query = ""
+                                    store.userQuery = ""
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundStyle(LFGN.controlLine)
@@ -108,7 +105,9 @@ struct UsersView: View {
                                     .padding(20)
                             } else {
                                 ForEach(Array(users.enumerated()), id: \.element.id) { idx, user in
-                                    userRow(user, snap: snap, zh: zh)
+                                    Button { store.openProcesses(owner: user.isMe ? .mine : .user(user.user)) } label: {
+                                        userRow(user, snap: snap, zh: zh).contentShape(Rectangle())
+                                    }.buttonStyle(.plain).help(zh ? "查看该用户的进程" : "Show this user's processes")
                                     if idx < users.count - 1 {
                                         Divider().padding(.horizontal, 16)
                                     }
@@ -117,7 +116,10 @@ struct UsersView: View {
                         }
                     }
 
-                    .help(zh ? "占比按整机容量计算，RSS 可能重复统计共享内存。" : "Shares use host capacity. RSS may count shared pages twice.")
+                    .opacity(store.isStale ? 0.72 : 1)
+                    Text(zh ? "进程列显示活跃数 / 可见总数。占比按整机容量计算，RSS 可能重复统计共享页。显存只统计可归属的计算进程。" :
+                         "Processes show active / visible counts. Shares use host capacity. RSS may count shared pages twice. VRAM includes attributable compute processes only.")
+                        .font(.system(size: 12)).foregroundStyle(LFGN.label)
                 } else if store.isConnecting {
                     ContentUnavailableView(
                         zh ? "等待数据" : "Waiting for Telemetry",
@@ -138,13 +140,10 @@ struct UsersView: View {
                 .frame(minWidth: 72, maxWidth: compact ? .infinity : 120, alignment: .leading)
 
             if !compact {
-                Text(zh ? "主要进程" : "Top process")
-                .font(.system(size: 12).weight(.medium))
-                .foregroundStyle(LFGN.label)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
+                sortHeader(zh ? "显卡 / 显存" : "GPU / VRAM", col: .gpu, alignment: .trailing)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
-            sortHeader(zh ? "活跃进程" : "Active", col: .active, alignment: .trailing)
+            sortHeader(zh ? "进程" : "Processes", col: .active, alignment: .trailing)
                 .frame(width: 72, alignment: .trailing)
 
             sortHeader(zh ? "CPU（核）" : "CPU (cores)", col: .cores, alignment: .trailing)
@@ -165,10 +164,10 @@ struct UsersView: View {
             HStack(spacing: 4) {
                 if alignment == .trailing { Spacer(minLength: 0) }
                 Text(title)
-                    .font(.system(size: 12).weight(sortColumn == col ? .semibold : .medium))
-                    .foregroundStyle(sortColumn == col ? LFGN.ink : LFGN.label)
-                if sortColumn == col {
-                    Image(systemName: ascending ? "arrow.up" : "arrow.down")
+                    .font(.system(size: 12).weight(store.userSort == col ? .semibold : .medium))
+                    .foregroundStyle(store.userSort == col ? LFGN.ink : LFGN.label)
+                if store.userSort == col {
+                    Image(systemName: store.userAscending ? "arrow.up" : "arrow.down")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(LFGN.series)
                 }
@@ -193,12 +192,13 @@ struct UsersView: View {
                         QuietBadge(text: zh ? "我" : "Me", color: LFGN.series, tinted: true).fixedSize()
                     }
                 }
-                if compact { processName(u.topCmd) }
+                if compact, !(u.gpuSlots ?? []).isEmpty { gpuUsage(u) }
             }
             .frame(minWidth: 72, maxWidth: compact ? .infinity : 120, alignment: .leading)
-            if !compact { processName(u.topCmd) }
+            if !compact { gpuUsage(u).frame(maxWidth: .infinity, alignment: .trailing) }
 
-            Text("\(u.activeProcs)")
+            Text("\(u.activeProcs) / \(u.totalProcs.map(String.init) ?? "—")")
+                .help(zh ? "活跃 / 可见总数" : "Active / visible processes")
                 .font(.system(size: 13).monospacedDigit())
                 .foregroundStyle(LFGN.secondary)
                 .frame(width: 72, alignment: .trailing)
@@ -220,10 +220,11 @@ struct UsersView: View {
         .background(u.isMe ? LFGN.gold.opacity(0.065) : Color.clear)
     }
 
-    private func processName(_ name: String) -> some View {
-        Text(name).font(.system(size: 13, design: .monospaced))
-            .foregroundStyle(LFGN.secondary).lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading).help(name)
+    private func gpuUsage(_ user: UserUsage) -> some View {
+        let names = (user.gpuSlots ?? []).map { String($0) }.joined(separator: ", ")
+        let text = names.isEmpty ? "—" : "GPU \(names) · " + Fmt.mib(user.gpuMiB)
+        return Text(text).font(.system(size: compact ? 12 : 13).monospacedDigit())
+            .foregroundStyle(LFGN.secondary).lineLimit(compact ? 2 : 1).help(text)
     }
 
     private func metricCell(amount: String, share: Double) -> some View {

@@ -10,12 +10,13 @@ app="${1:-Lab Monitor.app}"
 mkdir -p "$(dirname "$app")"
 target="$tmp/Lab Monitor.app/Contents"
 mkdir -p "$tmp/Logo.iconset"
+deployment="$(uname -m)-apple-macosx$(plutil -extract LSMinimumSystemVersion raw native/Info.plist)"
 "${PYTHON:-python3}" -B test_monitor.py
 mkdir "$tmp/tests"
-swiftc -parse-as-library -module-cache-path "$tmp/modules" native/Models.swift native/MonitorStore.swift \
+swiftc -target "$deployment" -parse-as-library -module-cache-path "$tmp/modules" native/Models.swift native/MonitorStore.swift \
     test_native.swift -o "$tmp/tests/test-native"
 "$tmp/tests/test-native"
-swiftc -O -parse-as-library -module-cache-path "$tmp/modules" native/*.swift -o "$tmp/launch"
+swiftc -O -target "$deployment" -parse-as-library -module-cache-path "$tmp/modules" native/*.swift -o "$tmp/launch"
 cat > "$tmp/logo.svg" <<'SVG'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
 <rect x="100" y="100" width="824" height="824" rx="186" fill="#fbfbfa" stroke="#dededb" stroke-width="4"/>

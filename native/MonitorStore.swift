@@ -15,12 +15,13 @@ struct StartWorker: Encodable {
 struct WorkerDiagnostics {
     enum Code: String {
         case timeout, dns, refused, network, auth, key, keyPermissions, changed, unknownHost, identity, configuration
-        case sampleFailed, recovered, database, scanFailed, scanTimeout, historyFailed
+        case sampleFailed, recovered, database, databaseRecovered, clockConflict, partialScan, scanFailed, scanTimeout, historyFailed
         case invalidMessage, workerFault, unexpectedExit, launchFailed
     }
     private static let queue = DispatchQueue(label: "monitor.diagnostics", qos: .utility)
     private let directory: URL
     private var failed = false
+    private var lastStorageError: String?
     private var lastDay = -1
 
     init(folder: URL) { directory = folder.appendingPathComponent("Diagnostics", isDirectory: true) }
@@ -35,10 +36,15 @@ struct WorkerDiagnostics {
             } else if failed {
                 code = .recovered
             }
+            if state.ok, state.storageError != lastStorageError {
+                code = state.storageError == nil ? .databaseRecovered : (state.storageError == "clockConflict" ? .clockConflict : .database)
+                lastStorageError = state.storageError
+            }
             failed = !state.ok
         } else if code == nil {
             if msg.fatal != nil { code = .workerFault }
             else if msg.scanned == true && msg.state?.diskError != nil { code = .scanFailed }
+            else if msg.scanned == true && msg.state?.diskScan?.partial == true { code = .partialScan }
             else if msg.historyError != nil { code = .historyFailed }
         }
         record(code)
@@ -194,7 +200,12 @@ final class MonitorStore {
         let data: HistoryResponse
         let sampledAt: Double?
         let pixels: Int
+        let closedRange: Bool
+        let revision: Int?
     }
+    @ObservationIgnored private var requestedAt: Double?
+    @ObservationIgnored private var requestedRevision: Int?
+    @ObservationIgnored private var requestedClosedRange = false
     @ObservationIgnored private var plots: [TrendWindow: CachedPlot] = [:]
     @ObservationIgnored private var requestID: UUID?
     @ObservationIgnored private var pixels = 480
@@ -202,18 +213,58 @@ final class MonitorStore {
     private(set) var loadingHistory = false
     private(set) var workflowPage: WorkflowPage?
     private(set) var taskFilter = "all"
+    private(set) var historyQuery = ""
+    private(set) var taskDates: CalendarRange?
+    private(set) var outcomeTargets: [OutcomeTarget]?
+    private(set) var notifiedRuns: [String]?
+    @ObservationIgnored private var pendingNotice: NoticeRoute?
+    private(set) var processPage: ProcessPage?
+    private(set) var loadingProcesses = false
+    private(set) var processError = false
+    private(set) var pagingProcesses = false
+    var holdingProcesses: Bool { pagingProcesses || inspectingProcess != nil }
+    private(set) var processOrigin: (section: SidebarSection, tab: TaskView, filter: ProcessFilter, run: String?)?
+    var userQuery = ""
+    var userSort: UserSortColumn = .cores
+    var userAscending = false
+    @ObservationIgnored private var processID: UUID?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    var inspectingProcess: String?
+    var processFilter = ProcessFilter() {
+        didSet {
+            guard oldValue != processFilter else { return }
+            inspectingProcess = nil
+            guard showingProcesses else { return }
+            if oldValue.query == processFilter.query { requestProcesses() }
+            else { scheduleSearch() }
+        }
+    }
+    var taskView: TaskView = .processes {
+        didSet {
+            guard oldValue != taskView else { return }
+            if oldValue == .processes { restoreProcessFilter() }
+            if taskView != .snakemake { workflowTarget = nil }
+            updatePage()
+        }
+    }
     private var taskPageIndex = 0
     @ObservationIgnored var dashboardVisible = true {
-        didSet { if dashboardVisible != oldValue { requestRange() } }
+        didSet { if dashboardVisible != oldValue { updatePage() } }
     }
     var sparklineHistory: [HistoryPoint] = []
     private(set) var workflowTarget: WorkflowInfo.ID?
     var selectedSection: SidebarSection = .overview {
         didSet {
             guard oldValue != selectedSection else { return }
-            if selectedSection != .workflows { workflowTarget = nil }
+            if selectedSection != .workflows {
+                workflowTarget = nil
+                if let tab = processOrigin?.tab {
+                    restoreProcessFilter()
+                    taskView = tab
+                }
+            }
             if !demoMode { UserDefaults.standard.set(selectedSection.rawValue, forKey: "lm.section") }
-            requestRange()
+            updatePage()
         }
     }
     var trendWindow: TrendWindow = .preset(.hours24) {
@@ -235,8 +286,9 @@ final class MonitorStore {
     var isRefreshing = false
     var isScanningDisk = false
     var connectionError: String?
+    private var databaseUnavailable = false
     var historyError: String?
-    var now = Date()
+    private(set) var staleByClock = false
     var testing = false
     var testState: MonitorState?
     var testError: String?
@@ -278,12 +330,12 @@ final class MonitorStore {
 
     var snapshot: Snapshot? { state?.snapshot }
     var isStale: Bool {
-        guard let state, let snapshot else { return false }
-        return connectionError != nil || state.error != nil || state.stale ||
-            now.timeIntervalSince1970 - (state.received ?? snapshot.timestamp) > Double(2 * (state.intervalS ?? 60) + 15)
+        guard let state, snapshot != nil else { return false }
+        return connectionError != nil || state.error != nil || state.stale || staleByClock
     }
-    enum LiveStatus { case online, stale, offline, connecting, unconfigured }
+    enum LiveStatus { case online, stale, offline, connecting, unconfigured, localError }
     var liveStatus: LiveStatus {
+        if databaseUnavailable || loadFailed { return .localError }
         if isConnecting && state == nil { return .connecting }
         if state?.error != nil || connectionError != nil { return .offline }
         if profile == nil { return .unconfigured }
@@ -293,15 +345,22 @@ final class MonitorStore {
     var workflowSummary: WorkflowSummary { WorkflowSummary(snapshot?.workflows ?? []) }
     var diskAlertActive: Bool { snapshot?.disk.alert == true }
 
+    func checkFreshness(at now: Date = Date()) {
+        let before = liveStatus
+        let expired = (state?.received ?? snapshot?.timestamp).map {
+            now.timeIntervalSince1970 - $0 > Double(2 * (state?.intervalS ?? 60) + 15)
+        } ?? false
+        if expired != staleByClock { staleByClock = expired }
+        if before != liveStatus { onStateUpdated?(state) }
+    }
+
     func start() {
         guard !loadFailed else { isConnecting = false; onStateUpdated?(nil); return }
         clockTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 guard let self else { return }
-                let before = self.liveStatus
-                self.now = Date()
-                if before != self.liveStatus { self.onStateUpdated?(self.state) }
+                self.checkFreshness()
             }
         }
         if !demoMode && !FileManager.default.fileExists(atPath: config.path) && FileManager.default.fileExists(atPath: source) {
@@ -314,6 +373,7 @@ final class MonitorStore {
 
     func stop() {
         clockTask?.cancel()
+        searchTask?.cancel()
         session = UUID()
         worker?.close()
         cancelTest()
@@ -323,7 +383,9 @@ final class MonitorStore {
     @discardableResult
     func save(_ next: Preferences) -> Bool {
         guard !loadFailed else { return false }
-        let restart = preferences.active != next.active || preferences.monitoring != next.monitoring
+        let sameWorker = preferences.active.flatMap { old in next.active.map { old.sameWorker(as: $0) } }
+            ?? (preferences.active == nil && next.active == nil)
+        let restart = !sameWorker || preferences.monitoring != next.monitoring
         if preferences.selected != next.selected && next.selected != nil && workflowSummary.total > 0 {
             let alert = NSAlert()
             alert.messageText = zh ? "仅监控当前选中的服务器" : "Only the selected server is monitored"
@@ -385,6 +447,18 @@ final class MonitorStore {
         worker?.close()
         worker = nil
         state = nil
+        staleByClock = false
+        releaseProcesses()
+        processOrigin = nil
+        processFilter = ProcessFilter()
+        userQuery = ""
+        userSort = .cores
+        userAscending = false
+        historyQuery = ""
+        taskDates = nil
+        outcomeTargets = nil
+        notifiedRuns = nil
+        pendingNotice = nil
         plots = [:]
         plot = nil
         requestID = nil
@@ -397,6 +471,7 @@ final class MonitorStore {
         isRefreshing = false
         isScanningDisk = false
         connectionError = nil
+        databaseUnavailable = false
         historyError = nil
         isConnecting = inspect || profile != nil
         onStateUpdated?(nil)
@@ -444,11 +519,12 @@ final class MonitorStore {
                     self.isRefreshing = false
                     self.isScanningDisk = false
                     self.loadingHistory = false
+                    self.loadingProcesses = false
                     self.worker = nil
                     self.onStateUpdated?(nil)
                 }
             }
-            if !inspect { requestRange() }
+            if !inspect { updatePage() }
         } catch {
             connectionError = error.localizedDescription
             isConnecting = false
@@ -459,28 +535,45 @@ final class MonitorStore {
 
     private func accept(_ msg: WorkerMessage) {
         if let failure = msg.fatal {
-            connectionError = failure
+            databaseUnavailable = msg.diagnostic == "database"
+            connectionError = databaseUnavailable ?
+                (zh ? "无法打开本地历史，采样已暂停。请检查可用空间并重试。" :
+                 "Could not open local history. Sampling paused. Check local disk space and retry.") : failure
             isConnecting = false
             onStateUpdated?(nil)
             worker?.close()
         }
         if let data = msg.state {
             state = data
-            now = Date()
+            checkFreshness()
             isConnecting = false
             if msg.sampled == true { isRefreshing = false }
+            if msg.sampled == true, let route = pendingNotice {
+                pendingNotice = nil
+                navigate(route)
+            }
             if msg.scanned == true { isScanningDisk = false }
             onStateUpdated?(data)
             if msg.sampled == true && data.ok && (displayWindow != nil || selectedSection == .workflows) {
                 requestRange()
+                if !holdingProcesses { requestProcesses() }
             }
         }
         if let points = msg.sparkline { sparklineHistory = points }
+        if let id = msg.requestID, id == processID {
+            loadingProcesses = false
+            processError = msg.processError == true
+            processPage = msg.processes
+            if let key = inspectingProcess, !(processPage?.rows.contains(where: { $0.id == key }) ?? false) {
+                inspectingProcess = nil
+            }
+        }
         if let id = msg.requestID, id == requestID {
             loadingHistory = false
             historyError = msg.historyError
             if let data = msg.history, let window = displayWindow {
-                plots[window] = CachedPlot(data: data, sampledAt: snapshot?.timestamp, pixels: pixels)
+                plots[window] = CachedPlot(data: data, sampledAt: requestedAt, pixels: pixels,
+                                           closedRange: requestedClosedRange, revision: requestedRevision)
                 plot = data
             }
             if let page = msg.workflows {
@@ -501,7 +594,133 @@ final class MonitorStore {
 
     func openWorkflow(_ id: WorkflowInfo.ID) {
         workflowTarget = id
+        taskView = .snakemake
         selectedSection = .workflows
+    }
+
+    func openProcesses(owner: ProcessOwner = .all, gpu: String? = nil, workflow: WorkflowInfo? = nil,
+                       sort: ProcessSort = .cores) {
+        if selectedSection != .workflows || (taskView == .snakemake && workflow != nil) {
+            processOrigin = (selectedSection, taskView, processFilter, workflow?.id)
+        }
+        let next = ProcessFilter(owner: owner, gpu: gpu, workflow: workflow?.id,
+                                 workflowName: workflow?.name, sort: sort)
+        let alreadyHere = showingProcesses && next == processFilter
+        processFilter = next
+        taskView = .processes
+        selectedSection = .workflows
+        if alreadyHere { followProcesses() }
+    }
+
+    func returnFromProcesses() {
+        guard let origin = processOrigin else { return }
+        if let run = origin.run { openWorkflow(run) }
+        else { selectedSection = origin.section }
+    }
+
+    private func restoreProcessFilter() {
+        guard let origin = processOrigin else { return }
+        processOrigin = nil
+        processFilter = origin.filter
+    }
+
+    private var showingProcesses: Bool {
+        dashboardVisible && selectedSection == .workflows && taskView == .processes
+    }
+
+    private func updatePage() {
+        searchTask?.cancel()
+        if showingProcesses { requestProcesses() }
+        else { releaseProcesses() }
+        requestRange()
+    }
+
+    private func releaseProcesses() {
+        searchTask?.cancel()
+        if processID != nil { try? worker?.send("release") }
+        processID = nil
+        processPage = nil
+        pagingProcesses = false
+        inspectingProcess = nil
+        processError = false
+        loadingProcesses = false
+    }
+
+    private func scheduleSearch() {
+        searchTask?.cancel()
+        searchTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            guard let self else { return }
+            if self.showingProcesses { self.requestProcesses() }
+            else if self.taskView == .history { self.requestRange() }
+        }
+    }
+
+    func followProcesses() {
+        inspectingProcess = nil
+        pagingProcesses = false
+        requestProcesses()
+    }
+
+    func requestProcesses(page: Int? = nil) {
+        guard showingProcesses, let worker, let snapshot else { return }
+        // Page zero can also be part of a pinned traversal after going back.
+        if page != nil { pagingProcesses = processPage?.token != nil }
+        let filter = processFilter
+        let req = ProcessRequest(page: page ?? 0, token: pagingProcesses ? processPage?.token : nil,
+                                 owner: filter.owner.name(snapshot.user), gpu: filter.gpu, workflow: filter.workflow,
+                                 sort: filter.sort.rawValue, query: filter.query, descending: filter.descending)
+        if req.page != processPage?.page { inspectingProcess = nil }
+        processID = req.id
+        processError = false
+        do {
+            try worker.send(req)
+            loadingProcesses = true
+        } catch {
+            loadingProcesses = false
+            processError = true
+        }
+    }
+
+    func searchHistory(_ text: String) {
+        guard historyQuery != text else { return }
+        historyQuery = text
+        taskPageIndex = 0
+        scheduleSearch()
+    }
+
+    func filterDates(_ range: CalendarRange?) {
+        taskDates = range
+        tasks(status: taskFilter)
+    }
+
+    func showResults(_ targets: [OutcomeTarget] = [], status: String = "all", runs: [String] = []) {
+        historyQuery = ""
+        taskDates = nil
+        outcomeTargets = targets.isEmpty ? nil : targets
+        notifiedRuns = runs.isEmpty ? nil : runs
+        taskFilter = status
+        taskPageIndex = 0
+        workflowPage = nil
+        let repeatRequest = selectedSection == .workflows && taskView == .history
+        taskView = .history
+        selectedSection = .workflows
+        if repeatRequest { requestRange() }
+    }
+
+    // Do not change monitoring scope in response to a notification.
+    func navigate(_ route: NoticeRoute) {
+        guard route.profile == profile?.id else { openSettings?(.servers); return }
+        switch route.event {
+        case "disk": selectedSection = .storage
+        case "ruleError":
+            if isConnecting { pendingNotice = route; return }
+            if let id = route.runs.first(where: { id in snapshot?.workflows?.contains { $0.id == id } == true }) {
+                openWorkflow(id)
+            } else { showResults(runs: route.runs) }
+        case "completed", "failed", "interrupted": showResults(route.outcomes, status: route.event)
+        default: selectedSection = .overview
+        }
     }
 
     func tasks(status: String, page: Int = 0) {
@@ -550,11 +769,23 @@ final class MonitorStore {
             let fixedPast: Bool
             if case .dates(_, let end) = window { fixedPast = end < Date() }
             else { fixedPast = false }
-            if cached == nil || cached?.pixels != pixels || (!fixedPast && cached?.sampledAt != snapshot?.timestamp) {
+            let needsFinalRead = fixedPast && cached?.closedRange != true
+            let withinRange: Bool
+            if case .dates(_, let end) = window {
+                withinRange = (snapshot?.timestamp ?? 0) < end.timeIntervalSince1970
+            } else { withinRange = true }
+            if cached == nil || cached?.pixels != pixels || needsFinalRead ||
+               cached?.revision != state?.revision || ((!fixedPast || withinRange) && cached?.sampledAt != snapshot?.timestamp) {
+                requestedClosedRange = fixedPast
+                requestedAt = snapshot?.timestamp
+                requestedRevision = state?.revision
                 request = window.request(pixels: pixels)
             }
-        } else if dashboardVisible && selectedSection == .workflows {
-            request = HistoryRequest(kind: "tasks", page: taskPageIndex, status: taskFilter)
+        } else if dashboardVisible && selectedSection == .workflows && taskView == .history {
+            request = HistoryRequest(kind: "tasks", page: taskPageIndex,
+                                     start: taskDates?.start.timeIntervalSince1970,
+                                     end: taskDates?.end.timeIntervalSince1970, status: taskFilter,
+                                     query: historyQuery, targets: outcomeTargets, runs: notifiedRuns)
         }
         guard let request else {
             if pending { try? worker.send(HistoryRequest(kind: "cancel")) }
@@ -567,6 +798,12 @@ final class MonitorStore {
         } catch {
             historyError = error.localizedDescription
         }
+    }
+
+    func resumeMonitoring() {
+        guard !demoMode, !isRefreshing, !isConnecting, state?.paused != true,
+              profile != nil, let worker else { return }
+        try? worker.send("resume")
     }
 
     func manualRefresh() async {

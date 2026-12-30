@@ -9,6 +9,9 @@ struct MonitorState: Decodable {
     let received: Double?
     let home: String?
     let errorKind: String?
+    let storageError: String?
+    let savedAt: Double?
+    let revision: Int?
     let paused: Bool?
     let retry: Int?
     let diskError: String?
@@ -22,7 +25,7 @@ struct MonitorState: Decodable {
     let diskScanning: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case ok, platform, stale, received, home, errorKind, paused, retry, error, demo, snapshot
+        case ok, platform, stale, received, home, errorKind, paused, retry, error, demo, snapshot, storageError, savedAt, revision
         case diskError = "disk_error"
         case sshHost = "ssh_host"
         case intervalS = "interval_s"
@@ -44,15 +47,14 @@ struct Snapshot: Decodable {
     let login, home, os, cpuName, tools, gpuStatus: String?
     let gpus: [GPUMetrics]?
     let workflows: [WorkflowInfo]?
-    let otherMyProcs: [ProcessRow]?
     let users: [UserUsage]?
+    let owners: [String]?
 
     enum CodingKeys: String, CodingKey {
         case login, home, os, cpuName, tools, gpuStatus
-        case timestamp, hostname, user, cpu, memory, disk, gpus, workflows, users
+        case timestamp, hostname, user, cpu, memory, disk, gpus, workflows, users, owners
         case uptimeS = "uptime_s"
         case loadAvg = "load_avg"
-        case otherMyProcs = "other_my_procs"
     }
 }
 
@@ -141,20 +143,89 @@ struct DiskMetrics: Decodable {
     }
 }
 
-struct GPUProcess: Decodable, Identifiable {
-    let pid: Int
-    let user: String?
-    let isMe: Bool?
-    let command: String?
-    let usedMib: Double?
-
-    var id: String { "\(pid)-\(command ?? "")" }
-
-    enum CodingKeys: String, CodingKey {
-        case pid, user, command
-        case isMe = "is_me"
-        case usedMib = "used_mib"
+enum TaskView: String, CaseIterable {
+    case processes, snakemake, history
+    func label(_ zh: Bool) -> String {
+        switch self {
+        case .processes: return zh ? "实时进程" : "Live processes"
+        case .snakemake: return "Snakemake"
+        case .history: return zh ? "工作流历史" : "Workflow history"
+        }
     }
+}
+
+enum ProcessOwner: Hashable {
+    case mine, all, user(String)
+    func name(_ me: String) -> String? {
+        switch self {
+        case .mine: return me
+        case .user(let value): return value
+        case .all: return nil
+        }
+    }
+}
+
+enum ProcessSort: String, CaseIterable {
+    case cores, rss = "rss_gb", vram, pid, elapsed = "etimes", user, name = "short_cmd"
+    func label(_ zh: Bool) -> String {
+        switch self {
+        case .cores: return zh ? "CPU 核" : "CPU (cores)"
+        case .rss: return "RSS"
+        case .vram: return zh ? "显存" : "VRAM"
+        case .pid: return "PID"
+        case .elapsed: return zh ? "已运行" : "Elapsed"
+        case .user: return zh ? "用户" : "User"
+        case .name: return zh ? "进程" : "Process"
+        }
+    }
+}
+
+struct ProcessFilter: Equatable {
+    var owner: ProcessOwner = .mine
+    var gpu: String?
+    var workflow: String?
+    var workflowName: String?
+    var sort: ProcessSort = .cores
+    var descending = true
+    var query = ""
+}
+
+struct ProcessRequest: Encodable {
+    let kind = "processes"
+    let id = UUID()
+    let page: Int
+    let token, owner, gpu, workflow: String?
+    let sort, query: String
+    let descending: Bool
+}
+
+struct LiveProcess: Decodable, Identifiable {
+    struct Device: Decodable {
+        let index: Int
+        let mib: Double?
+    }
+    let pid: Int
+    let user, stat, workflow: String?
+    let stamp: String
+    let args: String
+    let shortCmd: String
+    let cores, rssGb: Double?
+    let etimes: Int?
+    let devices: [String: Device]
+    var id: String { "\(pid):\(stamp)" }
+    var cards: [Device] { devices.values.sorted { $0.index < $1.index } }
+    enum CodingKeys: String, CodingKey {
+        case pid, user, stat, workflow, stamp, args, cores, etimes, devices
+        case rssGb = "rss_gb", shortCmd = "short_cmd"
+    }
+}
+
+struct ProcessPage: Decodable {
+    let page, limit, total: Int
+    let token: String?
+    let timestamp: Double?
+    let rows: [LiveProcess]
+    var pageCount: Int { max(1, (total + limit - 1) / limit) }
 }
 
 struct GPUMetrics: Decodable, Identifiable {
@@ -167,7 +238,7 @@ struct GPUMetrics: Decodable, Identifiable {
     let tempC: Double?
     let watts: Double?
     let limitW: Double?
-    let processes: [GPUProcess]?
+    let processCount: Int?
 
     var id: Int { index }
 
@@ -181,7 +252,7 @@ struct GPUMetrics: Decodable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case index, name, processes, watts, uuid
+        case index, name, processCount, watts, uuid
         case utilPct = "util_pct"
         case usedMib = "used_mib"
         case totalMib = "total_mib"
@@ -246,8 +317,12 @@ struct WorkflowInfo: Decodable, Identifiable {
     let progressAt: Double?
     let errorSummary: String?
     let children: [ProcessRow]?
+    let gpuSlots: [Int]?
+    let previousProgress: Bool?
+    let runID: String?
 
-    var id: String { "\(pid)-\(start ?? "0")" }
+    var id: String { runID ?? "\(pid)-\(start ?? "0")" }
+    var childCount: Int { max(children?.count ?? 0, (procCount ?? 1) - 1) }
 
     var hasProgress: Bool {
         if let finishedSteps, let totalSteps, totalSteps > 0 {
@@ -283,7 +358,7 @@ struct WorkflowInfo: Decodable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case pid, start, name, cwd, status, cores, rules, children
+        case pid, start, name, cwd, status, cores, rules, children, gpuSlots, previousProgress, runID
         case rssGb = "rss_gb"
         case elapsedS = "elapsed_s"
         case procCount = "proc_count"
@@ -374,16 +449,28 @@ struct RecentWorkflow: Decodable, Identifiable {
     let status: String
     let started: Double?
     let ended: Double?
+    let lastSeen: Double?
     let finishedSteps: Int?
     let totalSteps: Int?
     let peakCores: Double?
     let peakRssGb: Double?
     let errorSummary: String?
 
-    var id: String { "\(name)-\(ended ?? 0)-\(pid ?? 0)" }
+    var id: String { "\(started ?? 0)-\(ended ?? 0)-\(pid ?? 0)" }
+
+    func endLabel(_ zh: Bool) -> String {
+        guard let ended else { return "—" }
+        if let lastSeen, lastSeen <= ended {
+            let sameDay = Calendar.current.isDate(Date(timeIntervalSince1970: lastSeen),
+                                                   inSameDayAs: Date(timeIntervalSince1970: ended))
+            return Fmt.fullStamp(lastSeen) + " – " + (sameDay ? Fmt.clock(ended) : Fmt.fullStamp(ended))
+        }
+        return (zh ? "发现于 " : "Observed ") + Fmt.fullStamp(ended)
+    }
 
     enum CodingKeys: String, CodingKey {
         case pid, name, status, started, ended
+        case lastSeen = "last_seen"
         case finishedSteps = "finished_steps"
         case totalSteps = "total_steps"
         case peakCores = "peak_cores"
@@ -399,17 +486,17 @@ struct UserUsage: Decodable, Identifiable {
     let rssGb: Double
     let activeProcs: Int
     let totalProcs: Int?
-    let topCmd: String
+    let gpuSlots: [Int]?
+    let gpuMiB: Double?
 
     var id: String { user }
 
     enum CodingKeys: String, CodingKey {
-        case user, cores
+        case user, cores, gpuSlots, gpuMiB
         case isMe = "is_me"
         case rssGb = "rss_gb"
         case activeProcs = "active_procs"
         case totalProcs = "total_procs"
-        case topCmd = "top_cmd"
     }
 }
 
@@ -421,13 +508,15 @@ struct DiskScanEntry: Decodable, Identifiable {
 }
 
 struct DiskScan: Decodable {
+    let partial: Bool?
+    let lastComplete: Double?
     let ok: Bool?
     let scannedAt: Double
     let path: String?
     let entries: [DiskScanEntry]
 
     enum CodingKeys: String, CodingKey {
-        case ok, path, entries
+        case ok, path, entries, partial, lastComplete
         case scannedAt = "scanned_at"
     }
 }
@@ -444,7 +533,7 @@ struct HistoryPoint: Decodable, Identifiable {
     let diskFreeGb: Double?
     let load1m: Double?
     struct GPU: Decodable {
-        let pct, gib: Double?
+        let pct, gib, temp, watts: Double?
     }
     let devices: [String: GPU]?
     let interval: Int?
@@ -516,9 +605,12 @@ struct HistoryResponse: Decodable, Identifiable {
         column("mem_mine_gb", { $0.memMineGb })
         column("mem_used_gb", { $0.memUsedGb })
         column("disk_free_gb", { $0.diskFreeGb })
+        column("load_1m", { $0.load1m })
         for uid in cards.keys {
             column(uid + "_pct", { $0.devices?[uid]?.pct })
             column(uid + "_gib", { $0.devices?[uid]?.gib })
+            column(uid + "_temp", { $0.devices?[uid]?.temp })
+            column(uid + "_watts", { $0.devices?[uid]?.watts })
         }
         series = columns
     }
@@ -581,6 +673,7 @@ struct ArchivePolicy: Codable, Equatable {
 struct ArchiveInfo: Decodable {
     let first, last: Double?
     let samples, bins, tasks, size: Int
+    let fileBytes, reusable, conflicts, overlaps: Int?
 }
 
 struct ArchiveOperation: Encodable {
@@ -596,6 +689,14 @@ struct HistoryRequest: Encodable {
     var hours, pixels, page: Int?
     var start, end: Double?
     var status: String?
+    var query: String?
+    var targets: [OutcomeTarget]?
+    var runs: [String]?
+}
+
+struct OutcomeTarget: Codable, Equatable {
+    let pid: Int
+    let time: Double
 }
 
 // MARK: - App Navigation & Preferences
@@ -622,7 +723,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     func title(zh: Bool) -> String {
         switch self {
         case .overview: return zh ? "资源概览" : "Overview"
-        case .workflows: return zh ? "进程与任务" : "Processes"
+        case .workflows: return zh ? "任务" : "Tasks"
         case .trends: return zh ? "历史趋势" : "Trends"
         case .users: return zh ? "多用户" : "Users"
         case .storage: return zh ? "存储分析" : "Storage"
@@ -666,7 +767,7 @@ enum TrendWindow: Hashable {
     }
 }
 
-struct CalendarRange {
+struct CalendarRange: Equatable {
     var first: Date
     var last: Date
     var start: Date { Calendar.current.startOfDay(for: first) }
@@ -679,6 +780,7 @@ enum UserSortColumn: String, CaseIterable {
     case rss
     case active
     case user
+    case gpu
 }
 
 // MARK: - Formatting Helpers
@@ -854,6 +956,11 @@ struct ServerProfile: Codable, Identifiable, Equatable {
 
     var title: String { name.isEmpty ? host : name }
     var scope: [String] { [host.lowercased(), port, login, user, mount, home] }
+    func sameWorker(as other: ServerProfile) -> Bool {
+        var copy = self
+        copy.name = other.name
+        return copy == other
+    }
     var valid: Bool {
         let parts = home.split(separator: "/")
         return host.wholeMatch(of: #/[A-Za-z0-9_:][A-Za-z0-9_.:\-]*/#) != nil &&
@@ -917,6 +1024,7 @@ struct Preferences: Codable, Equatable {
     var appearance = "system"
     var landing = "last"
     var menu = true
+    var compactMenu: Bool?
     var monitoring = Monitoring()
     var notify = true
     var events: Set<String> = ["completed", "failed", "online", "offline", "disk"]
@@ -978,17 +1086,20 @@ struct CompletionBatch {
     let deadline: Date
     private(set) var count = 1
     private var detail: String
+    private(set) var outcomes: [OutcomeTarget] = []
 
-    init(profile: ServerProfile, detail: String, now: Date) {
+    init(profile: ServerProfile, detail: String, now: Date, outcome: OutcomeTarget? = nil) {
         profileID = profile.id
         title = profile.title
         deadline = Date(timeIntervalSince1970: (floor(now.timeIntervalSince1970 / 60) + 1) * 60)
         self.detail = detail
+        if let outcome { outcomes = [outcome] }
     }
 
-    mutating func append(profile: UUID, now: Date) -> Bool {
+    mutating func append(profile: UUID, now: Date, outcome: OutcomeTarget? = nil) -> Bool {
         guard profileID == profile, now < deadline, deadline.timeIntervalSince(now) <= 60 else { return false }
         count += 1
+        if let outcome { outcomes.append(outcome) }
         detail = ""
         return true
     }
@@ -1000,12 +1111,23 @@ struct CompletionBatch {
     }
 }
 
+struct NoticeRoute: Codable {
+    let profile: UUID
+    let event: String
+    var runs: [String] = []
+    var outcomes: [OutcomeTarget] = []
+}
+
 struct WorkerMessage: Decodable {
     let state: MonitorState?
     let history: HistoryResponse?
     let sparkline: [HistoryPoint]?
     let requestID: UUID?
     let workflows: WorkflowPage?
+    let processes: ProcessPage?
+    let processError: Bool?
+    let runs: [String]?
+    let outcome: OutcomeTarget?
     let archive: ArchiveInfo?
     let exported: Int?
     let legacy: ServerProfile?

@@ -40,6 +40,8 @@ if [ -z "$HOME_DIR" ]; then
 fi
 if [ -z "$MOUNT_POINT" ]; then MOUNT_POINT="${HOME_DIR:-/}"; fi
 echo "===META==="
+echo "probe=$$"
+echo "boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 echo "home=$HOME_DIR"
 echo "path=$MOUNT_POINT"
 echo "os=$(uname -sr)"
@@ -114,7 +116,13 @@ fi
 
 echo "===SNAKEMAKE==="
 ME="${TARGET_USER:-$(whoami)}"
-for pid in $(ps -ww -u "$ME" -o pid=,args= | awk '$2 ~ /(^|\/)snakemake$/ || ($2 ~ /(^|\/)python[.0-9]*$/ && ($3 ~ /(^|\/)snakemake$/ || ($3 == "-m" && $4 == "snakemake"))) {print $1}'); do
+for pid in $(ps -ww -u "$ME" -o pid=,args= | awk '
+  $2 ~ /(^|\/)snakemake$/ {print $1; next}
+  $2 ~ /(^|\/)python[.0-9]*$/ {
+    i=3
+    while (i<=NF && $i ~ /^-[bBdEhiIOPqsSuvVx]+$/) i++
+    if ($i ~ /(^|\/)snakemake$/ || ($i == "-m" && $(i+1) == "snakemake")) print $1
+  }'); do
   cwd=$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)
   log_file=""
   for fd in /proc/"$pid"/fd/*; do
@@ -138,9 +146,14 @@ for pid in $(ps -ww -u "$ME" -o pid=,args= | awk '$2 ~ /(^|\/)snakemake$/ || ($2
     # Keep recent job transitions even when a single traceback or list of
     # inputs fills hundreds of lines. Bound both the read and the SSH payload.
     tail -c 524288 -- "$log_file" 2>/dev/null | awk '
-      /^[[:space:]]*((local)?rule |jobid:|Finished job|Error in rule |Trying to restart job|Restarting job|[0-9]+ of [0-9]+ steps|Nothing to be done|Exiting because a job execution failed|At least one job did not complete successfully|WorkflowError|MissingInputException|CalledProcessError)/ {
-        print substr($0,1,240)
-      }' | tail -n 1600
+      {bytes+=length($0)+1}
+      /^[[:space:]]*((local)?(rule|checkpoint) |jobid:|Finished job|Error in (rule|checkpoint) |Trying to restart job|Restarting job|[0-9]+ of [0-9]+ steps|Nothing to be done|Exiting because a job execution failed|At least one job did not complete successfully|WorkflowError|MissingInputException|CalledProcessError|Terminating processes on user request|Cancelled by user)/ {
+        rows[n%1600]=substr($0,1,240); n++
+      }
+      END {
+        if (bytes>0 && bytes<524288 && n<=1600) print "---SM_LOG_FULL---"
+        for (i=(n>1600 ? n-1600 : 0);i<n;i++) print rows[i%1600]
+      }'
     echo "---SM_LOG_END---"
   fi
 done
@@ -150,11 +163,12 @@ echo "===FINAL==="
 REMOTE_DISK_SCAN_TEMPLATE = r"""
 set -o pipefail
 HOME_DIR=__HOME_DIR__
-if command -v ionice >/dev/null 2>&1; then
-  nice -n 19 ionice -c 3 du -B1 --max-depth=1 -- "$HOME_DIR" 2>/dev/null | sort -rn | sed -n '1,15p'
-else
-  nice -n 19 du -B1 --max-depth=1 -- "$HOME_DIR" 2>/dev/null | sort -rn | sed -n '1,15p'
-fi
+runner=(nice -n 19)
+if command -v ionice >/dev/null 2>&1; then runner+=(ionice -c 3); fi
+"${runner[@]}" du -B1 -0 --max-depth=1 -- "$HOME_DIR" 2>/dev/null | sort -zrn | sed -zn '1,15p'
+codes=("${PIPESTATUS[@]}")
+if (( codes[1] || codes[2] || codes[0]>1 )); then exit 1; fi
+printf '===SCAN_END===%d\n' "${codes[0]}"
 """
 
 
@@ -195,6 +209,7 @@ def parse_snakemake_log(log_text: str) -> dict[str, Any]:
     failing = False
     in_job_stats = False
     in_tail = "---SM_LOG_MID---" not in log_text
+    complete = "---SM_LOG_FULL---" in log_text
 
     def close_block():
         # A truncated error block cannot identify which of several same-name
@@ -224,17 +239,17 @@ def parse_snakemake_log(log_text: str) -> dict[str, Any]:
                 continue
             if not line:
                 in_job_stats = False
-        rule = re.match(r"(localrule|rule|Error in rule)\s+([A-Za-z0-9_.-]+)\s*:", line, re.I)
-        if rule and rule[1].lower() != "error in rule":
+        if not in_tail:
+            continue
+        rule = re.match(r"((?:local|Error in )?(?:rule|checkpoint))\s+([A-Za-z0-9_.-]+)\s*:", line, re.I)
+        if rule and not rule[1].lower().startswith("error"):
             latest_rule = rule[2]
         step = re.match(r"(\d+)\s+of\s+(\d+)\s+steps\s*\((\d+(?:\.\d+)?)%\)\s+done", line)
         if step:
             finished, total, percent = int(step[1]), int(step[2]), float(step[3])
-        if not in_tail:
-            continue
         if rule:
             close_block()
-            failing = rule[1].lower() == "error in rule"
+            failing = rule[1].lower().startswith("error")
             pending = rule[2]
             if failing:
                 # Snakemake commonly prints CalledProcessError just before the
@@ -257,9 +272,12 @@ def parse_snakemake_log(log_text: str) -> dict[str, Any]:
             close_block()
             # A retry request alone does not prove that the new attempt started.
             active.pop(int(retry[1]), None)
+        elif line.startswith(("Terminating processes on user request", "Cancelled by user")):
+            terminal = "interrupted"
         elif line.startswith(("Exiting because a job execution failed", "WorkflowError",
                               "MissingInputException", "At least one job did not complete successfully")):
-            terminal = "failed"
+            if terminal != "interrupted":
+                terminal = "failed"
             generic_error = generic_error or line[:180]
         elif line.startswith("Nothing to be done") or (step and finished == total and total):
             terminal = "completed"
@@ -267,8 +285,11 @@ def parse_snakemake_log(log_text: str) -> dict[str, Any]:
             process_error = line[:180]
     close_block()
 
-    if total is None and stats_total:
-        finished, total, percent = 0, stats_total, 0.0
+    inferred = total is None and bool(stats_total)
+    if inferred:
+        total = stats_total
+        if complete:
+            finished, percent = 0, 0.0
     if terminal:
         active.clear()
     if terminal == "completed":
@@ -290,6 +311,7 @@ def parse_snakemake_log(log_text: str) -> dict[str, Any]:
     if failed_jobs:
         summary = ("Error in rule " + ", ".join(sorted(failed_jobs)) + ":")[:180]
     return {
+        "inferred_zero": inferred and complete,
         "finished_steps": finished,
         "total_steps": total,
         "progress_pct": percent,
@@ -305,7 +327,7 @@ def parse_snakemake_log(log_text: str) -> dict[str, Any]:
 
 def _derive_workflow_name(cwd: str, args: str) -> str:
     """Choose a concise workflow identifier from --directory/-d or cwd."""
-    m = re.search(r"(?:--directory|-d)\s+([^\s]+)", args)
+    m = re.search(r"(?:^|\s)(?:--directory|-d)(?:=|\s+)(\S+)", args)
     path_str = m.group(1).rstrip("/") if m else cwd.rstrip("/")
     if not path_str:
         return "snakemake"
@@ -344,7 +366,8 @@ def parse_gpus(sections, procs, me):
             proc = procs.get(pid, {})
             cards[row[0]]["processes"].append(dict(
                 pid=pid, user=proc.get("user"), is_me=proc.get("user") == me,
-                command=proc.get("short_cmd"), used_mib=number(row[2])))
+                command=proc.get("short_cmd") if proc.get("user") == me else proc.get("executable"),
+                used_mib=number(row[2])))
     except (csv.Error, ValueError):
         return []
     return sorted(cards.values(), key=lambda card: card["index"])
@@ -367,6 +390,7 @@ def parse_probe_output(
     prev_ticks: dict[int, tuple[int, float, str]],
     prev_total_cpu: tuple[int, int, int] | None,
     interval_s: int = 60, threshold: float = DISK_ALERT_FREE_GB,
+    *, inventory=None,
 ) -> tuple[dict[str, Any], dict[int, tuple[int, float, str]], tuple[int, int, int] | None]:
     """Parse structured remote probe output into a normalized dashboard snapshot."""
     sections: dict[str, list[str]] = {}
@@ -478,6 +502,7 @@ def parse_probe_output(
                 curr_ticks[pid] = (ticks, now_s, parts[2] if len(parts) == 3 else "")
 
     procs: dict[int, dict[str, Any]] = {}
+    probe = _safe_int(meta.get("probe", "0"))
     for line in sections.get("PS", []):
         m = re.match(
             r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+([\d.]+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(.*)$",
@@ -494,6 +519,8 @@ def parse_probe_output(
                              clk_tck, uptime_s, now_s)
         stat = m.group(7)
         args = m.group(8).strip()
+        if probe and (pid == probe or ppid == probe):
+            continue
 
         cores = pcpu / 100.0
         if pid in curr_ticks and pid in prev_ticks:
@@ -513,8 +540,10 @@ def parse_probe_output(
             "rss_gb": rss_kb / (1024 * 1024),
             "etimes": etimes,
             "stat": stat,
-            "args": args,
-            "short_cmd": _short_cmd(args),
+            "start": curr_ticks.get(pid, (0, 0, ""))[2],
+            "executable": os.path.basename(args.split(maxsplit=1)[0]) if args else "—",
+            "args": args if user == me else "",
+            "short_cmd": _short_cmd(args) if user == me else _short_cmd(args.split(maxsplit=1)[0] if args else ""),
         }
 
     if not procs:
@@ -551,7 +580,7 @@ def parse_probe_output(
 
     # Preserve a live process even if its log or cwd cannot be read.
     for pid, proc in procs.items():
-        if proc["user"] == me and re.match(r"^(?:\S*/)?(?:snakemake|python[.0-9]*\s+(?:-m\s+|\S*/)?snakemake)(?:\s|$)", proc["args"]):
+        if proc["user"] == me and re.match(r"^(?:\S*/)?(?:snakemake|python[.0-9]*\s+(?:-[bBdEhiIOPqsSuvVx]+\s+)*(?:-m\s+|\S*/)?snakemake)(?:\s|$)", proc["args"]):
             sm_meta.setdefault(pid, {})
     sm_pids = {pid for pid in sm_meta if pid in procs and procs[pid]["user"] == me}
     sm_roots: set[int] = set()
@@ -569,7 +598,12 @@ def parse_probe_output(
             sm_roots.add(pid)
 
     sm_children: dict[int, list[dict[str, Any]]] = {r: [] for r in sm_roots}
-    other_my_procs: list[dict[str, Any]] = []
+    cards = parse_gpus(sections, procs, me)
+    gpu_by_pid = {}
+    for card in cards:
+        for item in card["processes"] or ():
+            gpu_by_pid.setdefault(item["pid"], {})[card["uuid"]] = dict(
+                index=card["index"], mib=item["used_mib"])
 
     for pid, p in procs.items():
         if p["user"] != me:
@@ -586,14 +620,7 @@ def parse_probe_output(
 
         if owner_root is not None:
             sm_children[owner_root].append(p)
-        else:
-            cmd_low = p["args"].lower()
-            is_noise = any(
-                k in cmd_low
-                for k in ("sshd:", "ps -eo", "bash -s", "/proc/{name}/stat", "du -b1")
-            )
-            if not is_noise and (p["cores"] >= 0.05 or p["rss_gb"] >= 0.1):
-                other_my_procs.append(p)
+            p["root"] = owner_root
 
     workflows: list[dict[str, Any]] = []
     for root_pid in sorted(sm_roots):
@@ -615,27 +642,16 @@ def parse_probe_output(
         else:
             status = "running"
 
-        child_rows = sorted(
-            [
-                {
-                    "pid": m["pid"],
-                    "cores": round(m["cores"], 2),
-                    "rss_gb": m["rss_gb"],
-                    "etimes": m["etimes"],
-                    "short_cmd": m["short_cmd"],
-                    "args": m["args"],
-                }
-                for m in members
-                if m["pid"] != root_pid and (m["cores"] >= 0.02 or m["rss_gb"] >= 0.05)
-            ],
-            key=lambda x: (x["cores"], x["rss_gb"]),
-            reverse=True,
-        )[:15]
+        child_rows = sorted((p for p in members if p["pid"] != root_pid),
+                            key=lambda x: (x["cores"], x["rss_gb"]), reverse=True)[:5]
+        devices = sorted({d["index"] for p in members for d in gpu_by_pid.get(p["pid"], {}).values()})
 
         workflows.append(
             {
                 "pid": root_pid,
                 "start": curr_ticks.get(root_pid, (0, 0, ""))[2],
+                "boot": meta.get("boot", ""),
+                "gpuSlots": devices,
                 "rules": meta_info.get("rules", []),
                 "running_jobs": meta_info.get("running_jobs", {}),
                 "failed_jobs": meta_info.get("failed_jobs", {}),
@@ -648,6 +664,7 @@ def parse_probe_output(
                 "rss_gb": wf_rss_gb,
                 "elapsed_s": elapsed_s,
                 "proc_count": len(members),
+                "inferred_zero": meta_info.get("inferred_zero", False),
                 "finished_steps": meta_info.get("finished_steps"),
                 "total_steps": meta_info.get("total_steps"),
                 "progress_pct": meta_info.get("progress_pct"),
@@ -659,22 +676,6 @@ def parse_probe_output(
         )
 
     workflows.sort(key=lambda w: (w["cores"], w["rss_gb"]), reverse=True)
-    other_my_procs_out = sorted(
-        [
-            {
-                "pid": p["pid"],
-                "cores": round(p["cores"], 2),
-                "rss_gb": p["rss_gb"],
-                "etimes": p["etimes"],
-                "short_cmd": p["short_cmd"],
-                "args": p["args"],
-            }
-            for p in other_my_procs
-        ],
-        key=lambda x: (x["cores"], x["rss_gb"]),
-        reverse=True,
-    )[:20]
-
     user_map: dict[str, dict[str, Any]] = {}
     for p in procs.values():
         u = p["user"]
@@ -687,23 +688,23 @@ def parse_probe_output(
                 "rss_gb": 0.0,
                 "active_procs": 0,
                 "total_procs": 0,
-                "top_cmd": "",
-                "_top_score": -1.0,
+                "gpuSlots": set(),
+                "gpuMiB": 0,
             },
         )
         entry["cores"] += p["cores"]
         entry["rss_gb"] += p["rss_gb"]
         entry["total_procs"] += 1
-        if p["cores"] >= 0.05 or p["rss_gb"] >= 0.1:
+        for device in gpu_by_pid.get(p["pid"], {}).values():
+            entry["gpuSlots"].add(device["index"])
+            v = device["mib"]
+            entry["gpuMiB"] = None if v is None or entry["gpuMiB"] is None else entry["gpuMiB"] + v
+        if p["cores"] >= 0.05 or p["rss_gb"] >= 0.1 or p["pid"] in gpu_by_pid:
             entry["active_procs"] += 1
-        score = p["cores"] * 10.0 + p["rss_gb"]
-        if score > entry["_top_score"] and p["short_cmd"]:
-            entry["_top_score"] = score
-            entry["top_cmd"] = p["short_cmd"]
 
     users_list: list[dict[str, Any]] = []
     for entry in user_map.values():
-        if entry["is_me"] or entry["cores"] >= 0.05 or entry["rss_gb"] >= 0.2:
+        if entry["is_me"] or entry["cores"] >= 0.05 or entry["rss_gb"] >= 0.2 or entry["gpuSlots"]:
             users_list.append(
                 {
                     "user": entry["user"],
@@ -712,7 +713,8 @@ def parse_probe_output(
                     "rss_gb": round(entry["rss_gb"], 2),
                     "active_procs": entry["active_procs"],
                     "total_procs": entry["total_procs"],
-                    "top_cmd": entry["top_cmd"] or "—",
+                    "gpuSlots": sorted(entry["gpuSlots"]),
+                    "gpuMiB": entry["gpuMiB"] if entry["gpuSlots"] else None,
                 }
             )
     users_list.sort(key=lambda u: (u["cores"], u["rss_gb"]), reverse=True)
@@ -723,7 +725,16 @@ def parse_probe_output(
     attributed = my_cores * min(1, busy / max(my_cores + proc_others, 0.001))
     my_mem_gb = sum(p["rss_gb"] for p in procs.values() if p["user"] == me)
     swap = mem_kib.get("SwapTotal", 0)
-    cards = parse_gpus(sections, procs, me)
+    if inventory is not None:
+        # Keep the full list in worker memory, separate from the dashboard pipe
+        # and the persisted workflow cache. Never guess an owner for a GPU-only PID.
+        for pid in gpu_by_pid.keys() - procs.keys():
+            procs[pid] = dict(pid=pid, user=None, cores=None, rss_gb=None, short_cmd="—", args="")
+        for pid, p in procs.items():
+            start = p.get("start")
+            p["stamp"] = meta.get("boot", "") + ":" + start if start else str(now_s)
+            p["devices"] = gpu_by_pid.get(pid, {})
+            inventory.append(p)
     gpu_status = next(iter(sections.get("GPU_STATUS", [])), "ok" if cards else "absent")
     snapshot = {
         "login": meta.get("whoami", ""),
@@ -757,7 +768,6 @@ def parse_probe_output(
         "disk": disk,
         "gpus": cards,
         "workflows": workflows,
-        "other_my_procs": other_my_procs_out,
         "users": users_list,
     }
     return snapshot, curr_ticks, new_total_cpu
@@ -817,6 +827,16 @@ def failure(stderr, profile):
     return "network"
 
 
+def close_master(socket, host):
+    if socket and socket.exists():
+        try:
+            subprocess.run(["/usr/bin/ssh", "-F", "/dev/null", "-S", str(socket),
+                            "-O", "exit", "--", host],
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=0.75)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
 class LabMonitorService:
     """A single connection profile and its independent sampling state."""
 
@@ -859,6 +879,11 @@ class LabMonitorService:
         self._prev_ticks: dict[int, tuple[int, float, str]] = {}
         self._prev_total_cpu: tuple[int, int, int] | None = None
         self._latest_snapshot: dict[str, Any] | None = None
+        self._inventory = None
+        self._page_snapshot = None
+        self._pending_results = []
+        self._storage_error = None
+        self._saved_at = None
         self._last_error: str | None = None
         self._last_probe_ms: int = 0
         self._last_disk_scan: dict[str, Any] | None = self.store.load()
@@ -872,14 +897,78 @@ class LabMonitorService:
         runs = self.store.load(self._runs_key) or {}
         self._active = runs.get("active", {})
         self._failures = 0
+        self._renew_master = False
         self._low = self.store.load("low") or False
         self.threshold = self.profile.get("threshold", 0)
         self.identity = self.store.load("identity") or {}
         if self.demo:
             self._seed_demo_history()
 
+    def _publish(self, snap, rows, probe_ms):
+        runs = {w["pid"]: w["runID"] for w in snap["workflows"] if "runID" in w}
+        for row in rows:
+            row["workflow"] = runs.get(row.get("root"))
+        # The dashboard only needs counts. Names, commands and GPU ownership
+        # are available through the bounded, on-demand process query.
+        for card in snap["gpus"]:
+            apps = card.pop("processes", None)
+            card["processCount"] = len({p["pid"] for p in apps}) if apps is not None else None
+        snap["owners"] = sorted({p["user"] for p in rows if p.get("user")})
+        with self._lock:
+            self._inventory = (uuid.uuid4().hex, snap["timestamp"], rows)
+            self._latest_snapshot = snap
+            self._received = time.time()
+            self._last_probe_ms = probe_ms
+            self._last_error = None
+
+    def processes(self, request):
+        """Filter the whole visible sample first. Navigation pins a single snapshot."""
+        token = request.get("token")
+        if token and (not self._page_snapshot or token != self._page_snapshot[0]):
+            raise ValueError("Process snapshot expired")
+        if not token:
+            with self._lock:
+                self._page_snapshot = self._inventory
+        if not self._page_snapshot:
+            return dict(page=0, limit=100, total=0, rows=[])
+        token, at, rows = self._page_snapshot
+        owner, gpu = request.get("owner"), request.get("gpu")
+        workflow = request.get("workflow")
+        query = request.get("query", "").strip().casefold()
+        sort = request.get("sort", "cores")
+        if sort not in ("cores", "rss_gb", "vram", "pid", "etimes", "user", "short_cmd"):
+            raise ValueError("Invalid sort column")
+        def matches(p):
+            return ((owner is None or p["user"] == owner)
+                    and (not workflow or p.get("workflow") == workflow)
+                    and (not gpu or (p["devices"] if gpu == "*" else gpu in p["devices"]))
+                    and (not query or query in f"{p['pid']} {p['user'] or ''} {p['short_cmd']}".casefold()))
+        def key(p):
+            if sort == "vram":
+                values = [d["mib"] for uid,d in p["devices"].items() if gpu in (None, "*", uid)]
+                return sum(values) if values and None not in values else None
+            value = p.get(sort)
+            return value.casefold() if isinstance(value, str) else value
+        known, missing = [], []
+        for p in rows:
+            if matches(p):
+                value = key(p)
+                if value is None:
+                    missing.append(p)
+                else:
+                    known.append((value, p))
+        known.sort(key=lambda item: item[1]["pid"])
+        known.sort(key=lambda item: item[0], reverse=request.get("descending", True))
+        items = [p for _,p in known] + sorted(missing, key=lambda p: p["pid"])
+        limit = 100
+        page = max(0, min(request.get("page", 0), (len(items)-1)//limit))
+        return dict(page=page, limit=limit, total=len(items), token=token, timestamp=at,
+                    rows=items[page*limit:(page+1)*limit])
+
     def _ssh_base_cmd(self) -> list[str]:
-        return ssh_command(self.profile, self.socket)
+        # A fresh connection after repeated transport failures leaves a running
+        # scan's private master intact. Never touch a user's external master.
+        return ssh_command(self.profile, None if self._renew_master else self.socket)
 
     def _exchange(self, child, script, timeout, scan):
         # Keep previous log paths out of the initial request. Bash can continue
@@ -967,12 +1056,17 @@ class LabMonitorService:
                 {
                     "timestamp": ts,
                     "gpus": [{"index": j, "uuid": "GPU-" + chr(97+j), "util_pct": round(45+40*math.sin(i/6+j*2)),
-                              "used_mib": 1024*(10+6*j+4*math.cos(i/8+j))} for j in (0,1)],
+                              "used_mib": 1024*(10+6*j+4*math.cos(i/8+j)),
+                              "temp_c": 55+12*math.sin(i/6+j*2), "watts": 160+60*math.sin(i/6+j*2)} for j in (0,1)],
                     "cpu": {"total_cores": 96, "mine_cores": round(mine, 2), "others_cores": round(others, 2)},
                     "memory": {"total_gb": 512.0, "mine_gb": round(mem_mine, 1), "used_gb": round(mem_mine + mem_others, 1)},
                     "disk": {"free_gb": round(378.0 - (144 - i) * 0.06, 1)},
                     "load_avg": [round(mine + others + 1.4, 2)],
-                }
+                }, finished=[dict(ended=ts, last_seen=ts-60, pid=18000+i, started=ts-3600,
+                                  name=f"work/batch-{i:02}", status="failed" if i==4 else "completed",
+                                  finished_steps=12 if i==4 else 40, total_steps=40,
+                                  peak_cores=18, peak_rss_gb=36, error_summary="Error in rule count:" if i==4 else None)]
+                if i in (2,4,12) else []
             )
 
     def _make_demo_snapshot(self) -> dict[str, Any]:
@@ -1003,9 +1097,10 @@ class LabMonitorService:
             "hostname": "demo-node",
             "gpus": parse_gpus({
                 "GPU": ["0, GPU-a, NVIDIA RTX 5880 Ada Generation, 68, 12415, 49140, 62, 175, 285",
-                        "1, GPU-b, NVIDIA RTX 5880 Ada Generation, 0, 15, 49140, 44, 29, 285"],
-                "GPU_APPS": ["GPU-a, 17230, 12400"],
-            }, {17230: {"user": self.target_user, "short_cmd": "python train.py"}}, self.target_user),
+                        "1, GPU-b, NVIDIA RTX 5880 Ada Generation, 82, 8210, 49140, 58, 169, 285"],
+                "GPU_APPS": ["GPU-a, 17230, 12400", "GPU-b, 17230, 2048", "GPU-b, 17231, 6144"],
+            }, {17230: {"user": "user2", "executable": "python3"},
+                17231: {"user": "user3", "executable": "worker"}}, self.target_user),
             "user": self.target_user or "demo",
             "uptime_s": 42 * 86400 + 7 * 3600 + 1840,
             "load_avg": [round(mine_cores + others_cores + 2.1, 2), 68.42, 64.15],
@@ -1030,6 +1125,7 @@ class LabMonitorService:
                 "used_pct": 99.78,
                 "free_pct": 0.22,
                 "alert": True,
+                "threshold": 500,
             },
             "workflows": [
                 {
@@ -1040,12 +1136,12 @@ class LabMonitorService:
                     "cores": wf1_cores,
                     "rss_gb": 68.4,
                     "elapsed_s": 14820 + self._demo_step * 60,
-                    "proc_count": 5,
+                    "proc_count": 4,
                     "finished_steps": steps_done,
                     "total_steps": 48,
                     "progress_pct": round(steps_done / 48 * 100, 1),
                     "rules": ["star_align_sample_demo", "miniprot"], "latest_rule": "star_align_sample_demo",
-                    "log_file": "2026-12-18T001204.snakemake.log",
+                    "log_file": "/home/demo/projects/example/.snakemake/log/example.snakemake.log",
                     "log_age_s": 14,
                     "children": [
                         {
@@ -1078,7 +1174,9 @@ class LabMonitorService:
                     "pid": 22104,
                     "name": "workflows/sample-run",
                     "cwd": "/home/demo/projects/example/workflows/sample-run",
-                    "status": "running",
+                    "status": "error",
+                    "failed_jobs": {"count":[4,8]},
+                    "running_jobs": {"diamond_bidirectional_blast":[12]},
                     "cores": wf2_cores,
                     "rss_gb": 21.8,
                     "elapsed_s": 4260 + self._demo_step * 60,
@@ -1088,7 +1186,7 @@ class LabMonitorService:
                     "progress_pct": 66.7,
                     "rules": ["diamond_bidirectional_blast"],
                     "latest_rule": "diamond_bidirectional_blast",
-                    "log_file": "2026-12-18T005112.snakemake.log",
+                    "log_file": "/home/demo/projects/example/.snakemake/log/sample.snakemake.log",
                     "log_age_s": 42,
                     "children": [
                         {
@@ -1113,12 +1211,41 @@ class LabMonitorService:
                 }
             ],
             "users": [
-                {"user": self.target_user or "demo", "is_me": True, "cores": mine_cores, "rss_gb": mine_mem, "active_procs": 8, "total_procs": 14, "top_cmd": "STAR"},
-                {"user": "user2", "is_me": False, "cores": user2_cores, "rss_gb": 118.2, "active_procs": 6, "total_procs": 11, "top_cmd": "cellranger"},
-                {"user": "user3", "is_me": False, "cores": user3_cores, "rss_gb": 52.8, "active_procs": 4, "total_procs": 9, "top_cmd": "bwa-mem2"},
-                {"user": "user4", "is_me": False, "cores": user4_cores, "rss_gb": 15.4, "active_procs": 2, "total_procs": 5, "top_cmd": "Rscript"},
+                {"user": self.target_user or "demo", "is_me": True, "cores": mine_cores, "rss_gb": mine_mem},
+                {"user": "user2", "is_me": False, "cores": user2_cores, "rss_gb": 118.2},
+                {"user": "user3", "is_me": False, "cores": user3_cores, "rss_gb": 52.8},
+                {"user": "user4", "is_me": False, "cores": user4_cores, "rss_gb": 15.4},
             ],
         }
+
+    def _demo_processes(self, snap):
+        me = snap["user"]
+        rows = snap.pop("other_my_procs")
+        for wf in snap["workflows"]:
+            children = wf["children"]
+            for child in children:
+                child["root"] = wf["pid"]
+            rows.extend(children)
+            rows.append(dict(pid=wf["pid"],root=wf["pid"],short_cmd="snakemake", args="snakemake --cores 24",
+                             cores=round(wf["cores"]-sum(p["cores"] for p in children),2),
+                             rss_gb=max(0, wf["rss_gb"]-sum(p["rss_gb"] for p in children)),etimes=wf["elapsed_s"]))
+        for i,u in enumerate(snap["users"]):
+            u["active_procs"] = u["total_procs"] = 1 if i else len(rows)
+            if i:
+                rows.append(dict(pid=17229+i, user=u["user"], cores=u["cores"],rss_gb=u["rss_gb"],
+                                 short_cmd=["", "python3","worker","Rscript"][i],args="",etimes=4100-i*117))
+        for p in rows:
+            p.setdefault("user", me)
+            p.update(stamp="demo",stat="R",devices={})
+            for g in snap["gpus"]:
+                for item in g["processes"]:
+                    if item["pid"] == p["pid"]:
+                        p["devices"][g["uuid"]] = dict(index=g["index"],mib=item["used_mib"])
+            if p["devices"]:
+                owner = next(u for u in snap["users"] if u["user"]==p["user"])
+                owner.update(gpuSlots=[v["index"] for v in p["devices"].values()],
+                             gpuMiB=sum(v["mib"] for v in p["devices"].values()))
+        return rows
 
     def _final_checks(self):
         commands = []
@@ -1132,6 +1259,7 @@ class LabMonitorService:
         now = snap["timestamp"]
         current = {}
         continuing = set()
+        warnings = []
         final = dict(re.findall(r"^FINAL\|(\d+)\n(.*?)(?=^FINAL\||^===END===|\Z)", raw.partition("===FINAL===\n")[2], re.M | re.S))
         for wf in snap["workflows"]:
             pid = str(wf["pid"])
@@ -1146,14 +1274,19 @@ class LabMonitorService:
                 previous = None
             # A missing duration must not turn a continuing job into a new run
             # on every poll. A changed kernel start tick still signals PID reuse.
-            if ((old.get("start") and wf.get("start") and old["start"] != wf["start"])
+            if ((old.get("boot") and wf.get("boot") and old["boot"] != wf["boot"])
+                    or (old.get("start") and wf.get("start") and old["start"] != wf["start"])
                     or (not (old.get("start") and wf.get("start")) and not self.demo
                         and previous and started and abs(started - previous) > 3)):
                 old = {}
                 previous = None
             if old:
                 continuing.add(pid)
+            wf["runID"] = old.get("runID") or uuid.uuid4().hex
             steps = wf["finished_steps"]
+            if (steps is None or wf.get("inferred_zero")) and old.get("finished_steps") is not None:
+                wf.update(finished_steps=old["finished_steps"], total_steps=old.get("total_steps"),
+                          progress_pct=old.get("progress_pct"), previousProgress=True)
             changed = old.get("finished_steps") is not None and steps is not None and steps > old["finished_steps"]
             wf["progress_at"] = now if changed else old.get("progress_at")
             record = {k: v for k, v in wf.items() if k not in ("children", "rules", "running_jobs", "failed_jobs")}
@@ -1163,6 +1296,13 @@ class LabMonitorService:
             record["log_file"] = record.get("log_file") or ""
             record["started"] = previous or started
             record["start"] = wf.get("start") or old.get("start")
+            record["last_seen"] = now
+            # Warn once per run. A retry or another failing rule does not
+            # represent a new workflow, and its terminal result stays separate.
+            record["warned"] = old.get("warned", False)
+            if wf.get("status") == "error" and not record["warned"] and not wf.get("terminal"):
+                record["warned"] = True
+                warnings.append(wf)
             for key in ("cores", "rss_gb"):
                 record["peak_"+key] = max(old.get("peak_"+key, 0), wf[key])
             current[pid] = record
@@ -1178,20 +1318,43 @@ class LabMonitorService:
             if result == "failed" and not tail["failed_jobs"] and (old.get("error_summary") or "").startswith("Error in rule "):
                 summary = old["error_summary"]
             row = dict(old, ended=now, status=result, error_summary=None if result == "completed" else summary)
-            if tail["total_steps"] and "steps" in final.get(pid, ""):
+            if tail["finished_steps"] is not None and tail["total_steps"]:
                 row.update({k: tail[k] for k in ("finished_steps", "total_steps", "progress_pct")})
             finished.append(row)
-        if snap["disk"].get("available", True):
-            snap["disk"]["changes"], snap["disk"]["changeAges"] = self.store.changes(snap, self.interval_s)
-        self.store.insert(snap, runs_key=self._runs_key, active=current, finished=finished)
+        disk = snap["disk"]
+        available = disk.get("available", True)
+        if available:
+            try:
+                disk["changes"], disk["changeAges"] = self.store.changes(snap, self.interval_s)
+            except (sqlite3.Error, OSError):
+                disk["changes"], disk["changeAges"] = {}, {}
+        metadata = {"identity": self.identity, "low": disk["alert"] if available else self._low}
         self._active = current
+        # Retain only the fields that can be saved to the outcome table.
+        self._pending_results.extend({k: row.get(k) for k in
+            ("ended","pid","started","name","status","finished_steps","total_steps",
+             "peak_cores","peak_rss_gb","error_summary","last_seen","runID")} for row in finished)
+        try:
+            conflict = self.store.insert(snap, runs_key=self._runs_key, active=current,
+                                         finished=self._pending_results, metadata=metadata)
+        except (sqlite3.Error, OSError):
+            self._storage_error = "database"
+        else:
+            self._pending_results.clear()
+            self._storage_error = "clockConflict" if conflict else None
+            if not conflict:
+                self._saved_at = now
+        if warnings:
+            self._notify("ruleError", warnings[0]["name"] if len(warnings)==1 else "",
+                         warnings[0]["runID"], runs=[w["runID"] for w in warnings])
         for row in finished:
             if row["status"] != "unknown":
-                self._notify(row["status"], row["name"], f"{row['pid']}-{row['started']}")
+                self._notify(row["status"], row["name"], row.get("runID") or f"{row['pid']}-{row['started']}",
+                             outcome=dict(pid=row["pid"], time=now))
 
-    def _notify(self, kind, detail="", key=""):
+    def _notify(self, kind, detail="", key="", **destination):
         if not self.demo and not self.testing:
-            self.emit(event=kind, detail=detail, key=key or kind)
+            self.emit(event=kind, detail=detail, key=kind + ":" + key, **destination)
 
     def _accept(self, snap):
         ident = {k: snap[k] for k in ("hostname", "login", "user")}
@@ -1203,7 +1366,6 @@ class LabMonitorService:
             raise ValueError("Host, login or volume changed. Save as a new profile.")
         if not self.testing:
             self.identity = {**previous, **ident}
-            self.store.save(self.identity, "identity")
         self.home_dir = snap.get("home") or self.profile.get("home", "")
         if not self.home_dir:
             self._scan_error = "Home directory unavailable"
@@ -1213,13 +1375,10 @@ class LabMonitorService:
             t0 = time.monotonic()
             if self.demo:
                 snap = self._make_demo_snapshot()
+                rows = self._demo_processes(snap)
                 probe_ms = int((time.monotonic() - t0) * 1000) + 18
                 self._record(snap)
-                with self._lock:
-                    self._received = time.time()
-                    self._latest_snapshot = snap
-                    self._last_error = None
-                    self._last_probe_ms = probe_ms
+                self._publish(snap, rows, probe_ms)
                 return self.get_state()
 
             variables = {"TARGET_USER": self.target_user, "MOUNT_POINT": self.mount_point,
@@ -1229,6 +1388,8 @@ class LabMonitorService:
                             REMOTE_PROBE_TEMPLATE)
             self.error_kind = None
             try:
+                if self._failures >= 2 and not self.paused:
+                    self._renew_master = True
                 res = self._run_ssh(script, 24)
                 probe_ms = int((time.monotonic() - t0) * 1000)
                 if res.returncode != 0:
@@ -1237,25 +1398,30 @@ class LabMonitorService:
                     raise RuntimeError(err)
                 if not res.stdout.rstrip().endswith("===END==="):
                     raise ValueError("Incomplete SSH probe")
+                rows = []
                 snap, new_ticks, new_cpu = parse_probe_output(
                     res.stdout,
                     self.target_user,
                     self._prev_ticks,
                     self._prev_total_cpu if time.time() - self._received <= 2*self.interval_s+15 else None,
-                    self.interval_s, self.threshold,
+                    self.interval_s, self.threshold, inventory=rows if not self.testing else None,
                 )
                 if self._stop_event.is_set():
                     return self.get_state()
                 self._accept(snap)
+                # Retire only our own master, after the independent probe has
+                # passed identity checks and no directory scan is using it.
+                if self._renew_master and self._disk_lock.acquire(blocking=False):
+                    try:
+                        close_master(self.socket, self.ssh_host)
+                        self._renew_master = False
+                    finally:
+                        self._disk_lock.release()
                 if not self.testing:
                     self._record(snap, res.stdout)
                 self._prev_ticks = new_ticks
                 self._prev_total_cpu = new_cpu
-                with self._lock:
-                    self._received = time.time()
-                    self._latest_snapshot = snap
-                    self._last_error = None
-                    self._last_probe_ms = probe_ms
+                self._publish(snap, rows, probe_ms)
             except subprocess.TimeoutExpired:
                 probe_ms = int((time.monotonic() - t0) * 1000)
                 with self._lock:
@@ -1285,7 +1451,6 @@ class LabMonitorService:
                     if snap["disk"]["alert"] and not self._low:
                         self._notify("disk", str(snap["disk"]["free_gb"]))
                     self._low = snap["disk"]["alert"]
-                    self.store.save(self._low, "low")
             return self.get_state()
 
     def scan_home_disk(self) -> dict[str, Any]:
@@ -1308,6 +1473,7 @@ class LabMonitorService:
                         "scanned_at": round(time.time(), 3),
                         "path": self.home_dir,
                         "entries": [
+                            {"name": "~ (total)", "gb": 2500},
                             {"name": "projects/example", "gb": 1482.4},
                             {"name": "projects/sample", "gb": 612.8},
                             {"name": "refs", "gb": 284.1},
@@ -1325,32 +1491,51 @@ class LabMonitorService:
                 if res.returncode != 0:
                     err = (res.stderr or f"SSH exited with code {res.returncode}").strip()
                     raise RuntimeError(err)
+                # Only the remote wrapper may mark a partial du result. A broken
+                # transport or a failed sort must never replace a complete scan.
+                parts = res.stdout.rstrip("\n").split("\0")
+                marker = parts.pop()
+                if marker not in ("===SCAN_END===0", "===SCAN_END===1"):
+                    raise ValueError("Incomplete directory scan")
+                partial = marker.endswith("1")
                 entries = []
                 home_norm = self.home_dir.rstrip("/")
-                for line in res.stdout.splitlines():
-                    parts = line.split("\t", 1)
-                    if len(parts) != 2:
-                        continue
-                    size_b = _safe_int(parts[0])
-                    p = parts[1].rstrip("/")
+                for line in parts:
+                    size, _, path = line.partition("\t")
+                    if not size.isdecimal():
+                        raise ValueError("Invalid directory scan")
+                    size_b = int(size)
+                    p = path.rstrip("/")
                     if p == home_norm:
                         name = "~ (total)"
-                    elif p.startswith(home_norm + "/"):
-                        name = p[len(home_norm) + 1:]
                     else:
-                        name = p
+                        if not p.startswith(home_norm + "/") or "/" in p[len(home_norm) + 1:]:
+                            raise ValueError("Invalid directory result")
+                        name = p[len(home_norm) + 1:]
+                        if name == "~ (total)":
+                            name = "./" + name
                     entries.append({"name": name, "gb": size_b / (1024 ** 3)})
-                if not entries:
+                if not any(e["name"] == "~ (total)" for e in entries):
                     raise ValueError("No disk scan results")
+                if partial:
+                    entries = [e for e in entries if e["name"] != "~ (total)"]
+                    if not entries:
+                        raise ValueError("No usable partial results")
                 data = {
                     "ok": True,
                     "scanned_at": round(time.time(), 3),
                     "path": self.home_dir,
                     "entries": entries,
+                    "partial": partial,
                 }
                 if self._stop_event.is_set():
                     return {"ok": False}
-                self.store.save(data)
+                if partial:
+                    previous = self.store.load()
+                    if previous:
+                        data["lastComplete"] = previous.get("scanned_at")
+                else:
+                    self.store.save(data)
                 with self._lock:
                     self._last_disk_scan = data
                 return data
@@ -1378,6 +1563,8 @@ class LabMonitorService:
                 "received": self._received,
                 "home": self.home_dir,
                 "errorKind": self.error_kind, "retry": self.retry, "paused": self.paused,
+                "storageError": self._storage_error, "savedAt": self._saved_at,
+                "revision": self.store.revision,
                 "disk_error": self._scan_error,
                 "error": self._last_error,
                 "demo": self.demo,
@@ -1409,7 +1596,10 @@ class LabMonitorService:
                     return request is not latest or self._stop_event.is_set()
                 try:
                     if request["kind"] == "tasks":
-                        result = dict(workflows=self.store.workflows(request["status"], request["page"]))
+                        result = dict(workflows=self.store.workflows(
+                            request["status"], request["page"], query=request.get("query",""),
+                            start=request.get("start"), end=request.get("end"), targets=request.get("targets"),
+                            runs=request.get("runs")))
                     else:
                         hrs = request["hours"]
                         if hrs not in (0,6,24,72,168,720,2160) or (not hrs and
@@ -1485,7 +1675,7 @@ class LabMonitorService:
                 return
             for line in requests:
                 command = json.loads(line)
-                if command == "refresh":
+                if command == "refresh" or (command == "resume" and not self.paused):
                     self._wake.set()
                 elif command == "scan":
                     self._manual = True
@@ -1493,7 +1683,17 @@ class LabMonitorService:
                 elif command == "pruned":
                     latest = None
                     self.store.invalidate()
-                    self.emit(sparkline=self.store.sparkline())
+                    try:
+                        self.emit(sparkline=self.store.sparkline())
+                    except sqlite3.Error:
+                        self.emit(sparkline=[], diagnostic="database")
+                elif command == "release":
+                    self._page_snapshot = None
+                elif isinstance(command, dict) and command.get("kind") == "processes":
+                    try:
+                        self.emit(requestID=command["id"], processes=self.processes(command))
+                    except (KeyError, ValueError, TypeError):
+                        self.emit(requestID=command.get("id"), processError=True)
                 elif isinstance(command, dict) and command.get("kind") in ("trends", "tasks", "cancel"):
                     latest = None if command["kind"] == "cancel" else command
                     changed.set()
@@ -1579,6 +1779,8 @@ def main():
             exported = None
             if op["kind"] == "purge":
                 store.purge(op["end"])
+            elif op["kind"] == "reclaim":
+                store.reclaim()
             elif op["kind"] == "export":
                 exported = store.export(Path(op["path"]), op["dataset"], op["start"], op["end"])
             elif op["kind"] != "info":
@@ -1615,13 +1817,7 @@ def main():
             try:
                 service.run(sys.stdin)
             finally:
-                if socket and socket.exists():
-                    try:
-                        subprocess.run(["/usr/bin/ssh", "-F", "/dev/null", "-S", str(socket),
-                                        "-O", "exit", "--", profile["host"]],
-                                       capture_output=True, stdin=subprocess.DEVNULL, timeout=0.75)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
+                close_master(socket, profile["host"])
     except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as exc:
         emit(fatal=str(exc), diagnostic="database" if isinstance(exc, sqlite3.Error) else "workerFault")
 

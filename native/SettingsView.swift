@@ -7,6 +7,8 @@ func eventTitle(_ event: String, _ zh: Bool) -> String {
     switch event {
     case "completed": return zh ? "任务完成" : "Workflow completed"
     case "failed": return zh ? "任务失败" : "Workflow failed"
+    case "interrupted": return zh ? "任务中断" : "Workflow interrupted"
+    case "ruleError": return zh ? "首次报错，工作流仍在运行" : "First error while running"
     case "offline": return zh ? "连接中断" : "Connection lost"
     case "online": return zh ? "连接恢复" : "Connection restored"
     default: return zh ? "磁盘剩余空间不足" : "Low disk space"
@@ -20,7 +22,8 @@ struct SettingsView: View {
     @State private var privateKey: Bool
     @State private var timing: Monitoring
     @State private var aliases: [String] = []
-    @State private var customThreshold: Int
+    @State private var customThreshold: String
+    @State private var useCustomThreshold: Bool
     @State private var loginStatus: SMAppService.Status = .notRegistered
     @State private var loginError: String?
     @State private var showArchive = false
@@ -35,7 +38,8 @@ struct SettingsView: View {
         _privateKey = State(initialValue: !profile.key.isEmpty)
         _tab = State(initialValue: servers || store.profile == nil ? 1 : 0)
         _timing = State(initialValue: store.preferences.monitoring)
-        _customThreshold = State(initialValue: profile.threshold > 0 ? profile.threshold : 500)
+        _customThreshold = State(initialValue: String(profile.threshold > 0 ? profile.threshold : 500))
+        _useCustomThreshold = State(initialValue: profile.threshold > 0)
     }
 
     private func preference<T>(_ key: WritableKeyPath<Preferences,T>) -> Binding<T> {
@@ -73,7 +77,12 @@ struct SettingsView: View {
         .onChange(of: tab) { store.cancelTest() }
         .onDisappear { store.cancelTest() }
         .onChange(of: store.showServers) { tab = 1 }
-        .onChange(of: store.preferences.profiles) { draft.archive = saved?.archive }
+        .onChange(of: store.preferences.profiles) {
+            if let saved {
+                draft.archive = saved.archive
+                draft.legacy = saved.legacy
+            }
+        }
         .sheet(isPresented: $showArchive) { ArchivePanel(store: store) }
         .task(id: tab) {
             guard tab == 1, !store.demoMode else { return }
@@ -156,6 +165,14 @@ struct SettingsView: View {
             row(zh ? "在菜单栏中显示" : "Show in menu bar") {
                 Toggle(zh ? "在菜单栏中显示" : "Show in menu bar", isOn: preference(\.menu)).toggleStyle(.switch)
             }
+            Divider()
+            row(zh ? "菜单栏显示 CPU 占用" : "Include CPU usage") {
+                Toggle("CPU", isOn: Binding(get: { store.preferences.compactMenu == true }, set: { value in
+                    var next = store.preferences
+                    next.compactMenu = value
+                    store.save(next)
+                })).toggleStyle(.switch).disabled(!store.preferences.menu)
+            }
         }
     }
 
@@ -224,7 +241,7 @@ struct SettingsView: View {
             }
             Divider()
             LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 12) {
-                ForEach(["completed","failed","offline","online","disk"], id: \.self) { event in
+                ForEach(["completed","failed","offline","online","disk","ruleError"], id: \.self) { event in
                     Toggle(eventTitle(event, zh), isOn: Binding(get: { store.preferences.events.contains(event) },
                         set: { enabled in
                             var next = store.preferences
@@ -243,7 +260,8 @@ struct SettingsView: View {
         store.cancelTest()
         draft = profile
         privateKey = !profile.key.isEmpty
-        customThreshold = profile.threshold > 0 ? profile.threshold : 500
+        useCustomThreshold = profile.threshold > 0
+        customThreshold = String(profile.threshold > 0 ? profile.threshold : 500)
     }
 
     private var profileList: some View {
@@ -307,7 +325,8 @@ struct SettingsView: View {
         store.testState ?? (draft.id == store.profile?.id && draft.key == store.profile?.key && !newScope ? store.state : nil)
     }
     private var conflict: Bool { response?.errorKind == "identity" && saved != nil && !newScope }
-    private var ready: Bool { draft.valid && (!privateKey || !draft.key.isEmpty) && !store.demoMode }
+    private var validThreshold: Bool { !useCustomThreshold || (Int(customThreshold) ?? 0) > 0 }
+    private var ready: Bool { draft.valid && validThreshold && (!privateKey || !draft.key.isEmpty) && !store.demoMode }
     private var serverEditor: some View {
         VStack(spacing: 0) {
             ScrollView {
@@ -318,18 +337,26 @@ struct SettingsView: View {
                         row(zh ? "主目录" : "Home directory") { TextField(zh ? "自动" : "Automatic", text: $draft.home) }
                         row(zh ? "磁盘路径" : "Storage path") { TextField(zh ? "主目录所在磁盘" : "Home volume", text: $draft.mount) }
                         row(zh ? "低空间提醒" : "Low disk alert") {
-                            Picker("", selection: Binding(get: { draft.threshold != 0 }, set: { custom in
-                                if draft.threshold > 0 { customThreshold = draft.threshold }
-                                draft.threshold = custom ? customThreshold : 0
+                            Picker("", selection: Binding(get: { useCustomThreshold }, set: { custom in
+                                useCustomThreshold = custom
+                                draft.threshold = custom ? (Int(customThreshold) ?? -1) : 0
                             })) {
                                 Text(zh ? "自动" : "Automatic").tag(false)
                                 Text(zh ? "自定义" : "Custom").tag(true)
                             }.frame(width: 132)
-                            if draft.threshold != 0 {
-                                TextField("", value: $draft.threshold, format: .number.grouping(.never))
+                            if useCustomThreshold {
+                                TextField("", text: Binding(get: { customThreshold }, set: { text in
+                                    customThreshold = text
+                                    draft.threshold = Int(text) ?? -1
+                                }))
                                     .frame(width: 76).multilineTextAlignment(.trailing)
+                                    .accessibilityLabel(zh ? "剩余空间阈值" : "Free space threshold")
                                 Text("GiB").foregroundStyle(LFGN.label)
                             }
+                        }
+                        if !validThreshold {
+                            Text(zh ? "请输入大于 0 的整数（GiB）。" : "Enter a whole number of GiB greater than zero.")
+                                .foregroundStyle(LFGN.danger).font(.system(size: 12))
                         }
                     }
                     if let snap = store.testState?.snapshot ?? (draft == store.profile ? store.snapshot : nil) {
@@ -431,7 +458,7 @@ struct SettingsView: View {
         } else if newScope {
             Text(zh ? "保留原配置和历史，保存后可手动切换。" : "The original profile and history stay intact. Switch when ready.")
                 .foregroundStyle(LFGN.secondary)
-        } else if !draft.host.isEmpty && !ready && !store.demoMode {
+        } else if !draft.host.isEmpty && !ready && validThreshold && !store.demoMode {
             Text(zh ? "请检查主机、端口、账号和绝对路径。" : "Check host, port, login and absolute paths.").foregroundStyle(LFGN.danger)
         }
     }
@@ -480,6 +507,7 @@ final class ArchiveClient {
                             store.historyWasPruned(profile.id)
                             self.note = zh ? "已清理所选日期之前的记录" : "Earlier records deleted"
                         }
+                        if op.kind == "reclaim" { self.note = zh ? "已整理历史数据库" : "Database compacted" }
                         if let rows = message.exported {
                             self.note = zh ? "已导出 \(rows) 行" : "Exported \(rows) rows"
                         }
@@ -682,6 +710,35 @@ struct ArchivePanel: View {
                         Spacer()
                     }
                     MicroStat(label: zh ? "任务结果" : "Workflows", value: client.info?.tasks.formatted() ?? "—", alignment: .trailing)
+                }
+                if let info = client.info, let file = info.fileBytes, let reusable = info.reusable {
+                    HStack {
+                        let bytes = ByteCountFormatter.string(fromByteCount: Int64(file), countStyle: .binary)
+                        let free = ByteCountFormatter.string(fromByteCount: Int64(reusable), countStyle: .binary)
+                        Text(zh ? "主文件 \(bytes) · 可复用 \(free)" : "Main file \(bytes) · Reusable \(free)")
+                            .font(.system(size: 12)).foregroundStyle(LFGN.label)
+                        Spacer()
+                        if reusable > 0, let server = profile {
+                            Button(zh ? "回收空间…" : "Reclaim Space…") {
+                                let title = zh ? "整理本机历史数据库？" : "Compact local history?"
+                                let detail = zh ? "保留全部记录。需要临时磁盘空间，写入可能短暂等待。" :
+                                    "All records are retained. This needs temporary disk space and may delay writes."
+                                if confirm(title, detail, zh ? "回收空间" : "Reclaim Space") {
+                                    client.perform(ArchiveOperation(kind:"reclaim"), profile:server, store:store)
+                                }
+                            }
+                        }
+                    }
+                    if let n = info.conflicts, n > 0 {
+                        Text(zh ? "\(n) 条时间重叠的采样已隔离，未计入趋势和导出。" :
+                             "\(n) overlapping samples kept separately, excluded from charts and exports.")
+                            .font(.system(size: 12)).foregroundStyle(LFGN.warning)
+                    }
+                    if let n = info.overlaps, n > 0 {
+                        Text(zh ? "发现 \(n) 个旧汇总区间重叠，统计可能重复。已保留原记录。" :
+                             "\(n) overlapping older summaries. Counts may include duplicates. Originals retained.")
+                            .font(.system(size: 12)).foregroundStyle(LFGN.warning)
+                    }
                 }
             }
         }
