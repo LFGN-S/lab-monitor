@@ -1,4 +1,4 @@
-# Lab Monitor 3.3.6
+# Lab Monitor 3.3.7
 
 Lab Monitor is a read-only macOS app for following computational work on a shared Linux server. Check available capacity, follow your own tasks and see how users share CPU, memory and GPUs. The app monitors one selected server at a time and leaves remote jobs under the owner's control.
 
@@ -146,6 +146,11 @@ open -n "dist/Lab Monitor.app" --args --demo
 ```
 
 Demo mode uses simulated data, isolated temporary history and no SSH or notifications. The build runs the Python suite and a standalone Swift test executable in a temporary directory. Tests cover migration, saved identities, cancellation, malformed messages, EOF, profile changes, SSH alias parsing, retry timing, sampling, GPU identities, retention and workflow tracking.
+
+### 3.3.7 verification
+
+Workflow progress tracks and percentages stayed aligned across different resource readings in simulated 760, 930 and 1260 point windows. Python and native checks passed. After the Mac upgrade, Tasks displayed four live workflows and the existing history remained intact.
+
 
 ### 3.3.6 verification
 

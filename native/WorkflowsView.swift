@@ -151,12 +151,17 @@ struct WorkflowsView: View {
                                     if wf.hasProgress { Text(Fmt.pct(wf.effectiveProgressPct)) }
                                 }
                                 if wf.hasProgress { ResourceBar(percent: wf.effectiveProgressPct, height: 5) }
-                            }.frame(maxWidth: compact ? .infinity : min(255, width * 0.28))
+                            }
+                            .lineLimit(1).minimumScaleFactor(0.82)
+                            .frame(width: compact ? nil : min(255, width * 0.28))
+                            .frame(maxWidth: compact ? .infinity : nil)
                             VStack(alignment: .trailing, spacing: 4) {
                                 Text("\(Fmt.cpuUsage(wf.cores, zh: zh)) · \(Fmt.rss(wf.rssGb)) RSS")
                                 Text((zh ? "已运行 " : "Elapsed ") + Fmt.duration(wf.elapsedS, zh: zh))
                                     .foregroundStyle(LFGN.label)
-                            }.fixedSize()
+                            }
+                            .lineLimit(1).minimumScaleFactor(0.82)
+                            .frame(width: compact ? 166 : 190, alignment: .trailing)
                         }.font(.system(size: 12).monospacedDigit())
                     }.contentShape(Rectangle())
                 }
