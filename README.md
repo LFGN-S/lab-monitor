@@ -1,4 +1,4 @@
-# Lab Monitor 3.3.7
+# Lab Monitor 3.3.8
 
 Lab Monitor is a read-only macOS app for following computational work on a shared Linux server. Check available capacity, follow your own tasks and see how users share CPU, memory and GPUs. The app monitors one selected server at a time and leaves remote jobs under the owner's control.
 
@@ -62,7 +62,7 @@ Settings opens centered over the dashboard, adjusting at display edges to stay v
 - **Launch at login** is optional. Enable it in General to start monitoring with just the menu bar icon after login. Choose **Open Dashboard** or open the app manually to bring up the window and Dock icon. If you usually hide the menu bar icon, it remains available until you open the dashboard. The switch reflects macOS login item status. If approval is needed, use the System Settings button. Demo mode cannot change login items.
 - **Monitoring** offers 15, 30, 60, 120 or 300 second samples, manual or periodic directory scans, per-server history and notification preferences. Apply sampling changes explicitly. Completions for the active server are grouped by the minute in which they arrive. One result keeps its task name. Several results share a count. Failures and other alerts are sent immediately. Delivery depends on macOS permission and Focus.
 - **Overview** shows CPU cores in use, used memory and free storage in large type. Each bar fills as usage rises. The percentage beside it shows how much is in use. A low-space warning gives the shortfall relative to the configured limit. Select the volume to open Storage. GPU cards use the same neutral tones for utilization and VRAM on every device. Each card lists visible compute memory owners with your account first. A missing process list, an unknown owner and a report with no visible compute processes are separate states. Device totals can differ from attributed memory.
-- **My tasks** on Overview shows up to three workflows, with errors and possible stalls first. Without workflows it shows up to three active personal processes, prioritizing GPU use. When idle, the visible dashboard looks up the most recent successful workflow in local history. Its time is when completion was observed. Hover over the time for the observation interval if available. Workflow rows align status, elapsed time, CPU, RSS and progress, with process counts on wide windows. Narrow windows stack the readings. Select the heading or any part of the preview to open Tasks → Current. Select a workflow there to inspect it.
+- **My tasks** on Overview shows all active workflows, with errors and possible stalls first. Without workflows it shows up to three active personal processes, prioritizing GPU use. When idle, the visible dashboard looks up the most recent successful workflow in local history. Its time is when completion was observed. Hover over the time for the observation interval if available. Workflow rows align status, elapsed time, CPU, RSS and progress, with process counts on wide windows. Narrow windows stack the readings. Select the heading or any part of the preview to open Tasks → Current. Select a workflow there to inspect it.
 - **Tasks → Current** groups each Snakemake workflow with its descendants. Select a workflow to see running and failed rules, copy paths and inspect related processes. Select a process to see its state and copy its full command. Readings refresh while details are open. Recent workflows shows up to five outcomes, including failures, independently of history filters. Use View all for the full list.
 - **Workflow details** open in the dashboard with focus on the content. The panel grows with the rules and process list, up to 82% of the dashboard content height or 720 points, whichever is smaller. The title and Done button stay visible while the body scrolls. Click the dimmed background or Done to close the panel. Escape closes the innermost view first. Tab and Shift-Tab move between controls.
 - **Search** stays in the upper right of Tasks and Users. Press ⌘F to focus it and use Escape or the clear button to reset it. Current normally shows independent processes using at least 0.05 cores, 0.1 GiB RSS or a GPU compute allocation. Search includes waiting and low-usage processes. Search by workflow, rule, program or PID. Matching children appear with their workflow. Select a column heading to sort by cores, RSS, VRAM or elapsed time.
@@ -146,6 +146,11 @@ open -n "dist/Lab Monitor.app" --args --demo
 ```
 
 Demo mode uses simulated data, isolated temporary history and no SSH or notifications. The build runs the Python suite and a standalone Swift test executable in a temporary directory. Tests cover migration, saved identities, cancellation, malformed messages, EOF, profile changes, SSH alias parsing, retry timing, sampling, GPU identities, retention and workflow tracking.
+
+### 3.3.8 verification
+
+On a connected Mac, Overview listed all four active workflows, matching the sidebar and header counts. Python and native checks passed. The upgrade preserved configuration and history.
+
 
 ### 3.3.7 verification
 

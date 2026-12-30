@@ -349,7 +349,7 @@ struct OverviewView: View {
                                     workflowPreview(nil).background(LFGN.ink.opacity(0.025))
                                     Divider()
                                 }
-                                ForEach(workflows.prefix(3)) { wf in
+                                ForEach(workflows) { wf in
                                     if wf.id != workflows.first?.id { Divider().padding(.horizontal, 14) }
                                     workflowPreview(wf)
                                 }
