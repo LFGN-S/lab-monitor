@@ -1,6 +1,26 @@
-# Lab Monitor 3.1.4
+# Lab Monitor
 
-Lab Monitor is a read-only macOS app for following work on a Linux server. Inspect running Snakemake jobs, compare CPU, memory, GPU and disk use over time, and see which tasks need attention from the menu bar.
+Lab Monitor is a read-only macOS app for following computational work on a shared Linux server. Check capacity, identify visible processes, follow your Snakemake workflows and investigate alerts from the same sample. The app monitors one selected server at a time and leaves remote jobs under the owner's control.
+
+## Product scope and navigation
+
+The 3.2 design keeps five destinations. Each answers a different question. Device and user links open a filtered view of the same process list.
+
+| Page | Question | Responsibility |
+| --- | --- | --- |
+| Overview | Is there capacity, and what needs attention? | Host resources, device readings, freshness and clickable alert counts. Process names, PIDs, commands and individual workflow rows belong in Tasks. |
+| Tasks | What is running, and what happened to my workflows? | Live processes for the monitored user or the visible host, grouped Snakemake runs and searchable local workflow history. |
+| Trends | When did resource use change? | Synchronized time ranges, per-device comparisons, sample gaps and summary ranges. |
+| Users | Who is using the server? | Per-user CPU, RSS, visible process counts and attributable GPU memory, with links to Tasks. |
+| Storage | Which volume or directory needs attention? | Shared volume capacity, changes and alert threshold, plus a separately timed personal directory scan with coverage status. |
+
+### Feature plan and operating limits
+
+1. Keep live readings useful during local history failures. Protect previous observations from truncated logs, time changes, overlapping summaries and stale date caches. Display the evidence for progress, outcomes and completion times.
+2. Use one process inventory per successful sample. Search and sort before paging. Count a process once even when it uses several cards. Keep workflow counts separate from process counts. Show device utilization independently of the memory attributed to each visible compute process.
+3. Route resource cards, workflow alerts and notifications to the relevant view. Offer optional early rule-error warnings, recovery after sleep or network changes, and on-demand detail for longer trends.
+
+Visibility depends on the SSH account, operating system permissions and driver reporting. A process that starts and ends between samples can be missed. Lab Monitor does not install a continuous job recorder or infer outcomes for unseen jobs. Only the monitored user's Snakemake runs have workflow history. General process details are for live inspection.
 
 The SwiftUI app talks to a bundled Python worker over private pipes. The worker collects readings through the system OpenSSH client and keeps history in a local SQLite database. No server-side installation is needed.
 
