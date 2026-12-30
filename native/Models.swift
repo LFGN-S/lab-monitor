@@ -52,6 +52,8 @@ struct Snapshot: Decodable {
     let otherCount: Int?
     let otherPreview: [LiveProcess]?
 
+    var hasNoActiveTasks: Bool { workflows?.isEmpty == true && otherCount == 0 }
+
     var prioritizedWorkflows: [WorkflowInfo] {
         let rows = workflows ?? []
         return rows.filter(\.hasWarning) + rows.filter { !$0.hasWarning }
@@ -128,7 +130,6 @@ struct DiskMetrics: Decodable {
     let usedGb: Double
     let freeGb: Double
     let usedPct: Double
-    let freePct: Double
     let alert: Bool
     let changes: [String: Double?]?
     let changeAges: [String: Double]?
@@ -139,7 +140,6 @@ struct DiskMetrics: Decodable {
         case usedGb = "used_gb"
         case freeGb = "free_gb"
         case usedPct = "used_pct"
-        case freePct = "free_pct"
     }
 
     func unavailable(_ zh: Bool) -> String {
@@ -147,6 +147,18 @@ struct DiskMetrics: Decodable {
             return zh ? "缺少 timeout，已跳过磁盘采样" : "Disk sampling requires timeout"
         }
         return zh ? "磁盘读数不可用" : "Storage reading unavailable"
+    }
+
+    func alertDescription(limit: Double?, zh: Bool) -> String {
+        guard let limit, limit >= freeGb else { return zh ? "剩余空间紧张" : "Low free space" }
+        let difference = limit - freeGb
+        let shortfall = difference < 0.1 ? "<0.1 GiB" : Fmt.gib(difference)
+        return zh ? "低于阈值 \(shortfall)" : "\(shortfall) below limit"
+    }
+
+    var usageLabel: String {
+        if usedPct >= 100 && freeGb > 0 { return ">99.99%" }
+        return String(format: "%.2f%%", usedPct)
     }
 }
 
@@ -238,6 +250,10 @@ struct CurrentTasks {
         return workflows.filter { wf in
             wf.matches(text) || members[wf.id]?.contains { $0.matches(text) } == true
         }
+    }
+
+    func processes(matching text: String, searching: Bool) -> [LiveProcess] {
+        other.filter { (searching || !text.isEmpty || $0.active) && $0.matches(text) }
     }
 }
 
@@ -482,6 +498,7 @@ struct ProgramUsage: Decodable, Identifiable {
     let gpuSlots: [Int]
     let gpuMiB: Double?
     var id: String { name }
+    var label: String { count > 1 ? "\(name) × \(count)" : name }
     enum CodingKeys: String, CodingKey {
         case name, count, cores, gpuSlots, gpuMiB
         case rssGb = "rss_gb"
@@ -500,6 +517,11 @@ struct UserUsage: Decodable, Identifiable {
     let gpuMiB: Double?
 
     var id: String { user }
+
+    func matches(_ text: String) -> Bool {
+        text.isEmpty || user.localizedCaseInsensitiveContains(text) ||
+            programs?.contains { $0.name.localizedCaseInsensitiveContains(text) } == true
+    }
 
     enum CodingKeys: String, CodingKey {
         case user, cores, gpuSlots, gpuMiB, programs
@@ -572,6 +594,13 @@ struct HistoryPoint: Decodable, Identifiable {
 
 struct TrendValue {
     let mean, low, high: Double
+
+    // Include both host usage and personal RSS peaks, even for archived bins.
+    static func memoryRange(peak: Double) -> ClosedRange<Double> {
+        let top = max(1, peak * 1.05)
+        let step = pow(10.0, floor(log10(top))) / 2
+        return 0...(ceil(top / step) * step)
+    }
 
     // Disk headroom varies with the observed swing, not the size of the volume.
     static func diskRange(_ low: Double, _ high: Double) -> ClosedRange<Double> {
@@ -702,6 +731,7 @@ struct HistoryRequest: Encodable {
     var query: String?
     var targets: [OutcomeTarget]?
     var runs: [String]?
+    var preview: Bool?
 }
 
 struct OutcomeTarget: Codable, Equatable {
@@ -786,6 +816,7 @@ struct CalendarRange: Equatable {
 }
 
 enum UserSortColumn: String, CaseIterable {
+    case active
     case cores
     case rss
     case user
@@ -1132,6 +1163,7 @@ struct WorkerMessage: Decodable {
     let history: HistoryResponse?
     let requestID: UUID?
     let workflows: WorkflowPage?
+    let lastCompleted: RecentWorkflow?
     let processes: [LiveProcess]?
     let processError: Bool?
     let runs: [String]?

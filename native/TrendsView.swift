@@ -104,38 +104,23 @@ private struct TrendTimestamp: NSViewRepresentable {
     }
 }
 
-struct TrendsView: View {
-    let store: MonitorStore
-    let width: CGFloat
-    @State private var cursor = TrendCursor()
-    @State private var firstCard: String?
-    @State private var secondCard: String?
-    @State private var showSensors = false
+struct TrendRangePicker: View {
+    @Binding var selection: TrendWindow
+    let zh: Bool
+    var compact = false
     @State private var showDates = false
     @State private var dates = CalendarRange(first: Calendar.current.date(byAdding: .day, value: -6, to: Date())!, last: Date())
 
-    private var zh: Bool { store.zh }
-    private var gpuIDs: [String] {
-        let cards = store.plot?.cards ?? [:]
-        return cards.keys.sorted { (cards[$0] ?? 0, $0) < (cards[$1] ?? 0, $1) }
-    }
-    private func label(_ id: String) -> String {
-        let cards = store.plot?.cards ?? [:]
-        let index = cards[id] ?? 0
-        let repeated = cards.values.filter { $0 == index }.count > 1
-        return "GPU \(index)" + (repeated ? " · \(id.suffix(4))" : "")
-    }
-
     private var calendarButton: some View {
         Button {
-            if case let .dates(from, until) = store.trendWindow {
+            if case let .dates(from, until) = selection {
                 dates = CalendarRange(first: from, last: until.addingTimeInterval(-1))
             }
             showDates = true
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "calendar")
-                if case .dates(let from, let to) = store.trendWindow {
+                if case .dates(let from, let to) = selection {
                     let last = to.addingTimeInterval(-1)
                     Text(Fmt.archiveDay(from) + " – " + Fmt.archiveDay(last))
                         .font(.system(size: 12).monospacedDigit())
@@ -152,13 +137,47 @@ struct TrendsView: View {
                     Button(zh ? "取消" : "Cancel") { showDates = false }.keyboardShortcut(.cancelAction)
                     Spacer()
                     Button(zh ? "查看" : "Show") {
-                        store.trendWindow = .dates(dates.start, dates.end)
+                        selection = .dates(dates.start, dates.end)
                         showDates = false
                     }.keyboardShortcut(.defaultAction).disabled(!dates.valid)
                 }
             }.padding(18).frame(width: 292)
                 .environment(\.locale, Locale(identifier: zh ? "zh_CN" : "en_US"))
         }
+    }
+
+    var body: some View {
+        let periods = MonitorPicker(selection: $selection,
+                                    options: HistoryRange.allCases.map { (.preset($0), $0.label(zh: zh)) },
+                                    expanded: compact)
+        if compact, case .dates = selection {
+            VStack(alignment: .trailing, spacing: 8) { periods; calendarButton }
+        } else {
+            HStack(spacing: 10) { periods; calendarButton.fixedSize() }
+        }
+    }
+}
+
+struct TrendsView: View {
+    let store: MonitorStore
+    let width: CGFloat
+    private let contentLimit: CGFloat = 1280
+    private let columnGap: CGFloat = 14
+    @State private var scrollInset: CGFloat = 0
+    @State private var cursor = TrendCursor()
+    @State private var firstCard: String?
+    @State private var secondCard: String?
+
+    private var zh: Bool { store.zh }
+    private var gpuIDs: [String] {
+        let cards = store.plot?.cards ?? [:]
+        return cards.keys.sorted { (cards[$0] ?? 0, $0) < (cards[$1] ?? 0, $1) }
+    }
+    private func label(_ id: String) -> String {
+        let cards = store.plot?.cards ?? [:]
+        let index = cards[id] ?? 0
+        let repeated = cards.values.filter { $0 == index }.count > 1
+        return "GPU \(index)" + (repeated ? " · \(id.suffix(4))" : "")
     }
 
     @ViewBuilder private var heading: some View {
@@ -168,19 +187,16 @@ struct TrendsView: View {
             TrendTimestamp(cursor: cursor, plot: store.plot, zh: zh)
                 .frame(minWidth: 116, maxWidth: .infinity, minHeight: 32, maxHeight: 32)
         }
-        let periods = MonitorPicker(selection: Bindable(store).trendWindow,
-                                    options: HistoryRange.allCases.map { (.preset($0), $0.label(zh: zh)) })
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) {
                 title
-                periods
-                calendarButton.fixedSize()
+                TrendRangePicker(selection: Bindable(store).trendWindow, zh: zh).fixedSize()
             }
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .trailing, spacing: 10) {
                 title
                 ViewThatFits(in: .horizontal) {
-                    HStack { periods; Spacer(minLength: 6); calendarButton.fixedSize() }
-                    VStack(alignment: .leading, spacing: 8) { periods; calendarButton.fixedSize() }
+                    TrendRangePicker(selection: Bindable(store).trendWindow, zh: zh).fixedSize()
+                    TrendRangePicker(selection: Bindable(store).trendWindow, zh: zh, compact: true)
                 }
             }
         }
@@ -192,25 +208,35 @@ struct TrendsView: View {
                 StatusBanner(store: store)
                 heading
             }
-            .padding([.top, .horizontal], 20).padding(.bottom, 14)
-            ScrollView {
-                chartContent
-                    .padding(.horizontal, 20).padding(.bottom, 20)
+            .padding(.top, 20).padding(.bottom, 14).padding(.trailing, scrollInset)
+            GeometryReader { area in
+                let availableWidth = area.size.width
+                ScrollView {
+                    chartContent(height: area.size.height)
+                        .frame(maxWidth: .infinity)
+                        .onGeometryChange(for: CGFloat.self) { max(0, availableWidth - $0.size.width) } action: {
+                            scrollInset = $0
+                        }
+                        .padding(.bottom, 20)
+                }
             }
         }
-        .onChange(of: width, initial: true) { _, w in store.chartWidth(w / 2) }
+        .frame(maxWidth: contentLimit)
+        .padding(.horizontal, 20)
+        .frame(maxWidth: .infinity)
+        .onChange(of: width, initial: true) { _, w in store.chartWidth(w / (w < 600 ? 1 : 2)) }
         .onChange(of: store.trendWindow) { cursor.clear() }
         .onChange(of: store.plot?.id) { cursor.refresh(store.plot) }
 
     }
 
-    private var chartContent: some View {
+    private func chartContent(height: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             if let err = store.historyError {
                 Text(err).font(.system(size: 13)).foregroundStyle(LFGN.danger)
             }
             if let data = store.plot, !data.points.isEmpty {
-                charts(data)
+                charts(data, height: height)
             } else if store.loadingHistory {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 200)
             } else if store.historyError == nil {
@@ -221,60 +247,74 @@ struct TrendsView: View {
         }
     }
 
-    @ViewBuilder private func charts(_ data: HistoryResponse) -> some View {
-        let columns = monitorColumns(width)
-        let row = columns.count == 1 ? AnyLayout(VStackLayout(spacing: 14)) : AnyLayout(HStackLayout(alignment: .top, spacing: 14))
-        let disk = TrendCard(data: data, cursor: cursor, zh: zh,
-                             title: zh ? "剩余空间（GiB）" : "Disk free (GiB)",
-                             primary: "disk_free_gb", primaryLabel: zh ? "剩余" : "Free",
-                             threshold: store.diskThreshold)
+    // Size the plot itself, excluding axes and legends. Short windows may shrink
+    // both rows together. Extra window height stays below the charts.
+    private func plotHeights(columns: Int, gpuCharts: Int, room: CGFloat) -> (host: CGFloat, gpu: CGFloat) {
+        func ideal(_ count: Int, aspect: CGFloat) -> CGFloat {
+            let card = (min(width, contentLimit) - columnGap * CGFloat(count - 1)) / CGFloat(count)
+            let plot = card - 2 * TrendCard.inset - TrendScale.axisWidth
+            return (plot / aspect).rounded() + TrendScale.axisHeight
+        }
+        let host = min(248, ideal(columns, aspect: 1.62))
+        let gpu = min(176, ideal(columns == 3 ? max(2, gpuCharts) : columns, aspect: 16 / 9))
+        guard columns == 3 else { return (min(205, host), gpu) }
+        let available = room - TrendCard.overhead - (gpuCharts > 0 ? TrendCard.overhead + 16 : 0)
+        let scale = min(1, available / (host + (gpuCharts > 0 ? gpu : 0)))
+        return (max(136, floor(host * scale)), max(110, floor(gpu * scale)))
+    }
+
+    @ViewBuilder private func charts(_ data: HistoryResponse, height: CGFloat) -> some View {
+        let columns = monitorColumns(width).count
+        let row = columns == 1 ? AnyLayout(VStackLayout(spacing: columnGap)) :
+                                 AnyLayout(HStackLayout(alignment: .top, spacing: columnGap))
+        let ids = gpuIDs
+        let a = firstCard.flatMap { ids.contains($0) ? $0 : nil } ?? ids.first
+        let b = secondCard.flatMap { ids.contains($0) && $0 != a ? $0 : nil } ?? ids.first { $0 != a }
+        let group = [a, b].compactMap { $0 }
+        let hasLoad = data.stats["load_1m"] != nil
+        let hasTemp = group.contains { data.stats[$0+"_temp"] != nil }
+        let hasPower = group.contains { data.stats[$0+"_watts"] != nil }
+        let room = height - 20 - (ids.count > 2 ? 44 : 0)
+        let gpuCharts = a == nil ? 0 : 2 + (hasTemp ? 1 : 0) + (hasPower ? 1 : 0)
+        let heights = plotHeights(columns: columns, gpuCharts: gpuCharts, room: room)
+
+        let load = TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "系统负载（1 分钟）" : "System load (1 min)",
+                             primary: "load_1m", primaryLabel: zh ? "负载" : "Load", plotHeight: heights.host)
         row {
             TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "CPU（核）" : "CPU (cores)",
                       primary: "mine_cores", primaryLabel: zh ? "我的" : "Mine",
                       secondary: "total_used_cores", secondaryLabel: zh ? "总占用" : "Total",
-                      capacity: data.capacities["total_cores"] ?? Double(store.snapshot?.cpu.totalCores ?? 0))
+                      capacity: data.capacities["total_cores"] ?? Double(store.snapshot?.cpu.totalCores ?? 0),
+                      plotHeight: heights.host)
             TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "内存（GiB）" : "Memory (GiB)",
                       primary: "mem_mine_gb", primaryLabel: zh ? "我的 RSS" : "My RSS",
-                      secondary: "mem_used_gb", secondaryLabel: zh ? "总占用" : "Total",
-                      capacity: data.capacities["mem_total_gb"] ?? store.snapshot?.memory.totalGb ?? 0)
-            if columns.count != 2 { disk }
+                      secondary: "mem_used_gb", secondaryLabel: zh ? "总占用" : "Total", plotHeight: heights.host)
+            if hasLoad && columns != 2 { load }
         }
-        if columns.count == 2 { disk }
+        if hasLoad && columns == 2 { load }
         if let issue = gpuIssue(store.snapshot?.gpuStatus, zh), case .preset = store.trendWindow {
             Text(issue).font(.system(size: 13)).foregroundStyle(LFGN.danger)
         }
-        let ids = gpuIDs
-        let a = firstCard.flatMap { ids.contains($0) ? $0 : nil } ?? ids.first
-        let b = secondCard.flatMap { ids.contains($0) && $0 != a ? $0 : nil } ?? ids.first { $0 != a }
         if let a {
             if ids.count > 2 { comparison(ids, first: a, second: b) }
-            let group = [a, b].compactMap { $0 }
             let capacity = group.compactMap { data.capacities[$0+"_capacity"] }.max() ??
                 ((store.snapshot?.gpus ?? []).filter { group.contains($0.uuid ?? "") }.compactMap(\.totalMib).max() ?? 0) / 1024
+            let sensors = Group {
+                if hasTemp {
+                    deviceTrend(data, a, b, "_temp", zh ? "GPU 温度（°C）" : "GPU temperature (°C)",
+                                100, heights.gpu)
+                }
+                if hasPower {
+                    deviceTrend(data, a, b, "_watts", zh ? "GPU 功耗（W）" : "GPU power (W)",
+                                0, heights.gpu)
+                }
+            }
             row {
-                deviceTrend(data, a, b, "_pct", zh ? "GPU 利用率（%）" : "GPU usage (%)", 100)
-                deviceTrend(data, a, b, "_gib", zh ? "显存（GiB）" : "VRAM (GiB)", ceil(capacity))
+                deviceTrend(data, a, b, "_pct", zh ? "GPU 利用率（%）" : "GPU usage (%)", 100, heights.gpu)
+                deviceTrend(data, a, b, "_gib", zh ? "显存（GiB）" : "VRAM (GiB)", ceil(capacity), heights.gpu)
+                if columns != 2 { sensors }
             }
-        }
-        DisclosureGroup(isExpanded: $showSensors) {
-            if showSensors {
-                VStack(spacing: 14) {
-                    if data.stats["load_1m"] != nil {
-                        TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "系统负载（1 分钟）" : "System load (1 min)",
-                                  primary: "load_1m", primaryLabel: zh ? "负载" : "Load")
-                    }
-                    if let a {
-                        row {
-                            deviceTrend(data, a, b, "_temp", zh ? "GPU 温度（°C）" : "GPU temperature (°C)", 100)
-                            deviceTrend(data, a, b, "_watts", zh ? "GPU 功耗（W）" : "GPU power (W)", 0)
-                        }
-                    }
-                }.padding(.top, 10)
-            }
-        } label: {
-            Text(a == nil ? (zh ? "系统负载" : "System load") :
-                 (zh ? "负载、GPU 温度与功耗" : "Load, GPU temperature and power"))
-                .font(.system(size: 14, weight: .medium))
+            if columns == 2 && (hasTemp || hasPower) { row { sensors } }
         }
     }
 
@@ -302,14 +342,17 @@ struct TrendsView: View {
     }
 
     private func deviceTrend(_ data: HistoryResponse, _ a: String, _ b: String?, _ suffix: String,
-                             _ title: String, _ capacity: Double) -> some View {
+                             _ title: String, _ capacity: Double, _ plotHeight: CGFloat) -> some View {
         TrendCard(data: data, cursor: cursor, zh: zh, title: title,
                   primary: a + suffix, primaryLabel: label(a), secondary: b.map { $0 + suffix },
-                  secondaryLabel: b.map(label), capacity: capacity, gpuSlots: [a,b].compactMap { $0 }.compactMap { data.cards[$0] })
+                  secondaryLabel: b.map(label), capacity: capacity, gpuIndex: data.cards[a], plotHeight: plotHeight)
     }
 }
 
 private struct TrendCard: View {
+    static let inset: CGFloat = 12, gap: CGFloat = 6, titleHeight: CGFloat = 17, footerHeight: CGFloat = 55
+    static let overhead = 2 * (inset + gap) + titleHeight + footerHeight
+
     let data: HistoryResponse
     let cursor: TrendCursor
     let zh: Bool
@@ -318,127 +361,146 @@ private struct TrendCard: View {
     var secondary: String? = nil
     var secondaryLabel: String? = nil
     var capacity: Double = 0
-    var gpuSlots: [Int] = []
+    var gpuIndex: Int?
     var threshold: Double?
+    var plotHeight: CGFloat = 165
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if primary == "disk_free_gb" {
+            content
+        } else {
+            NativeCard(padding: Self.inset) { content }
+        }
+    }
+
+    private var content: some View {
         let stats = [data.stats[primary], secondary.flatMap { data.stats[$0] }].compactMap { $0 }
         let minValue = stats.compactMap(\.first).min() ?? 0
         let maxValue = stats.compactMap(\.last).max() ?? 0
-        let range = primary == "disk_free_gb" ? TrendValue.diskRange(minValue, maxValue) :
-            0...max(1, capacity, maxValue <= capacity ? capacity : ceil(maxValue*1.05))
-        let bounds = TrendScale(range, data: data)
-        let style = TrendStyle(primary: primary, secondary: secondary, gpuSlots: gpuSlots, threshold: threshold, zh: zh)
-        NativeCard(padding: 14) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(LFGN.ink)
-                    if let threshold, threshold > minValue, !stats.isEmpty {
-                        Spacer(minLength: 2)
-                        ThresholdLabel(limit: threshold, zh: zh)
-                    }
-                }.lineLimit(1).frame(height: 17)
-                if stats.isEmpty {
-                    Text(zh ? "暂无读数" : "No readings").foregroundStyle(LFGN.label)
-                        .frame(maxWidth: .infinity, minHeight: 230)
-                } else {
-                    GeometryReader { geo in
-                        let rect = bounds.rect(geo.size)
-                        StaticCurves(data: data, scale: bounds, style: style).equatable()
-                            .contentShape(Rectangle())
-                            .onContinuousHover { phase in
-                                switch phase {
-                                case .active(let p):
-                                    cursor.move(p.x-rect.minX, width: rect.width, source: primary, data: data)
-                                case .ended: cursor.clear(primary)
-                                }
-                            }
-                            .gesture(DragGesture(minimumDistance: 0).onChanged { event in
-                                cursor.move(event.location.x-rect.minX, width: rect.width, source: primary, data: data)
-                            }.onEnded { _ in cursor.clear(primary) })
-                    }.frame(height: 165)
-                    TrendFooter(data: data, style: style, primaryLabel: primaryLabel,
-                                secondaryLabel: secondaryLabel)
-                        .frame(height: 55, alignment: .top)
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-                .overlay {
-                    if !stats.isEmpty {
-                        Readout(data: data, cursor: cursor, scale: bounds, style: style,
-                                primaryLabel: primaryLabel, secondaryLabel: secondaryLabel)
-                            .allowsHitTesting(false)
-                    }
-                }
+        let range: ClosedRange<Double> = switch primary {
+        case "disk_free_gb": TrendValue.diskRange(minValue, maxValue)
+        case "mem_mine_gb": TrendValue.memoryRange(peak: maxValue)
+        default: 0...max(1, capacity, maxValue <= capacity ? capacity : ceil(maxValue*1.05))
         }
+        let bounds = TrendScale(range, data: data, intervals: primary == "mem_mine_gb" ? 5 : 4)
+        let style = TrendStyle(primary: primary, secondary: secondary, gpuIndex: gpuIndex, threshold: threshold, zh: zh)
+        return VStack(alignment: .leading, spacing: Self.gap) {
+            HStack {
+                Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(LFGN.ink)
+                if let threshold, !stats.isEmpty {
+                    Spacer(minLength: 2)
+                    ThresholdLabel(limit: threshold, zh: zh, crossed: threshold > minValue)
+                }
+            }.lineLimit(1).frame(height: Self.titleHeight)
+            if stats.isEmpty {
+                Text(zh ? "暂无读数" : "No readings").foregroundStyle(LFGN.label)
+                    .frame(maxWidth: .infinity, minHeight: plotHeight + Self.gap + Self.footerHeight)
+            } else {
+                GeometryReader { geo in
+                    let rect = bounds.rect(geo.size)
+                    StaticCurves(data: data, scale: bounds, style: style).equatable()
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case .active(let p):
+                                cursor.move(p.x-rect.minX, width: rect.width, source: primary, data: data)
+                            case .ended: cursor.clear(primary)
+                            }
+                        }
+                        .gesture(DragGesture(minimumDistance: 0).onChanged { event in
+                            cursor.move(event.location.x-rect.minX, width: rect.width, source: primary, data: data)
+                        }.onEnded { _ in cursor.clear(primary) })
+                }.frame(height: plotHeight)
+                TrendFooter(data: data, style: style, primaryLabel: primaryLabel, secondaryLabel: secondaryLabel)
+                    .frame(height: Self.footerHeight, alignment: .top)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+            .overlay {
+                if !stats.isEmpty {
+                    Readout(data: data, cursor: cursor, scale: bounds, style: style,
+                            primaryLabel: primaryLabel, secondaryLabel: secondaryLabel)
+                        .allowsHitTesting(false)
+                }
+            }
     }
+
 }
 
 private struct ThresholdLabel: View {
     let limit: Double
-    let zh: Bool
+    let zh, crossed: Bool
     var body: some View {
         HStack(spacing: 4) {
             HStack(spacing: 2) { ForEach(0..<3, id: \.self) { _ in Rectangle().frame(width: 4, height: 1) } }
-            Text(zh ? "当前阈值 \(Fmt.cores(limit))" : "Current limit \(Fmt.cores(limit))")
-        }.font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.danger)
+            Text(zh ? "阈值 \(Fmt.cores(limit)) GiB" : "Limit \(Fmt.cores(limit)) GiB")
+        }.font(.system(size: 12).monospacedDigit()).foregroundStyle(crossed ? LFGN.danger : LFGN.label)
             .help(zh ? "按当前阈值标记低于此值的读数。" : "Readings below the current threshold are marked in red.")
     }
 }
 
 struct StorageTrend: View {
-    let data: HistoryResponse
-    let threshold: Double?
-    let zh: Bool
+    let store: MonitorStore
+    let plotHeight: CGFloat
+    @State private var cursor = TrendCursor()
 
     var body: some View {
-        let key = "disk_free_gb"
-        let stats = data.stats[key]
-        let range = TrendValue.diskRange(stats?.first ?? 0, stats?.last ?? 0)
-        let scale = TrendScale(range, data: data, compact: true)
-        let style = TrendStyle(primary: key, threshold: threshold, zh: zh)
-        StaticCurves(data: data, scale: scale, style: style).equatable()
+        let zh = store.zh
+        VStack(alignment: .leading, spacing: 8) {
+            if let error = store.historyError {
+                Text(error).font(.system(size: 12)).foregroundStyle(LFGN.danger).lineLimit(2).help(error)
+            }
+            if let data = store.plot {
+                TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "剩余空间（GiB）" : "Free space (GiB)",
+                          primary: "disk_free_gb", primaryLabel: zh ? "剩余" : "Free",
+                          threshold: store.diskThreshold, plotHeight: plotHeight)
+                Text(zh ? "最近 7 天" : "Last 7 days").font(.system(size: 12)).foregroundStyle(LFGN.label)
+            } else if store.loadingHistory {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: plotHeight)
+            } else if store.historyError == nil {
+                Text(zh ? "暂无读数" : "No readings").foregroundStyle(LFGN.label)
+            }
+        }.onChange(of: store.plot?.id) { cursor.refresh(store.plot) }
     }
 }
 
 private struct TrendStyle: Equatable {
     let primary: String
     var secondary: String?
-    var gpuSlots: [Int] = []
+    var gpuIndex: Int?
     var threshold: Double?
     let zh: Bool
 
-    // A lone odd-numbered card keeps its violet dashed line. UUID remains
-    // the series key even when two historical cards have shared a slot.
-    var primaryDashed: Bool { gpuSlots.first.map { !$0.isMultiple(of: 2) } ?? false }
-    var secondaryDashed: Bool { !gpuSlots.isEmpty && !primaryDashed }
-    var ink: Color { gpuSlots.first.map(LFGN.gpu) ?? LFGN.ink }
-    var other: Color { gpuSlots.dropFirst().first.map(LFGN.gpu) ?? LFGN.series }
+    // Preserve the line style of GPU 1 when viewed alone. The two compared
+    // UUIDs always use distinct strokes, even when they shared a slot.
+    var primaryDashed: Bool { gpuIndex.map { !$0.isMultiple(of: 2) } ?? false }
+    var secondaryDashed: Bool { gpuIndex != nil && !primaryDashed }
+    var primaryColor: Color { primaryDashed ? LFGN.series : LFGN.ink }
+    var secondaryColor: Color { primaryDashed ? LFGN.ink : LFGN.series }
 }
 
 private struct TrendScale: Equatable {
+    static let axisWidth: CGFloat = 44, axisHeight: CGFloat = 33
     let low, high, start, end: Double
     let ticks: [Double]
     let left: CGFloat
-    let compact: Bool
 
-    init(_ range: ClosedRange<Double>, data: HistoryResponse, compact: Bool = false) {
+    init(_ range: ClosedRange<Double>, data: HistoryResponse, intervals: Double = 4) {
         low = range.lowerBound
         high = range.upperBound
         start = data.start
         end = data.end
-        self.compact = compact
-        let step = (high - low) / 4
+        let step = (high - low) / intervals
         let magnitude = pow(10.0, floor(log10(step)))
         let tick = ([1.0, 2.0, 2.5, 5.0, 10.0].first { $0 * magnitude >= step } ?? 10) * magnitude
         ticks = Array(stride(from: ceil(low / tick) * tick, through: high + tick * 0.001, by: tick))
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         let widest = ticks.map { (Fmt.cores($0) as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
-        left = compact ? 3 : max(40, ceil(widest) + 9)
+        left = max(Self.axisWidth - 4, ceil(widest) + 9)
     }
 
     func rect(_ size: CGSize) -> CGRect {
-        let top: CGFloat = compact ? 21 : 9
-        return CGRect(x: left, y: top, width: max(1, size.width - left - 4), height: max(1, size.height - top - 24))
+        CGRect(x: left, y: 9, width: max(1, size.width - left - 4),
+               height: max(1, size.height - Self.axisHeight))
     }
     func x(_ ts: Double, in rect: CGRect) -> CGFloat {
         rect.minX + (ts-start)/max(end-start, 1) * rect.width
@@ -471,11 +533,11 @@ private struct StaticCurves: View, Equatable {
                                style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
             }
             if let key = style.secondary, !style.secondaryDashed {
-                draw(key, color: style.other, dashed: false, context: &context, rect: rect)
+                draw(key, color: style.secondaryColor, dashed: false, context: &context, rect: rect)
             }
-            draw(style.primary, color: style.ink, dashed: style.primaryDashed, context: &context, rect: rect)
+            draw(style.primary, color: style.primaryColor, dashed: style.primaryDashed, context: &context, rect: rect)
             if let key = style.secondary, style.secondaryDashed {
-                draw(key, color: style.other, dashed: true, context: &context, rect: rect)
+                draw(key, color: style.secondaryColor, dashed: true, context: &context, rect: rect)
             }
         }
     }
@@ -487,27 +549,8 @@ private struct StaticCurves: View, Equatable {
             grid.move(to: CGPoint(x: r.minX,y: y))
             grid.addLine(to: CGPoint(x: r.maxX,y: y))
             ctx.stroke(grid, with: .color(LFGN.line), lineWidth: 0.6)
-            if !scale.compact {
-                let label = Text(Fmt.cores(value)).font(.system(size: 12).monospacedDigit()).foregroundColor(LFGN.label)
-                ctx.draw(label, at: CGPoint(x: r.minX-6, y: y), anchor: .trailing)
-            }
-        }
-        if scale.compact {
-            let y = r.maxY + 16
-            let end = Date(timeIntervalSince1970: scale.end)
-            let recent = abs(end.timeIntervalSinceNow) < 120
-            let labels = recent ? (style.zh ? ["24 小时前", "12 小时前", "现在"] : ["24h ago", "12h ago", "Now"]) :
-                [-86400, -43200, 0].map { Fmt.shortClock(end.addingTimeInterval($0)) }
-            ctx.draw(text(labels[0]), at: CGPoint(x: r.minX, y: y), anchor: .leading)
-            ctx.draw(text(labels[1]), at: CGPoint(x: r.midX, y: y))
-            ctx.draw(text(labels[2]), at: CGPoint(x: r.maxX, y: y), anchor: .trailing)
-            ctx.draw(text((style.zh ? "最高 " : "Peak ") + Fmt.cores(data.stats[style.primary]?.last) + " GiB"),
-                     at: CGPoint(x: r.minX, y: 8), anchor: .leading)
-            if let limit = style.threshold {
-                let caption = style.zh ? "当前阈值 \(Fmt.cores(limit)) GiB" : "\(Fmt.cores(limit)) GiB threshold"
-                ctx.draw(text(caption), at: CGPoint(x: r.maxX, y: 8), anchor: .trailing)
-            }
-            return
+            let label = Text(Fmt.cores(value)).font(.system(size: 12).monospacedDigit()).foregroundColor(LFGN.label)
+            ctx.draw(label, at: CGPoint(x: r.minX-6, y: y), anchor: .trailing)
         }
         let span = scale.end - scale.start
         let start = Date(timeIntervalSince1970: scale.start)
@@ -518,26 +561,34 @@ private struct StaticCurves: View, Equatable {
         let clock = span <= 86400 || !crossesDay
         let format = DateFormatter()
         format.dateFormat = clock ? "HH:mm" : (span > 31536000 ? "yy/MM" : "MM/dd")
-        func label(_ date: Date, endpoint: Bool) -> String {
+        func label(_ date: Date, endpoint: Bool, numeric: Bool = false) -> String {
             let value = format.string(from: date)
             guard clock, crossesDay, endpoint else { return value }
-            if calendar.isDateInToday(date) { return (style.zh ? "今天 " : "Today ") + value }
-            if calendar.isDateInYesterday(date) { return (style.zh ? "昨天 " : "Yesterday ") + value }
+            if !numeric {
+                if calendar.isDateInToday(date) { return (style.zh ? "今天 " : "Today ") + value }
+                if calendar.isDateInYesterday(date) { return (style.zh ? "昨天 " : "Yesterday ") + value }
+            }
             let parts = calendar.dateComponents([.month, .day], from: date)
             return String(format: "%02d/%02d ", parts.month ?? 0, parts.day ?? 0) + value
         }
+        var labelSize: CGFloat = 12
         func text(_ value: String) -> Text {
-            Text(value).font(.system(size: 12).monospacedDigit()).foregroundColor(LFGN.label)
+            Text(value).font(.system(size: labelSize).monospacedDigit()).foregroundColor(LFGN.label)
         }
-        // Treat the first and last ticks as fixed, then fit intermediate labels
-        // between them. A narrow card still identifies both sides of midnight.
-        let left = label(start, endpoint: true), right = label(last, endpoint: true)
-        let y = r.maxY + 16
-        ctx.draw(text(left), at: CGPoint(x: r.minX, y: y), anchor: .leading)
-        ctx.draw(text(right), at: CGPoint(x: r.maxX, y: y), anchor: .trailing)
         func width(_ value: String) -> CGFloat {
             ctx.resolve(text(value)).measure(in: CGSize(width: 500, height: 20)).width
         }
+        // Treat the first and last ticks as fixed, then fit intermediate labels
+        // between them. A narrow card still identifies both sides of midnight.
+        var left = label(start, endpoint: true), right = label(last, endpoint: true)
+        if clock && crossesDay && width(left) + width(right) + 10 > r.width {
+            left = label(start, endpoint: true, numeric: true)
+            right = label(last, endpoint: true, numeric: true)
+            if width(left) + width(right) + 10 > r.width { labelSize = 11 }
+        }
+        let y = r.maxY + 16
+        ctx.draw(text(left), at: CGPoint(x: r.minX, y: y), anchor: .leading)
+        ctx.draw(text(right), at: CGPoint(x: r.maxX, y: y), anchor: .trailing)
         let middleWidth = width(clock ? "00:00" : "00/00")
         let inset = max(width(left), width(right)) + middleWidth/2 + 6
         let divisions = max(1, min(4, Int(r.width / inset)))
@@ -603,11 +654,11 @@ private struct StaticCurves: View, Equatable {
             }
             previous = pt
         }
-        if scale.compact, let pt = previous {
+        if style.primary == "disk_free_gb", let pt = previous {
             dots.addEllipse(in: CGRect(x: pt.x - 3, y: pt.y - 3, width: 6, height: 6))
         }
         finishLine()
-        if style.gpuSlots.isEmpty { context.fill(fill, with: .color(color.opacity(0.065))) }
+        if style.gpuIndex == nil { context.fill(fill, with: .color(color.opacity(0.065))) }
         let opacity = Double(spikesCount) > rect.width*0.4 ? 0.24 : 0.82
         let stroke = StrokeStyle(lineWidth: dashed ? 1.9 : 1.6, lineCap: dashed ? .butt : .round,
                                  lineJoin: .round, dash: dashed ? [6, 4] : [])
@@ -667,7 +718,11 @@ private final class ReadoutView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let model, let i = model.cursor.selection(model.data) else { return }
         let point = model.data.points[i], style = model.style
-        let rect = model.scale.rect(CGSize(width: bounds.width, height: 165)).offsetBy(dx: 0, dy: 27)
+        let plotTop = TrendCard.titleHeight + TrendCard.gap
+        let footerHeight = TrendCard.footerHeight
+        let top = bounds.height - footerHeight
+        let size = CGSize(width: bounds.width, height: top - TrendCard.gap - plotTop)
+        let rect = model.scale.rect(size).offsetBy(dx: 0, dy: plotTop)
         let x = model.scale.x(point.ts, in: rect)
         let rule = NSBezierPath()
         rule.move(to: CGPoint(x: x, y: rect.minY))
@@ -676,9 +731,15 @@ private final class ReadoutView: NSView {
         NSColor(LFGN.label).setStroke()
         rule.stroke()
 
-        let top = bounds.height - 55
         NSColor(LFGN.surface).setFill()
-        NSRect(x: -1, y: top-2, width: bounds.width+2, height: 59).fill()
+        NSRect(x: -1, y: top-2, width: bounds.width+2, height: footerHeight+4).fill()
+        let disk = style.primary == "disk_free_gb"
+        if disk {
+            let stamp = if let from = point.first, let to = point.last {
+                Fmt.fullStamp(from) + " – " + Fmt.fullStamp(to)
+            } else { Fmt.fullStamp(point.ts) }
+            text(stamp, y: top+6, x: 0)
+        }
 
         func row(_ key: String, _ label: String, _ color: Color, _ secondary: Bool) {
             let sample = model.data.series[key]?[i]
@@ -689,7 +750,7 @@ private final class ReadoutView: NSView {
                 NSColor(value < (style.threshold ?? -.infinity) ? LFGN.danger : color).setFill()
                 NSBezierPath(ovalIn: CGRect(x: x-size/2, y: y-size/2, width: size, height: size)).fill()
             }
-            let y = top + (style.secondary == nil ? 19 : (secondary ? 32 : 6))
+            let y = top + (disk || secondary ? 32 : (style.secondary == nil ? 19 : 6))
             NSColor(color).setFill()
             if secondary ? style.secondaryDashed : style.primaryDashed {
                 CGRect(x: 0, y: y+6.5, width: 6, height: 2).fill()
@@ -713,9 +774,9 @@ private final class ReadoutView: NSView {
         }
 
         if let label = model.secondaryLabel, let key = style.secondary {
-            row(key, label, style.other, true)
+            row(key, label, style.secondaryColor, true)
         }
-        row(style.primary, model.primaryLabel, style.ink, false)
+        row(style.primary, model.primaryLabel, style.primaryColor, false)
     }
 
     private func text(_ string: String, y: CGFloat, x: CGFloat? = nil, available: CGFloat? = nil) {
@@ -743,13 +804,13 @@ private struct TrendFooter: View {
         Grid(alignment: .trailing, horizontalSpacing: 8, verticalSpacing: 5) {
             GridRow {
                 Color.clear.frame(height: 1).gridCellUnsizedAxes(.horizontal)
-                Text(zh ? "最低" : "Min")
-                Text(zh ? "平均" : "Avg")
-                Text(zh ? "最高" : "Max")
+                Text(zh ? "最低" : "Min").frame(minWidth: 34, alignment: .trailing)
+                Text(zh ? "平均" : "Avg").frame(minWidth: 34, alignment: .trailing)
+                Text(zh ? "最高" : "Max").frame(minWidth: 34, alignment: .trailing)
             }.foregroundStyle(LFGN.label)
-            row(primaryLabel, style.primary, style.ink, style.primaryDashed)
+            row(primaryLabel, style.primary, style.primaryColor, style.primaryDashed)
             if let label = secondaryLabel, let key = style.secondary {
-                row(label, key, style.other, style.secondaryDashed)
+                row(label, key, style.secondaryColor, style.secondaryDashed)
             }
         }
         .font(.system(size: 12).monospacedDigit())

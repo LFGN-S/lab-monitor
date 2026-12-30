@@ -212,6 +212,8 @@ final class MonitorStore {
     private(set) var plot: HistoryResponse?
     private(set) var loadingHistory = false
     private(set) var workflowPage: WorkflowPage?
+    private(set) var recentWorkflows: [RecentWorkflow] = []
+    private(set) var lastCompleted: RecentWorkflow?
     private(set) var taskFilter = "all"
     private(set) var historyQuery = ""
     private(set) var taskDates: CalendarRange?
@@ -252,7 +254,7 @@ final class MonitorStore {
             if case .preset(let range) = trendWindow, !demoMode {
                 UserDefaults.standard.set(range.rawValue, forKey: "lm.range")
             }
-            requestRange()
+            if selectedSection == .trends { requestRange() }
         }
     }
     var zh: Bool {
@@ -444,6 +446,8 @@ final class MonitorStore {
         requestID = nil
         loadingHistory = false
         workflowPage = nil
+        recentWorkflows = []
+        lastCompleted = nil
         workflowTarget = nil
         taskPageIndex = 0
         taskFilter = "all"
@@ -533,7 +537,7 @@ final class MonitorStore {
             }
             if msg.scanned == true { isScanningDisk = false }
             onStateUpdated?(data)
-            if msg.sampled == true && data.ok && (displayWindow != nil || selectedSection == .workflows) {
+            if msg.sampled == true && data.ok && selectedSection != .users {
                 updatePage()
             }
         }
@@ -549,12 +553,15 @@ final class MonitorStore {
         if let id = msg.requestID, id == requestID {
             loadingHistory = false
             historyError = msg.historyError
+            if selectedSection == .overview { lastCompleted = msg.lastCompleted }
             if let data = msg.history, let window = displayWindow {
                 plots[window] = CachedPlot(data: data, sampledAt: requestedAt, pixels: pixels,
                                            closedRange: requestedClosedRange, revision: requestedRevision)
                 plot = data
             }
-            if let page = msg.workflows {
+            if selectedSection == .workflows && taskView == .current {
+                recentWorkflows = msg.workflows?.rows ?? []
+            } else if let page = msg.workflows {
                 workflowPage = page
                 taskPageIndex = page.page
             }
@@ -663,16 +670,18 @@ final class MonitorStore {
         plots = [:]
         plot = nil
         workflowPage = nil
+        recentWorkflows = []
+        lastCompleted = nil
         taskPageIndex = 0
         try? worker?.send("pruned")
         requestRange()
     }
 
-    // Storage shares the 24h cache without changing the user's Trends selection.
+    // Reuse matching plots without changing the other page's time range.
     private var displayWindow: TrendWindow? {
         switch selectedSection {
         case .trends: return trendWindow
-        case .storage: return .preset(.hours24)
+        case .storage: return .preset(.days7)
         default: return nil
         }
     }
@@ -708,11 +717,15 @@ final class MonitorStore {
                 requestedRevision = state?.revision
                 request = window.request(pixels: pixels)
             }
+        } else if dashboardVisible && selectedSection == .workflows && taskView == .current && snapshot != nil {
+            request = HistoryRequest(kind: "tasks", page: 0, status: "all", preview: true)
         } else if dashboardVisible && selectedSection == .workflows && taskView == .history {
             request = HistoryRequest(kind: "tasks", page: taskPageIndex,
                                      start: taskDates?.start.timeIntervalSince1970,
                                      end: taskDates?.end.timeIntervalSince1970, status: taskFilter,
                                      query: historyQuery, targets: outcomeTargets, runs: notifiedRuns)
+        } else if dashboardVisible && selectedSection == .overview && snapshot?.hasNoActiveTasks == true {
+            request = HistoryRequest(kind: "lastCompleted")
         }
         guard let request else {
             if pending { try? worker.send(HistoryRequest(kind: "cancel")) }

@@ -28,16 +28,6 @@ enum LFGN {
     static let controlLine = dynamic(light: 0x8C8C87, dark: 0x91938F)
     static let gold        = dynamic(light: 0xA8834E, dark: 0xD7AF74)
     static let series      = dynamic(light: 0xA07437, dark: 0xE1AF67)
-    static let gpuBlue     = dynamic(light: 0x2B5F93, dark: 0x83BFFC)
-    static let gpuViolet   = dynamic(light: 0x8757AA, dark: 0xD6A4F4)
-    static func gpu(_ slot: Int) -> Color {
-        switch slot % 4 {
-        case 0: return gpuBlue
-        case 1: return gpuViolet
-        case 2: return dynamic(light: 0x187670, dark: 0x6ED8CE)
-        default: return dynamic(light: 0x5656AF, dark: 0xB6B5FF)
-        }
-    }
     static let online      = dynamic(light: 0x327458, dark: 0x83C7A2)
     static let warning     = dynamic(light: 0x9A5808, dark: 0xF4B961)
     static let danger      = dynamic(light: 0x9C4335, dark: 0xFF9985)
@@ -46,7 +36,6 @@ enum LFGN {
 // MARK: - Native Card (LFGN Paper + Crisp Hairline)
 
 struct NativeCard<Content: View>: View {
-    var accentBorder: Color? = nil
     var leftAccent: Color? = nil
     var padding: CGFloat = 15
     var fillHeight: Bool = false
@@ -74,10 +63,7 @@ struct NativeCard<Content: View>: View {
             }
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(
-                        accentBorder ?? LFGN.line,
-                        lineWidth: accentBorder == nil ? 0.75 : 1.0
-                    )
+                    .strokeBorder(LFGN.line, lineWidth: 0.75)
             )
     }
 }
@@ -124,42 +110,96 @@ struct QuietBadge: View {
     }
 }
 
-// MARK: - Segmented Resource Bar
+// MARK: - Resource and progress bars
 
-struct BarSegment {
-    let fraction: Double
-    let color: Color
-}
-
-struct SegmentedResourceBar: View {
-    let segments: [BarSegment]
+struct ResourceBar: View {
+    let percent: Double
+    var color: Color = LFGN.ink
     var height: CGFloat = 6
 
     var body: some View {
         GeometryReader { geo in
-            let totalWidth = max(0, geo.size.width)
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: height / 2, style: .continuous)
-                    .fill(LFGN.line)
-                HStack(spacing: 1) {
-                    ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
-                        let clamped = max(0, min(1, seg.fraction))
-                        if clamped > 0.002 {
-                            Rectangle()
-                                .fill(seg.color)
-                                .frame(width: max(2, totalWidth * clamped))
-                        }
+            let fraction = max(0, min(1, percent / 100))
+            LFGN.line
+                .overlay(alignment: .leading) {
+                    if fraction > 0 {
+                        color.frame(width: max(1, geo.size.width * fraction))
                     }
-                    Spacer(minLength: 0)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: height / 2, style: .continuous))
-            }
+                .clipShape(Capsule())
         }
         .frame(height: height)
+        .accessibilityHidden(true)
     }
 }
 
-// MARK: - Task and disclosure headers
+// Focus the reading area before its buttons. Keeping keyboard focus in the
+// presentation lets Escape close just the innermost popover.
+struct InspectorFocus: ViewModifier {
+    @FocusState private var reading: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .focusable()
+            .focused($reading)
+            .focusEffectDisabled(reading)
+            .onAppear { reading = true }
+            .background {
+                Color.clear.contentShape(Rectangle()).onTapGesture { reading = true }
+            }
+    }
+}
+
+// MARK: - Search and table headers
+
+struct MonitorSearchField: View {
+    let prompt: String
+    @Binding var text: String
+    let zh: Bool
+    @Binding var browsing: Bool
+    @FocusState private var focused: Bool
+
+    init(_ prompt: String, text: Binding<String>, zh: Bool, browsing: Binding<Bool> = .constant(false)) {
+        self.prompt = prompt
+        self._text = text
+        self.zh = zh
+        self._browsing = browsing
+    }
+
+    private func clear() {
+        text = ""
+        browsing = false
+        focused = false
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Button {
+                browsing = true
+                focused = true
+            } label: {
+                Image(systemName: "magnifyingglass").frame(width: 16, height: 20)
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .accessibilityLabel(prompt).help(prompt + " (⌘F)")
+            TextField(prompt, text: $text)
+                .textFieldStyle(.plain).focused($focused)
+                .foregroundStyle(LFGN.ink).accessibilityLabel(prompt)
+                .simultaneousGesture(TapGesture().onEnded { browsing = true })
+                .onExitCommand(perform: clear)
+            if !text.isEmpty || browsing {
+                Button(action: clear) {
+                    Image(systemName: "xmark.circle.fill").frame(width: 16, height: 20)
+                }.accessibilityLabel(zh ? "清除搜索" : "Clear search")
+            }
+        }
+        .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(LFGN.label)
+        .padding(.horizontal, 7).frame(minWidth: 132, idealWidth: 170, maxWidth: 170, minHeight: 28)
+        .background(LFGN.surface, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6)
+            .strokeBorder(focused ? LFGN.series : LFGN.line, lineWidth: focused ? 1.25 : 1))
+    }
+}
 
 struct DisclosureArrow: View {
     let open: Bool
@@ -412,6 +452,7 @@ struct MonitorPicker<Value: Hashable>: View {
     @Binding var selection: Value
     let options: [(Value, String)]
     var expanded = false
+    var inline = false
     @FocusState private var focusedOption: Value?
     @State private var keyboardFocus = false
 
@@ -428,10 +469,10 @@ struct MonitorPicker<Value: Hashable>: View {
                         Text(option.1).fontWeight(.semibold).hidden()
                         Text(option.1).fontWeight(active ? .semibold : .regular)
                     }
-                    .font(.system(size: 13))
+                    .font(.system(size: inline ? 12 : 13))
                     .lineLimit(1)
                     .foregroundStyle(active ? LFGN.ink : LFGN.secondary)
-                    .padding(.horizontal, expanded ? 3 : 10).frame(height: 26)
+                    .padding(.horizontal, expanded ? 3 : inline ? 8 : 10).frame(height: 26)
                     .frame(maxWidth: expanded ? .infinity : nil)
                     .background(active ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                     .contentShape(Rectangle())
@@ -453,9 +494,11 @@ struct MonitorPicker<Value: Hashable>: View {
             keyboardFocus = focusedOption != nil && event?.type == .keyDown && event?.modifierFlags.contains(.command) == false
         }
         .fixedSize(horizontal: !expanded, vertical: true)
-        .padding(3)
-        .background(LFGN.surface, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(LFGN.line))
+        .padding(inline ? 0 : 3)
+        .background(inline ? Color.clear : LFGN.surface, in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            if !inline { RoundedRectangle(cornerRadius: 8).strokeBorder(LFGN.line) }
+        }
     }
 }
 

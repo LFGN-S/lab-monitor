@@ -20,8 +20,8 @@ struct StorageView: View {
                 StatusBanner(store: store)
                 if store.snapshot != nil || store.state?.diskScan != nil || store.plot != nil {
                     layout {
-                        sharedStorage(rowCount: items.count)
-                            .frame(width: sideBySide ? min(400, width * 0.355) : nil)
+                        sharedStorage(directoryCount: items.count)
+                            .frame(width: sideBySide ? min(430, width * 0.41) : nil)
                         personalStorage(items, total: total)
                     }.opacity(store.isStale ? 0.72 : 1)
                 } else if store.isConnecting {
@@ -48,83 +48,55 @@ struct StorageView: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func sharedStorage(rowCount: Int) -> some View {
+    private func sharedStorage(directoryCount: Int) -> some View {
+        let tableHeight = 37 + CGFloat(directoryCount) * 35
+        let graphHeight = sideBySide ? min(232, max(138, tableHeight - 310)) : 152
         let disk = store.snapshot?.disk
         let time = store.snapshot.map { (zh ? "采样于 " : "Sampled at ") + Fmt.stamp($0.timestamp) }
-        let horizontal = !sideBySide && width >= 625
-        let layout = horizontal ? AnyLayout(HStackLayout(spacing: 20))
-                                : AnyLayout(VStackLayout(alignment: .leading, spacing: 18))
-        let height = sideBySide ? max(394, 37 + CGFloat(rowCount) * 35) : 0
         return VStack(alignment: .leading, spacing: 16) {
             heading(zh ? "共享存储" : "Shared storage", path: disk?.mount ?? store.profile?.mount ?? "—", time: time)
-            NativeCard(padding: 20) {
-                layout {
-                    if let disk, disk.available != false {
-                        VStack(alignment: .leading, spacing: 12) {
+            NativeCard(padding: 18) {
+                VStack(alignment: .leading, spacing: 11) {
+                    if let disk {
+                        if disk.available == false {
+                            Label(disk.unavailable(zh), systemImage: "internaldrive").foregroundStyle(LFGN.danger)
+                        } else {
                             volume(disk)
-                            if sideBySide { Spacer(minLength: 4) }
+                            ResourceBar(percent: disk.usedPct)
+                                .accessibilityLabel(disk.usageLabel)
                             HStack {
                                 Text(zh ? "已用 / 总容量" : "Used / Total").foregroundStyle(LFGN.label)
                                 Spacer(minLength: 2)
                                 Text("\(Fmt.gib(disk.usedGb)) / \(Fmt.gib(disk.totalGb))").fontWeight(.medium)
                             }.font(.system(size: 13).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.88)
-                            if horizontal { Divider(); changes(disk) }
+                                .help(zh ? "已用 \(disk.usageLabel)" : "\(disk.usageLabel) used")
+                            Divider()
+                            changes(disk)
                         }
-                        .frame(width: horizontal ? 265 : nil)
-                    } else if let disk {
-                        Label(disk.unavailable(zh), systemImage: "internaldrive").foregroundStyle(LFGN.danger)
+                        Divider()
                     }
-                    if disk != nil { Divider() }
-                    VStack(spacing: 8) {
-                        HStack {
-                            Text(zh ? "剩余空间" : "Free space").font(.system(size: 14, weight: .semibold))
-                            Spacer()
-                            Text(zh ? "过去 24 小时" : "Last 24 hours")
-                                .font(.system(size: 12)).foregroundStyle(LFGN.label)
-                        }
-                        trend.frame(height: sideBySide ? 175 : 127)
-                        if let error = store.historyError {
-                            Text(error).font(.system(size: 12)).foregroundStyle(LFGN.danger).lineLimit(2).help(error)
-                        }
-                    }
-                    if !horizontal, let disk, disk.available != false {
-                        if sideBySide { Spacer(minLength: 2) }
-                        changes(disk)
-                    }
-                }
-                .frame(minHeight: max(0, height - 40), alignment: .topLeading)
-                .foregroundStyle(LFGN.ink)
+                    StorageTrend(store: store, plotHeight: graphHeight)
+                }.foregroundStyle(LFGN.ink)
             }
         }
     }
 
     private func volume(_ disk: DiskMetrics) -> some View {
         let free = Fmt.gib(disk.freeGb).split(separator: " ")
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(String(free.first ?? "—")).font(.system(size: sideBySide ? 45 : 36, weight: .semibold).monospacedDigit())
-                Text(String(free.last ?? "") + (zh ? " 可用" : " free"))
-                    .font(.system(size: 18, weight: .medium)).foregroundStyle(LFGN.secondary)
-            }.lineLimit(1).minimumScaleFactor(0.8)
+        let reading = HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Text(String(free.first ?? "—")).font(.system(size: 40, weight: .semibold).monospacedDigit())
+            Text(String(free.last ?? "") + (zh ? " 可用" : " free"))
+                .font(.system(size: 17, weight: .medium)).foregroundStyle(LFGN.secondary)
+        }.lineLimit(1)
+        return Group {
             if disk.alert {
-                let difference = store.diskThreshold.map { delta -> String in
-                    let value = delta - disk.freeGb
-                    return value < 0.1 ? "<0.1 GiB" : Fmt.gib(value)
-                }
-                let message = difference.map { zh ? "低于告警阈值 \($0)" : "\($0) below the alert threshold" }
-                Label(message ?? (zh ? "剩余空间紧张" : "Low free space"), systemImage: "exclamationmark.triangle.fill")
+                let warning = Text(disk.alertDescription(limit: store.diskThreshold, zh: zh))
                     .font(.system(size: 13, weight: .medium)).foregroundStyle(LFGN.danger)
-            }
-        }
-    }
-
-    @ViewBuilder private var trend: some View {
-        if let plot = store.plot, plot.stats["disk_free_gb"]?.isEmpty == false {
-            StorageTrend(data: plot, threshold: store.diskThreshold, zh: zh)
-        } else if store.loadingHistory {
-            ProgressView().controlSize(.small)
-        } else {
-            Text(zh ? "暂无读数" : "No readings").foregroundStyle(LFGN.label)
+                ViewThatFits(in: .horizontal) {
+                    HStack { reading.fixedSize(); Spacer(minLength: 8); warning.fixedSize() }
+                    VStack(alignment: .leading, spacing: 4) { reading; warning }
+                }
+            } else { reading }
         }
     }
 

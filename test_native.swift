@@ -70,6 +70,8 @@ enum NativeChecks {
         precondition(TrendValue.diskRange(99_950, 100_000) == 99_945...100_005)
         precondition(TrendValue.diskRange(0, 0) == 0...2)
         precondition(TrendValue.diskRange(480, 480) == 479...481)
+        precondition(TrendValue.memoryRange(peak: 457) == 0...500)
+        precondition(TrendValue.memoryRange(peak: 0) == 0...1)
         let devices = try JSONDecoder().decode([GPUMetrics].self, from: Data("""
         [{"index":0,"name":"GPU","util_pct":0,"used_mib":32000,"total_mib":32000},
          {"index":1,"name":"GPU","used_mib":0,"total_mib":32000},
@@ -137,6 +139,9 @@ enum NativeChecks {
         precondition(partial.ruleText(failed: false, detail: false) == nil)
         precondition(partial.ruleText(failed: true, detail: true) == "render")
         let current = CurrentTasks(workflows: [a,b], rows: processes)
+        precondition(current.processes(matching: "", searching: false).map(\.pid) == [11])
+        precondition(current.processes(matching: "", searching: true).map(\.pid) == [11,12])
+        precondition(current.processes(matching: "12", searching: false).map(\.pid) == [12])
         precondition(current.members[a.id]?.map(\.pid) == [9] && current.other.map(\.pid) == [11,12])
         precondition(current.workflows(matching: "INDEX").map(\.id) == [a.id])
         precondition(current.workflows(matching: "9").map(\.id) == [a.id])
@@ -234,8 +239,14 @@ enum NativeChecks {
               hours=$(printf '%s' "$command" | sed -n 's/.*"hours":\\([0-9]*\\).*/\\1/p')
               echo '{"requestID":"'"$id"'","history":{"start":0,"end":'"$((hours * 3600))"',"points":[],"cards":{},"stats":{}}}'
               ;;
+            *preview*)
+              echo '{"requestID":"'"$id"'","workflows":{"status":"all","rows":[{"status":"failed","name":"recent","ended":75}],"total":147,"page":0,"limit":5}}'
+              ;;
             *tasks*)
               echo '{"requestID":"'"$id"'","workflows":{"status":"all","rows":[],"total":147,"page":0,"limit":20}}'
+              ;;
+            *lastCompleted*)
+              echo '{"requestID":"'"$id"'","lastCompleted":{"status":"completed","name":"prior","ended":42}}'
               ;;
             *) echo '{"event":"still-live"}';;
           esac
@@ -275,11 +286,16 @@ enum NativeChecks {
             if store.plot != nil { break }
             try await Task.sleep(for: .milliseconds(10))
         }
-        precondition(store.plot?.end == 86400 && store.trendWindow == .preset(.days90))
+        precondition(store.plot?.end == 7 * 86400 && store.trendWindow == .preset(.days90))
+        let diskWeek = store.plot?.id
+        store.selectedSection = .trends
+        precondition(store.plot?.id == cached && !store.loadingHistory)
+        store.selectedSection = .storage
+        precondition(store.plot?.id == diskWeek && !store.loadingHistory)
         let session = store.session
         var renamed = store.preferences
         renamed.profiles[0].name = "Renamed"
-        precondition(store.save(renamed) && store.session == session && store.plot?.end == 86400)
+        precondition(store.save(renamed) && store.session == session && store.plot?.end == 7 * 86400)
         store.showResults()
         for _ in 0..<200 {
             if store.workflowPage != nil { break }
@@ -288,9 +304,35 @@ enum NativeChecks {
         precondition(store.workflowPage?.pageCount == 8)
         store.selectedSection = .trends
         precondition(store.plot?.id == cached && !store.loadingHistory)
+        store.state = try JSONDecoder().decode(MonitorState.self, from: Data(#"""
+        {"demo":true,"ok":true,"stale":false,"snapshot":{
+          "timestamp":100,"hostname":"example","user":"demo","load_avg":[],"uptime_s":100,
+          "cpu":{"total_cores":8,"idle_cores":6,"mine_cores":0,"others_cores":2},
+          "memory":{"total_gb":128,"mine_gb":0,"free_gb":96},
+          "disk":{"mount":"/home","total_gb":158600,"free_gb":113,"used_gb":158487,
+                  "used_pct":99.93,"free_pct":0.07,"threshold":200,"alert":true},
+          "workflows":[],"otherCount":0}}
+        """#.utf8))
+        let reading = store.snapshot!
+        precondition(reading.cpu.effectiveBusyPct == 25 && reading.memory.usedPct == 25)
+        precondition(reading.disk.usageLabel == "99.93%")
+        precondition(reading.disk.alertDescription(limit: store.diskThreshold, zh: false) == "87 GiB below limit")
+        store.dashboardVisible = false
         store.selectedSection = .overview
+        precondition(store.lastCompleted == nil && !store.loadingHistory)
+        store.dashboardVisible = true
+        for _ in 0..<200 {
+            if store.lastCompleted != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(store.lastCompleted?.name == "prior" && store.workflowPage?.pageCount == 8)
         store.openCurrent(b.id)
         precondition(store.selectedSection == .workflows && store.workflowTarget == b.id && store.taskView == .current)
+        for _ in 0..<200 {
+            if !store.loadingHistory { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(store.recentWorkflows.first?.name == "recent" && store.workflowPage?.pageCount == 8)
         store.finishReveal()
         precondition(store.workflowTarget == nil)
         store.openCurrent(b.id)

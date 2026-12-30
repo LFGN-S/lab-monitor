@@ -4,19 +4,17 @@ struct UsersView: View {
     @Bindable var store: MonitorStore
     let width: CGFloat
     @State private var inspection = RowInspection()
-    @State private var searching = false
-    @FocusState private var focused: Bool
+    private var query: String { store.userQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func sortedUsers(_ users: [UserUsage]) -> [UserUsage] {
-        let filtered = store.userQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? users
-            : users.filter {
-                $0.user.localizedCaseInsensitiveContains(store.userQuery)
-            }
+        let text = query
+        let filtered = users.filter { $0.matches(text) }
         return filtered.sorted { a, b in
             let lhs = store.userAscending ? a : b
             let rhs = store.userAscending ? b : a
             switch store.userSort {
+            case .active:
+                if lhs.activeProcs != rhs.activeProcs { return lhs.activeProcs < rhs.activeProcs }
             case .cores:
                 if lhs.cores != rhs.cores { return lhs.cores < rhs.cores }
                 if lhs.rssGb != rhs.rssGb { return lhs.rssGb < rhs.rssGb }
@@ -35,9 +33,17 @@ struct UsersView: View {
         }
     }
 
-    private var compact: Bool { width < 620 }
-    private var metricWidth: CGFloat { compact ? 92 : 132 }
-    private var columnGap: CGFloat { compact ? 6 : 14 }
+    private var compact: Bool { width < 660 }
+    private var wide: Bool { width >= 820 }
+    private var metricWidth: CGFloat { compact ? 94 : 124 }
+    private var columnGap: CGFloat { compact ? 6 : 12 }
+    private var userWidth: CGFloat? { wide ? 140 : nil }
+
+    private func topProgram(_ user: UserUsage) -> some View {
+        let text = user.programs?.first?.label ?? "—"
+        return Text(text).font(.system(size: wide ? 13 : 12, design: .monospaced))
+            .foregroundStyle(LFGN.secondary).lineLimit(1).truncationMode(.middle).help(text)
+    }
 
     private func toggleSort(_ col: UserSortColumn) {
         if store.userSort == col {
@@ -71,21 +77,7 @@ struct UsersView: View {
 
                         Spacer()
 
-                        if searching || !store.userQuery.isEmpty {
-                            TextField(zh ? "搜索用户…" : "Find a user…", text: $store.userQuery)
-                                .textFieldStyle(.roundedBorder).frame(width: min(190, width * 0.36))
-                                .focused($focused)
-                                .onAppear { DispatchQueue.main.async { focused = true } }
-                                .onExitCommand { store.userQuery = ""; searching = false }
-                            Button(zh ? "取消" : "Cancel") { store.userQuery = ""; searching = false }
-                                .buttonStyle(.plain)
-                        } else {
-                            Button { searching = true } label: {
-                                Image(systemName: "magnifyingglass").frame(width: 22, height: 24)
-                            }.buttonStyle(.plain).keyboardShortcut("f", modifiers: .command)
-                                .accessibilityLabel(zh ? "搜索用户" : "Find user")
-                                .help(zh ? "搜索用户 (⌘F)" : "Find user (⌘F)")
-                        }
+                        MonitorSearchField(zh ? "搜索用户或程序" : "User or program", text: $store.userQuery, zh: zh)
                     }
 
                     NativeCard(padding: 0) {
@@ -116,9 +108,6 @@ struct UsersView: View {
 
                     .onChange(of: ids) { inspection.refresh(ids) }
                     .opacity(store.isStale ? 0.72 : 1)
-                    Text(zh ? "展开查看活跃程序汇总。RSS 可能重复统计共享页，显存仅统计可归属的计算进程。" :
-                         "Expand a user to see active programs. RSS can include shared pages more than once. VRAM covers attributable compute processes only.")
-                        .font(.system(size: 12)).foregroundStyle(LFGN.label)
                 } else if store.isConnecting {
                     ContentUnavailableView(
                         zh ? "等待数据" : "Waiting for Telemetry",
@@ -136,21 +125,31 @@ struct UsersView: View {
     private func headerRow(zh: Bool) -> some View {
         HStack(spacing: columnGap) {
             sortHeader(zh ? "用户" : "User", col: .user, alignment: .leading)
-                .padding(.leading, 20)
-                .frame(minWidth: 72, maxWidth: compact ? .infinity : 160, alignment: .leading)
-
-            if !compact {
-                sortHeader(zh ? "显卡 / 显存" : "GPU / VRAM", col: .gpu, alignment: .trailing)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.leading, 18)
+                .frame(width: userWidth, alignment: .leading)
+                .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
+            if wide {
+                Text(zh ? "主要程序" : "Top program")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(zh ? "优先显示占用显卡的程序，其次按 CPU、内存排序。" :
+                          "Active executables ranked by GPU use, then CPU and RSS.")
             }
+            sortHeader(zh ? "活跃" : "Active", col: .active, alignment: .trailing)
+                .frame(width: 54, alignment: .trailing)
             sortHeader(zh ? "CPU（核）" : "CPU (cores)", col: .cores, alignment: .trailing)
                 .frame(width: metricWidth, alignment: .trailing)
-
             sortHeader("RSS (GiB)", col: .rss, alignment: .trailing)
                 .frame(width: metricWidth, alignment: .trailing)
+                .help(zh ? "RSS 可能重复统计共享页。" : "Shared pages can appear in more than one process’s RSS.")
+            if !compact {
+                sortHeader(zh ? "显卡 / 显存" : "GPU / VRAM", col: .gpu, alignment: .trailing)
+                    .frame(width: 152, alignment: .trailing)
+                    .help(zh ? "仅统计可归属的计算进程显存。" : "VRAM attributed to visible compute processes.")
+            }
         }
         .padding(.horizontal, 16)
         .frame(height: 34)
+        .font(.system(size: 12, weight: .medium)).foregroundStyle(LFGN.label)
         .background(LFGN.paper.opacity(0.7))
     }
 
@@ -162,6 +161,7 @@ struct UsersView: View {
                 if alignment == .trailing { Spacer(minLength: 0) }
                 Text(title)
                     .font(.system(size: 12).weight(store.userSort == col ? .semibold : .medium))
+                    .lineLimit(1).minimumScaleFactor(0.9)
                     .foregroundStyle(store.userSort == col ? LFGN.ink : LFGN.label)
                 if store.userSort == col {
                     Image(systemName: store.userAscending ? "arrow.up" : "arrow.down")
@@ -190,10 +190,13 @@ struct UsersView: View {
                         QuietBadge(text: zh ? "我" : "Me", color: LFGN.series, tinted: true).fixedSize()
                     }
                 }
-                if compact, !(u.gpuSlots ?? []).isEmpty { gpuUsage(u) }
+                if !wide { topProgram(u).padding(.leading, 18) }
+                if compact, !(u.gpuSlots ?? []).isEmpty { gpuUsage(u).padding(.leading, 18) }
             }
-            .frame(minWidth: 72, maxWidth: compact ? .infinity : 160, alignment: .leading)
-            if !compact { gpuUsage(u).frame(maxWidth: .infinity, alignment: .trailing) }
+            .frame(width: userWidth, alignment: .leading)
+            .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
+            if wide { topProgram(u).frame(maxWidth: .infinity, alignment: .leading) }
+            Text(String(u.activeProcs)).monospacedDigit().frame(width: 54, alignment: .trailing)
 
             metricCell(
                 amount: formatMetricAmount(u.cores),
@@ -206,9 +209,11 @@ struct UsersView: View {
                 share: memShare
             )
             .frame(width: metricWidth, alignment: .trailing)
+            if !compact { gpuUsage(u).frame(width: 152, alignment: .trailing) }
         }
         .padding(.horizontal, 16)
-        .frame(minHeight: compact ? 52 : 40)
+        .padding(.vertical, wide ? 0 : 6)
+        .frame(minHeight: wide ? 42 : 52)
         .background(u.isMe ? LFGN.gold.opacity(0.065) : Color.clear)
     }
 
@@ -221,7 +226,7 @@ struct UsersView: View {
                 let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                                      : AnyLayout(HStackLayout(spacing: 14))
                 layout {
-                    Text(program.name + (program.count > 1 ? " × \(program.count)" : ""))
+                    Text(program.label)
                         .fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(program.name)
                     if !compact { Spacer(minLength: 0) }
                     HStack(spacing: 12) {

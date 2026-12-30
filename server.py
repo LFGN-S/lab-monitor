@@ -1592,9 +1592,12 @@ class LabMonitorService:
                 def cancelled():
                     return request is not latest or self._stop_event.is_set()
                 try:
-                    if request["kind"] == "tasks":
+                    if request["kind"] == "lastCompleted":
+                        result = dict(lastCompleted=self.store.last_completed())
+                    elif request["kind"] == "tasks":
                         result = dict(workflows=self.store.workflows(
-                            request["status"], request["page"], query=request.get("query",""),
+                            request["status"], request["page"], limit=5 if request.get("preview") else 20,
+                            query=request.get("query",""),
                             start=request.get("start"), end=request.get("end"), targets=request.get("targets"),
                             runs=request.get("runs")))
                     else:
@@ -1681,7 +1684,7 @@ class LabMonitorService:
                         self.emit(requestID=command["id"], processes=self.processes(command["sampleID"]))
                     except (KeyError, ValueError, TypeError):
                         self.emit(requestID=command.get("id"), processError=True)
-                elif isinstance(command, dict) and command.get("kind") in ("trends", "tasks", "cancel"):
+                elif isinstance(command, dict) and command.get("kind") in ("trends", "tasks", "lastCompleted", "cancel"):
                     latest = None if command["kind"] == "cancel" else command
                     changed.set()
         finally:

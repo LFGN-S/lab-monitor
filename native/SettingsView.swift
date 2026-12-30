@@ -571,6 +571,7 @@ struct ArchivePanel: View {
                     }
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                .modifier(InspectorFocus())
                 .disabled(client.busy)
             }
             Divider()

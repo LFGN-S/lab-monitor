@@ -302,6 +302,7 @@ Finished jobid: 13 (Rule: compute)
             self.assertEqual(second["disk"]["changes"], {"1":-3.0,"24":None})
             self.assertEqual(second["workflows"][0]["progress_at"], now)
             self.assertTrue(svc.store.trends(6,60)["points"][1]["gap"])
+            self.assertIsNone(svc.store.last_completed())
             second["workflows"] = []
             svc._record(second, "===FINAL===\nFINAL|1000\n40 of 40 steps (100%) done\n===END===\n")
             self.assertEqual(svc.store.workflows()["rows"][0]["status"], "completed")
@@ -310,6 +311,9 @@ Finished jobid: 13 (Rule: compute)
             svc._record(second)
             self.assertEqual(svc.store.workflows()["rows"][0]["status"], "unknown")
             self.assertEqual(svc.store.workflows()["total"], 2)
+            completed = svc.store.last_completed()
+            self.assertEqual(set(completed), {"status", "name", "ended", "last_seen"})
+            self.assertEqual((completed["status"], completed["ended"]), ("completed", now))
             self.assertEqual(server.parse_snakemake_log("WorkflowError: failed")["terminal"], "failed")
 
     def test_probe_stale_and_system_totals(self):

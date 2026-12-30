@@ -9,11 +9,20 @@ struct MainContentView: View {
     @Bindable var store: MonitorStore
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @FocusState private var focusedSection: SidebarSection?
+    @State private var workflowInspection = RowInspection()
+
+    // Resolve the selected run against the latest sample, never a reused PID.
+    private var inspectedWorkflow: WorkflowInfo? {
+        guard store.selectedSection == .workflows, store.taskView == .current,
+              let id = workflowInspection.expanded.first else { return nil }
+        return (store.currentTasks?.workflows ?? store.snapshot?.workflows ?? []).first { $0.id == id }
+    }
 
     var body: some View {
+        let workflow = inspectedWorkflow
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
-                .navigationSplitViewColumnWidth(min: 178, ideal: 190, max: 230)
+                .navigationSplitViewColumnWidth(min: 184, ideal: 224, max: 272)
         } detail: {
             GeometryReader { geo in
                 let zoom = min(CGFloat(100 + store.zoomStep * 10) / 100, max(1, geo.size.width / 480))
@@ -38,6 +47,18 @@ struct MainContentView: View {
                     .scaleEffect(zoom, anchor: .topLeading)
             }
             .background(LFGN.paper)
+        }
+        .disabled(workflow != nil)
+        .accessibilityHidden(workflow != nil)
+        .overlay {
+            if let workflow {
+                WorkflowInspector(store: store, workflow: workflow) { workflowInspection.refresh([]) }
+                    .id(workflow.id)
+            }
+        }
+        .onChange(of: store.session) { workflowInspection = RowInspection() }
+        .onChange(of: store.selectedSection) {
+            if store.selectedSection != .workflows { workflowInspection = RowInspection() }
         }
         .tint(LFGN.series)
         .navigationTitle(store.demoMode ? "Lab Monitor · Demo" : "Lab Monitor")
@@ -97,7 +118,7 @@ struct MainContentView: View {
         let zh = store.zh
         return VStack(spacing: 0) {
             ScrollView {
-                VStack(spacing: 4) {
+                VStack(spacing: 6) {
                     ForEach(SidebarSection.allCases) { section in
                         let selected = section == store.selectedSection
                         Button {
@@ -107,8 +128,8 @@ struct MainContentView: View {
                             sidebarRow(section, zh: zh)
                                 .font(.system(size: 14, weight: selected ? .semibold : .regular))
                                 .foregroundStyle(selected ? LFGN.ink : LFGN.secondary)
-                                .padding(.horizontal, 9)
-                                .frame(height: 38)
+                                .padding(.horizontal, 12)
+                                .frame(height: 42)
                                 .background(selected ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                                 .contentShape(Rectangle())
                         }
@@ -118,7 +139,7 @@ struct MainContentView: View {
                         .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
-                .padding(10)
+                .padding(.horizontal, 12).padding(.vertical, 14)
             }
             Divider().opacity(0.5)
 
@@ -133,7 +154,7 @@ struct MainContentView: View {
             Image(systemName: section.symbol)
                 .foregroundStyle(section == store.selectedSection || focusedSection == section ? LFGN.series : LFGN.label)
                 .frame(width: 20)
-                .padding(.trailing, 7)
+                .padding(.trailing, 10)
             Text(section.title(zh: zh))
                 .lineLimit(1).allowsTightening(true).minimumScaleFactor(0.9)
             Spacer(minLength: 4)
@@ -195,10 +216,11 @@ struct MainContentView: View {
                     .font(.system(size: 12)).foregroundStyle(LFGN.label).lineLimit(1).truncationMode(.middle)
             }.help(connectionInfo)
             Button { store.openSettings?(.general) } label: {
-                Image(systemName: "gearshape").font(.system(size: 16)).frame(width: 28, height: 28)
+                Image(systemName: "gearshape").font(.system(size: 16))
+                    .foregroundStyle(LFGN.secondary).frame(width: 28, height: 28)
             }.buttonStyle(.plain).help(zh ? "设置 (⌘,)" : "Settings (⌘,)")
                 .accessibilityLabel(zh ? "设置" : "Settings")
-        }.padding(.horizontal, 14).padding(.vertical, 13)
+        }.padding(.horizontal, 18).padding(.vertical, 16)
     }
 
     @ViewBuilder
@@ -207,7 +229,7 @@ struct MainContentView: View {
         case .overview:
             OverviewView(store: store, width: width)
         case .workflows:
-            WorkflowsView(store: store, width: width)
+            WorkflowsView(store: store, width: width, inspection: $workflowInspection)
         case .trends:
             TrendsView(store: store, width: width)
         case .users:
@@ -516,8 +538,9 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private func makeWindow() -> NSWindow {
         let hosting = NSHostingController(rootView: MainContentView(store: store))
+        let initialSize = NSSize(width: 1260, height: 780)
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
+            contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -531,8 +554,8 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
         if let screen = NSScreen.main {
             let size = screen.visibleFrame.size
-            win.setContentSize(NSSize(width: max(win.minSize.width, min(1180, size.width - 80)),
-                                      height: max(win.minSize.height, min(780, size.height - 100))))
+            win.setContentSize(NSSize(width: max(win.minSize.width, min(initialSize.width, size.width - 80)),
+                                      height: max(win.minSize.height, min(initialSize.height, size.height - 100))))
         }
         win.center()
         win.setFrameAutosaveName(demoMode ? "NativeDemo" : "NativeDashboard")

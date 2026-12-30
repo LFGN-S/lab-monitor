@@ -509,6 +509,14 @@ class HistoryStore:
     def revision(self):
         return self._revision
 
+    def last_completed(self):
+        """Read the idle dashboard's single row using the workflow_status index."""
+        with closing(read_only(self.db_path)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("""SELECT name, status, ended, last_seen FROM workflow_results
+                                WHERE status='completed' ORDER BY ended DESC, pid DESC, started DESC LIMIT 1""").fetchone()
+            return dict(row) if row else None
+
     def workflows(self, status="all", page=0, limit=20, *, query="", start=None, end=None, targets=None, runs=None):
         if status not in ("all", "completed", "failed", "interrupted", "unknown") or type(page) is not int or page < 0:
             raise ValueError("Invalid task filter")
