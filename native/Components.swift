@@ -156,26 +156,22 @@ struct MonitorSearchField: View {
     let prompt: String
     @Binding var text: String
     let zh: Bool
-    @Binding var browsing: Bool
     @FocusState private var focused: Bool
 
-    init(_ prompt: String, text: Binding<String>, zh: Bool, browsing: Binding<Bool> = .constant(false)) {
+    init(_ prompt: String, text: Binding<String>, zh: Bool) {
         self.prompt = prompt
         self._text = text
         self.zh = zh
-        self._browsing = browsing
     }
 
     private func clear() {
         text = ""
-        browsing = false
         focused = false
     }
 
     var body: some View {
         HStack(spacing: 5) {
             Button {
-                browsing = true
                 focused = true
             } label: {
                 Image(systemName: "magnifyingglass").frame(width: 16, height: 20)
@@ -185,9 +181,8 @@ struct MonitorSearchField: View {
             TextField(prompt, text: $text)
                 .textFieldStyle(.plain).focused($focused)
                 .foregroundStyle(LFGN.ink).accessibilityLabel(prompt)
-                .simultaneousGesture(TapGesture().onEnded { browsing = true })
                 .onExitCommand(perform: clear)
-            if !text.isEmpty || browsing {
+            if !text.isEmpty {
                 Button(action: clear) {
                     Image(systemName: "xmark.circle.fill").frame(width: 16, height: 20)
                 }.accessibilityLabel(zh ? "清除搜索" : "Clear search")

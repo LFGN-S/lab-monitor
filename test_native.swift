@@ -112,7 +112,9 @@ enum NativeChecks {
         let many = try (1...6).map { try task($0, "live", 1) } + [warning]
         let counts = WorkflowSummary(many)
         precondition(counts.total == 7 && counts.errors == 1 && counts.stalled == 0)
-        precondition(counts.description(false) == "7 active workflows · 1 with errors")
+        precondition(counts.counts(false, independent: 2) == "7 workflows · 2 other active processes")
+        precondition(WorkflowSummary([]).counts(false, independent: 1) == "1 active process")
+        precondition(WorkflowSummary([a]).counts(true, independent: 0) == "1 个工作流")
         precondition(!WorkflowSummary([]).hasWarning && !WorkflowSummary([a,b]).hasWarning)
         precondition(WorkflowSummary([warning]).errors == 1)
         precondition(WorkflowSummary([stalled]).errors == 0 && WorkflowSummary([stalled]).hasWarning)
@@ -128,20 +130,25 @@ enum NativeChecks {
         precondition(jumping.nextIssue("error", in: [a,b]) == nil)
         let parallel = try JSONDecoder().decode(WorkflowInfo.self, from: Data("""
         {"pid":5,"name":"jobs","status":"error","cores":1,"rss_gb":1,"elapsed_s":33,
-         "running_jobs":{"render":[6]},"failed_jobs":{"render":[2,4]}}
+         "running_jobs":{"render":[6]},"failed_jobs":{"render":[2,4]},
+         "gpuSlots":[0,1],"gpuMiB":3072,"finished_steps":6,"total_steps":873,"progress_pct":1}
         """.utf8))
         precondition(parallel.ruleText(failed: false, detail: false) == "render #6")
         precondition(parallel.ruleText(failed: true, detail: true) == "render #2, #4")
+        precondition(parallel.gpuLabel == "GPU 0, 1 · 3 GiB" && Fmt.pct(parallel.progressPct) == "0.7%")
         let partial = try JSONDecoder().decode(WorkflowInfo.self, from: Data("""
         {"pid":5,"name":"jobs","status":"error","cores":1,"rss_gb":1,"elapsed_s":33,
-         "rules":[],"latest_rule":"render","failed_jobs":{"render":[]}}
+         "rules":[],"latest_rule":"render","failed_jobs":{"render":[]},"gpuSlots":[1],
+         "total_steps":1109,"progress_pct":0}
         """.utf8))
         precondition(partial.ruleText(failed: false, detail: false) == nil)
         precondition(partial.ruleText(failed: true, detail: true) == "render")
+        precondition(partial.progressPct == nil && partial.steps(false) == "— / 1109 steps")
+        precondition(partial.gpuLabel == "GPU 1 · —" && a.gpuLabel == nil && a.steps(true) == "—")
         let current = CurrentTasks(workflows: [a,b], rows: processes)
-        precondition(current.processes(matching: "", searching: false).map(\.pid) == [11])
-        precondition(current.processes(matching: "", searching: true).map(\.pid) == [11,12])
-        precondition(current.processes(matching: "12", searching: false).map(\.pid) == [12])
+        precondition(current.processes(matching: "", showAll: false).map(\.pid) == [11])
+        precondition(current.processes(matching: "", showAll: true).map(\.pid) == [11,12])
+        precondition(current.processes(matching: "12", showAll: false).map(\.pid) == [12])
         precondition(current.members[a.id]?.map(\.pid) == [9] && current.other.map(\.pid) == [11,12])
         precondition(current.workflows(matching: "INDEX").map(\.id) == [a.id])
         precondition(current.workflows(matching: "9").map(\.id) == [a.id])
@@ -153,6 +160,7 @@ enum NativeChecks {
         let minute = Date(timeIntervalSince1970: 120)
         var batch = CompletionBatch(profile: profile, detail: "one", now: minute)
         precondition(batch.body(false) == "Workflow completed · one")
+        precondition(batch.body(true) == "工作流完成 · one")
         precondition(!batch.append(profile: UUID(), now: minute))
         precondition(batch.append(profile: profile.id, now: minute.addingTimeInterval(59.9)))
         precondition(!batch.append(profile: profile.id, now: minute.addingTimeInterval(60)))

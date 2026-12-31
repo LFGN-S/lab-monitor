@@ -161,23 +161,30 @@ struct MainContentView: View {
             switch section {
             case .workflows:
                 let summary = store.workflowSummary
-                if summary.total > 0 {
+                let other = store.snapshot?.otherCount ?? 0
+                if summary.total > 0 || other > 0 {
+                    let counts = summary.counts(zh, independent: other)
+                    let detail = summary.hasWarning ? counts + " · " + summary.issueDescription(zh) : counts
                     HStack(spacing: 5) {
                         if summary.hasWarning {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 11)).foregroundStyle(LFGN.warning)
                                 .accessibilityHidden(true)
                         }
-                        Text(String(summary.total))
-                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(LFGN.secondary)
-                            .padding(.horizontal, 5).padding(.vertical, 1.5)
-                            .background(LFGN.ink.opacity(0.08), in: Capsule())
+                        if summary.total > 0 {
+                            Text(String(summary.total))
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(LFGN.secondary)
+                                .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                .background(LFGN.ink.opacity(0.08), in: Capsule())
+                        } else {
+                            Circle().fill(LFGN.muted).frame(width: 7, height: 7)
+                        }
                     }
                     .fixedSize()
-                    .help(summary.description(zh))
+                    .help(detail)
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(summary.description(zh))
+                    .accessibilityLabel(detail)
                 }
             case .storage:
                 if store.diskAlertActive {
@@ -304,7 +311,7 @@ final class MenuReadingsView: NSView {
         separator()
         let cpuVal = (snap.cpu.estimated == true ? "~" : "") + String(format: "%.1f%%", snap.cpu.effectiveBusyPct)
         row("cpu", zh ? "CPU 使用率" : "CPU usage", cpuVal)
-        row("memorychip", zh ? "可用内存" : "Available RAM", Fmt.gib(snap.memory.freeGb))
+        row("memorychip", zh ? "已用内存" : "Memory used", Fmt.gib(snap.memory.effectiveUsedGb))
         row(snap.disk.alert ? "exclamationmark.triangle.fill" : "internaldrive",
             zh ? "磁盘剩余" : "Disk free", snap.disk.available == false ? "—" : Fmt.gib(snap.disk.freeGb), warning: snap.disk.alert)
         separator()
@@ -328,7 +335,7 @@ final class MenuReadingsView: NSView {
         }
         if !cards.isEmpty || gpuIssue(snap.gpuStatus, zh) != nil { separator() }
         let summary = WorkflowSummary(snap.workflows ?? [])
-        row("point.3.connected.trianglepath.dotted", "Snakemake", summary.activeLabel(zh))
+        row("point.3.connected.trianglepath.dotted", zh ? "工作流" : "Workflows", summary.activeLabel(zh))
         if summary.hasWarning {
             let icon = NSImageView(frame: NSRect(x: inset, y: y + 4, width: 15, height: 15))
             icon.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
@@ -338,6 +345,8 @@ final class MenuReadingsView: NSView {
                   color: NSColor(LFGN.warning), size: 12, weight: .medium)
             y += 23
         }
+        row("terminal", zh ? "独立进程" : "Other processes",
+            snap.otherCount.map { zh ? "\($0) 个活跃" : "\($0) active" } ?? "—")
         setFrameSize(NSSize(width: bounds.width, height: y + 2))
     }
 

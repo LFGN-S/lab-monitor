@@ -16,17 +16,15 @@ struct OverviewView: View {
                     hostSummaryStrip(snap)
                     let columns = monitorColumns(width)
                     let cards = snap.gpus ?? []
-                    let tasksFirst = columns.count == 1 || cards.count > 2
                     VStack(alignment: .leading, spacing: 15) {
-                        if tasksFirst { myTasks(snap) }
                         LazyVGrid(columns: columns, spacing: 14) {
                             cpuCard(snap.cpu)
                             memoryCard(snap.memory)
                             if columns.count != 2 { storageLink(snap.disk) }
                         }
                         if columns.count == 2 { storageLink(snap.disk) }
+                        myTasks(snap)
                         gpuSection(cards)
-                        if !tasksFirst { myTasks(snap) }
                     }.opacity(store.isStale ? 0.65 : 1)
                 } else if store.isConnecting {
                     loadingPlaceholder
@@ -260,17 +258,32 @@ struct OverviewView: View {
         }
     }
 
-    // The header and data rows share column widths so live readings never shift the layout.
+    // Both sections use the same trailing columns, including when readings change.
+    private var progressWidth: CGFloat { width < 840 ? 165 : min(210, width * 0.20) }
+    private var statusWidth: CGFloat { zh ? 112 : 138 }
+
+    private func taskMetrics(elapsed: String?, count: String?, cpu: Double?, rss: Double?) -> some View {
+        Group {
+            Text(elapsed ?? (zh ? "耗时" : "Elapsed")).frame(width: 74, alignment: .trailing)
+            if let count { Text(count).frame(width: 74, alignment: .trailing) }
+            Text(cpu == nil ? (zh ? "CPU（核）" : "CPU (cores)") : Fmt.cores(cpu))
+                .frame(width: 82, alignment: .trailing)
+            Text(rss == nil ? "RSS" : Fmt.rss(rss)).frame(width: 82, alignment: .trailing)
+        }
+    }
+
     private func workflowPreview(_ wf: WorkflowInfo?) -> some View {
         let compact = width < 840
         let elapsed = Fmt.duration(wf?.elapsedS, zh: zh, compact: true)
-        let cpu = Fmt.cores(wf?.cores)
         let memory = Fmt.rss(wf?.rssGb)
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(wf?.name ?? (zh ? "工作流" : "Workflow"))
                     .fontWeight(.medium).lineLimit(1).truncationMode(.middle)
                     .help(wf?.name ?? "")
+                if let gpu = wf?.gpuLabel {
+                    Text(gpu).font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.label).help(gpu)
+                }
                 if compact, let wf {
                     ViewThatFits(in: .horizontal) {
                         Text("\(elapsed)  ·  CPU \(Fmt.cpuUsage(wf.cores, zh: zh))  ·  RSS \(memory)").fixedSize()
@@ -282,26 +295,21 @@ struct OverviewView: View {
                 Group {
                     if let wf { WorkflowStatus(status: wf.status, zh: zh) }
                     else { Text(zh ? "状态" : "Status") }
-                }.frame(width: 108, alignment: .leading)
-                Text(wf == nil ? (zh ? "耗时" : "Elapsed") : elapsed)
-                    .frame(width: 74, alignment: .trailing)
-                if width >= 990 {
-                    Text(wf == nil ? (zh ? "进程" : "Processes") : (wf?.procCount.map(String.init) ?? "—"))
-                        .frame(width: 74, alignment: .trailing)
-                }
-                Text(wf == nil ? (zh ? "CPU（核）" : "CPU (cores)") : cpu)
-                    .frame(width: 82, alignment: .trailing)
-                Text(wf == nil ? "RSS" : memory).frame(width: 82, alignment: .trailing)
+                }.frame(width: statusWidth, alignment: .leading)
+                let count = wf == nil ? (zh ? "进程" : "Processes") : (wf?.procCount.map(String.init) ?? "—")
+                taskMetrics(elapsed: wf == nil ? nil : elapsed, count: width >= 990 ? count : nil,
+                            cpu: wf?.cores, rss: wf?.rssGb)
             }
             VStack(alignment: .trailing, spacing: 5) {
                 if let wf {
                     if compact { WorkflowStatus(status: wf.status, zh: zh) }
-                    Text(wf.steps(zh)).font(.system(size: 12)).foregroundStyle(LFGN.secondary)
-                    if wf.hasProgress {
-                        ResourceBar(percent: wf.effectiveProgressPct, height: 4)
+                    Text(wf.steps(zh)).font(.system(size: 12))
+                        .foregroundStyle(wf.previousProgress == true ? LFGN.muted : LFGN.secondary)
+                    if let pct = wf.progressPct {
+                        ResourceBar(percent: pct, color: wf.previousProgress == true ? LFGN.muted : LFGN.ink, height: 4)
                     }
                 } else { Text(zh ? "进度" : "Progress") }
-            }.frame(width: compact ? 165 : min(210, width * 0.20), alignment: .trailing)
+            }.frame(width: progressWidth, alignment: .trailing)
         }
         .lineLimit(1).minimumScaleFactor(0.85)
         .font(.system(size: wf == nil ? 12 : 13).monospacedDigit())
@@ -309,32 +317,49 @@ struct OverviewView: View {
         .padding(.horizontal, 14).padding(.vertical, wf == nil ? 8 : 10)
     }
 
+    private func processPreview(_ p: LiveProcess?, title: String) -> some View {
+        let elapsed = p.map { Fmt.duration($0.etimes.map(Double.init), zh: zh, compact: true) }
+        let pid = p.map { String($0.pid) } ?? "PID"
+        let gpu = p.map { Fmt.gpu($0.cards.map(\.index), mib: $0.vram) }
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(p?.shortCmd ?? title).fontWeight(.medium).truncationMode(.middle).help(p?.shortCmd ?? title)
+                if width < 840, let elapsed {
+                    Text("PID \(pid)  ·  \(elapsed)").font(.system(size: 12)).foregroundStyle(LFGN.label)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if width >= 840 {
+                if width < 990 { Text(pid).frame(width: statusWidth, alignment: .leading) }
+                taskMetrics(elapsed: elapsed, count: width >= 990 ? pid : nil, cpu: p?.cores, rss: p?.rssGb)
+                Text(gpu ?? (zh ? "显卡 / 显存" : "GPU / VRAM"))
+                    .frame(width: progressWidth, alignment: .trailing)
+            } else if let p {
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text("\(Fmt.cpuUsage(p.cores, zh: zh)) · \(Fmt.rss(p.rssGb)) RSS")
+                    if let gpu, !p.devices.isEmpty { Text(gpu).foregroundStyle(LFGN.secondary) }
+                }.font(.system(size: 12)).layoutPriority(1)
+            }
+        }
+        .lineLimit(1).minimumScaleFactor(0.85)
+        .font(.system(size: p == nil ? 12 : 13).monospacedDigit())
+        .foregroundStyle(p == nil ? LFGN.label : LFGN.ink)
+        .padding(.horizontal, 14).padding(.vertical, p == nil ? 8 : 10)
+    }
+
     private func myTasks(_ snap: Snapshot) -> some View {
         let workflows = snap.prioritizedWorkflows
+        let preview = snap.otherPreview ?? []
         let other = snap.otherCount ?? 0
-        let summary: String
-        if workflows.isEmpty && other == 0 {
-            summary = zh ? "查看全部" : "View all"
-        } else {
-            var parts: [String] = []
-            if !workflows.isEmpty {
-                parts.append(zh ? "\(workflows.count) 个工作流" :
-                             "\(workflows.count) \(workflows.count == 1 ? "workflow" : "workflows")")
-            }
-            if other > 0 {
-                let prefix = workflows.isEmpty ? "" : (zh ? "其他" : "other ")
-                parts.append(zh ? "\(other) 个\(prefix)活跃进程" :
-                             "\(other) \(prefix)active \(other == 1 ? "process" : "processes")")
-            }
-            summary = parts.joined(separator: " · ")
-        }
+        let summary = WorkflowSummary(workflows).counts(zh, independent: other)
+        let title = (zh ? "独立进程" : "Processes") + (other > preview.count ? "  \(preview.count) / \(other)" : "")
         return VStack(alignment: .leading, spacing: 9) {
             Button { store.openCurrent() } label: {
                 HStack {
                     Text(zh ? "我的任务" : "My tasks").font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(LFGN.ink)
                     Spacer()
-                    Text(summary).font(.system(size: 12).monospacedDigit())
+                    Text(summary.isEmpty ? (zh ? "查看全部" : "View all") : summary)
+                        .font(.system(size: 12).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.85)
                     Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
                 }.foregroundStyle(LFGN.label).contentShape(Rectangle())
             }.buttonStyle(.plain)
@@ -353,19 +378,15 @@ struct OverviewView: View {
                                     if wf.id != workflows.first?.id { Divider().padding(.horizontal, 14) }
                                     workflowPreview(wf)
                                 }
-                                if workflows.isEmpty {
-                                    ForEach(snap.otherPreview ?? []) { p in
-                                        if p.id != snap.otherPreview?.first?.id { Divider().padding(.horizontal, 14) }
-                                        HStack(spacing: 14) {
-                                            Text(p.shortCmd).lineLimit(1).truncationMode(.middle).help(p.shortCmd)
-                                            Spacer()
-                                            if !p.devices.isEmpty {
-                                                let slots = p.cards.map { String($0.index) }.joined(separator: ", ")
-                                                Text("GPU \(slots) · \(Fmt.mib(p.vram))").foregroundStyle(LFGN.secondary)
-                                            }
-                                            Text(Fmt.cpuUsage(p.cores, zh: zh))
-                                            Text("\(Fmt.rss(p.rssGb)) RSS")
-                                        }.padding(.horizontal, 14).padding(.vertical, 11)
+                                if !preview.isEmpty {
+                                    if !workflows.isEmpty { Divider() }
+                                    if width >= 840 || !workflows.isEmpty || other > preview.count {
+                                        processPreview(nil, title: title).background(LFGN.ink.opacity(0.025))
+                                        Divider()
+                                    }
+                                    ForEach(preview) { p in
+                                        if p.id != preview.first?.id { Divider().padding(.horizontal, 14) }
+                                        processPreview(p, title: title)
                                     }
                                 }
                             }.font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.ink)

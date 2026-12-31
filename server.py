@@ -146,12 +146,10 @@ for pid in $(ps -ww -u "$ME" -o pid=,args= | awk '
     # Keep recent job transitions even when a single traceback or list of
     # inputs fills hundreds of lines. Bound both the read and the SSH payload.
     tail -c 524288 -- "$log_file" 2>/dev/null | awk '
-      {bytes+=length($0)+1}
       /^[[:space:]]*((local)?(rule|checkpoint) |jobid:|Finished job|Error in (rule|checkpoint) |Trying to restart job|Restarting job|[0-9]+ of [0-9]+ steps|Nothing to be done|Exiting because a job execution failed|At least one job did not complete successfully|WorkflowError|MissingInputException|CalledProcessError|Terminating processes on user request|Cancelled by user)/ {
         rows[n%1600]=substr($0,1,240); n++
       }
       END {
-        if (bytes>0 && bytes<524288 && n<=1600) print "---SM_LOG_FULL---"
         for (i=(n>1600 ? n-1600 : 0);i<n;i++) print rows[i%1600]
       }'
     echo "---SM_LOG_END---"
@@ -209,7 +207,6 @@ def parse_snakemake_log(log_text: str) -> dict[str, Any]:
     failing = False
     in_job_stats = False
     in_tail = "---SM_LOG_MID---" not in log_text
-    complete = "---SM_LOG_FULL---" in log_text
 
     def close_block():
         # A truncated error block cannot identify which of several same-name
@@ -285,11 +282,9 @@ def parse_snakemake_log(log_text: str) -> dict[str, Any]:
             process_error = line[:180]
     close_block()
 
-    inferred = total is None and bool(stats_total)
-    if inferred:
+    # Job stats establish a denominator only. A missing progress event is not a zero.
+    if total is None and stats_total:
         total = stats_total
-        if complete:
-            finished, percent = 0, 0.0
     if terminal:
         active.clear()
     if terminal == "completed":
@@ -311,7 +306,6 @@ def parse_snakemake_log(log_text: str) -> dict[str, Any]:
     if failed_jobs:
         summary = ("Error in rule " + ", ".join(sorted(failed_jobs)) + ":")[:180]
     return {
-        "inferred_zero": inferred and complete,
         "finished_steps": finished,
         "total_steps": total,
         "progress_pct": percent,
@@ -374,6 +368,16 @@ def parse_gpus(sections, procs, me):
 
 def active_process(row):
     return row["cores"] >= 0.05 or row["rss_gb"] >= 0.1 or bool(row["devices"])
+
+
+def workflow_gpu(devices):
+    # One allocation per (PID, device UUID). Never report a partial sum as a total.
+    slots = set()
+    mib = 0
+    for device in devices:
+        slots.add(device["index"])
+        mib = mib + device["mib"] if mib is not None and device["mib"] is not None else None
+    return {"gpuSlots": sorted(slots), "gpuMiB": mib if slots else None}
 
 
 def user_summaries(rows, me):
@@ -604,7 +608,7 @@ def parse_probe_output(
             "pid": pid,
             "ppid": ppid,
             "user": user,
-            "cores": round(cores, 2),
+            "cores": cores,
             "rss_gb": rss_kb / (1024 * 1024),
             "etimes": etimes,
             "stat": stat,
@@ -616,6 +620,13 @@ def parse_probe_output(
 
     if not procs:
         raise ValueError("Missing process table")
+
+    # Tick deltas and lifetime averages (new PIDs) can together exceed host
+    # activity. Apply one factor to all CPU amounts, never scaling them up.
+    # Keep the stall check on measured activity, independent of attribution.
+    process_total = sum(p["cores"] for p in procs.values())
+    busy = sys_busy_cores if sys_busy_cores is not None else min(total_cores, process_total)
+    scale = busy / process_total if process_total > busy else 1.0
 
     sm_meta: dict[int, dict[str, Any]] = {}
     sm_lines = sections.get("SNAKEMAKE", [])
@@ -710,14 +721,12 @@ def parse_probe_output(
         else:
             status = "running"
 
-        devices = sorted({d["index"] for p in members for d in gpu_by_pid.get(p["pid"], {}).values()})
-
         workflows.append(
             {
                 "pid": root_pid,
                 "start": curr_ticks.get(root_pid, (0, 0, ""))[2],
                 "boot": meta.get("boot", ""),
-                "gpuSlots": devices,
+                **workflow_gpu(d for p in members for d in gpu_by_pid.get(p["pid"], {}).values()),
                 "rules": meta_info.get("rules", []),
                 "running_jobs": meta_info.get("running_jobs", {}),
                 "failed_jobs": meta_info.get("failed_jobs", {}),
@@ -726,11 +735,10 @@ def parse_probe_output(
                 "name": _derive_workflow_name(cwd, args),
                 "cwd": cwd,
                 "status": status,
-                "cores": round(wf_cores, 2),
+                "cores": round(wf_cores * scale, 2),
                 "rss_gb": wf_rss_gb,
                 "elapsed_s": elapsed_s,
                 "proc_count": len(members),
-                "inferred_zero": meta_info.get("inferred_zero", False),
                 "finished_steps": meta_info.get("finished_steps"),
                 "total_steps": meta_info.get("total_steps"),
                 "progress_pct": meta_info.get("progress_pct"),
@@ -742,13 +750,11 @@ def parse_probe_output(
 
     workflows.sort(key=lambda w: (w["cores"], w["rss_gb"]), reverse=True)
     for p in procs.values():
+        p["cores"] *= scale
         p["devices"] = gpu_by_pid.get(p["pid"], {})
     users_list = user_summaries(procs.values(), me)
 
-    my_cores = sum(p["cores"] for p in procs.values() if p["user"] == me)
-    proc_others = sum(p["cores"] for p in procs.values() if p["user"] != me)
-    busy = sys_busy_cores if sys_busy_cores is not None else min(total_cores, my_cores + proc_others)
-    attributed = my_cores * min(1, busy / max(my_cores + proc_others, 0.001))
+    my_cores = next((u["cores"] for u in users_list if u["is_me"]), 0.0)
     my_mem_gb = sum(p["rss_gb"] for p in procs.values() if p["user"] == me)
     swap = mem_kib.get("SwapTotal", 0)
     if inventory is not None:
@@ -776,8 +782,8 @@ def parse_probe_output(
         "load_avg": [round(x, 2) for x in load_avg],
         "cpu": {
             "total_cores": total_cores,
-            "mine_cores": round(attributed, 2),
-            "others_cores": round(busy - attributed, 2),
+            "mine_cores": my_cores,
+            "others_cores": max(0.0, round(round(busy, 2) - my_cores, 2)),
             "idle_cores": round(total_cores - busy, 2),
             "estimated": sys_busy_cores is None,
             "busy_pct": round(busy * 100 / total_cores, 1),
@@ -921,6 +927,12 @@ class LabMonitorService:
         self._runs_key = f"runs:{ssh_host}:{target_user}"
         runs = self.store.load(self._runs_key) or {}
         self._active = runs.get("active", {})
+        # Earlier versions cached zero from job stats alone, sometimes carried
+        # forward into a later truncated log. Preserve confirmed observations.
+        for run in self._active.values():
+            if (run.get("finished_steps") == 0 and "inferred_zero" in run
+                    and (run["inferred_zero"] or run.get("previousProgress"))):
+                run.update(finished_steps=None, progress_pct=None)
         self._failures = 0
         self._renew_master = False
         self._low = self.store.load("low") or False
@@ -945,11 +957,9 @@ class LabMonitorService:
                 personal.append(row)
         other = [p for p in personal if not p["workflow"] and p["active"]]
         snap["otherCount"] = len(other)
-        snap["otherPreview"] = []
-        if not snap["workflows"]:
-            other.sort(key=lambda p: (not p["devices"], -p["cores"], -p["rss_gb"], p["pid"]))
-            snap["otherPreview"] = [{k: p[k] for k in ("pid", "stamp", "short_cmd", "cores", "rss_gb", "devices", "active")}
-                                    for p in other[:3]]
+        other.sort(key=lambda p: (not p["devices"], -p["cores"], -p["rss_gb"], p["pid"]))
+        fields = ("pid", "stamp", "short_cmd", "etimes", "cores", "rss_gb", "devices", "active")
+        snap["otherPreview"] = [{k: p[k] for k in fields} for p in other[:3]]
         snap["sampleID"] = uuid.uuid4().hex
         with self._lock:
             self._personal = personal
@@ -1281,13 +1291,14 @@ class LabMonitorService:
                 continuing.add(pid)
             wf["runID"] = old.get("runID") or uuid.uuid4().hex
             steps = wf["finished_steps"]
-            if (steps is None or wf.get("inferred_zero")) and old.get("finished_steps") is not None:
+            if (steps is None and old.get("finished_steps") is not None
+                    and wf.get("total_steps") in (None, old.get("total_steps"))):
                 wf.update(finished_steps=old["finished_steps"], total_steps=old.get("total_steps"),
                           progress_pct=old.get("progress_pct"), previousProgress=True)
             changed = old.get("finished_steps") is not None and steps is not None and steps > old["finished_steps"]
             wf["progress_at"] = now if changed else old.get("progress_at")
             record = {k: v for k, v in wf.items() if k not in ("children", "rules", "running_jobs", "failed_jobs")}
-            for key in ("log_file", "terminal", "finished_steps", "total_steps"):
+            for key in ("log_file", "terminal", "total_steps"):
                 if record.get(key) in (None, ""):
                     record[key] = old.get(key)
             record["log_file"] = record.get("log_file") or ""

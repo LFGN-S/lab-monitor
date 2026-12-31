@@ -111,7 +111,11 @@ class TestLabMonitor(unittest.TestCase):
         snap2, _, _ = server.parse_probe_output(SAMPLE_PROBE_T2, "demo", ticks1, cpu1, inventory=inventory)
         self.assertEqual(snap2["cpu"]["idle_cores"], 75)
         self.assertEqual(snap2["cpu"]["mine_cores"] + snap2["cpu"]["others_cores"], 21)
-        self.assertEqual([u["cores"] for u in snap2["users"]], [25.02, 24.0])
+        # Account, workflow and process CPU all use the same attribution budget.
+        scale = 21 / 49.02
+        self.assertEqual([u["cores"] for u in snap2["users"]], [round(n * scale, 2) for n in (25.02, 24.0)])
+        self.assertEqual(snap2["cpu"]["mine_cores"], snap2["users"][0]["cores"])
+        self.assertAlmostEqual(sum(p["cores"] for p in inventory), 21)
 
         # Snakemake workflow grouping
         self.assertEqual(len(snap2["workflows"]), 1)
@@ -120,7 +124,8 @@ class TestLabMonitor(unittest.TestCase):
         self.assertEqual(wf["finished_steps"], 14)
         self.assertEqual(wf["total_steps"], 40)
         self.assertEqual(wf["latest_rule"], "miniprot_align")
-        self.assertAlmostEqual(wf["cores"], 24.02, delta=0.05)
+        self.assertEqual(wf["cores"], round(24.02 * scale, 2))
+        self.assertEqual(wf["cores"], round(sum(p["cores"] for p in inventory if p.get("root") == wf["pid"]), 2))
         self.assertEqual(sum(row.get("root") == wf["pid"] for row in inventory), 3)
 
         self.assertEqual([p["pid"] for p in inventory if p["user"]=="demo" and not p.get("root")], [1050])
@@ -151,7 +156,7 @@ class TestLabMonitor(unittest.TestCase):
         self.assertEqual(busy["processes"][0]["used_mib"], 8000)
         self.assertIsNone(busy["processes"][1]["user"])
 
-    def test_step_zero_job_stats_and_rule(self) -> None:
+    def test_job_stats_do_not_confirm_zero_steps(self) -> None:
         log = """Building DAG of jobs...
 Job stats:
 job                 count
@@ -164,20 +169,39 @@ total                   4
 rule cellranger_count:
     input: read_1.fq.gz
 ---SM_LOG_MID---
----SM_LOG_FULL---
 rule cellranger_count:
 [Fri Dec 18 08:01:00 2026]
 Waiting for job...
 """
         parsed = server.parse_snakemake_log(log)
-        self.assertEqual(parsed["finished_steps"], 0)
+        self.assertIsNone(parsed["finished_steps"])
         self.assertEqual(parsed["total_steps"], 4)
-        self.assertEqual(parsed["progress_pct"], 0.0)
+        self.assertIsNone(parsed["progress_pct"])
         self.assertEqual(parsed["latest_rule"], "cellranger_count")
         self.assertFalse(parsed["has_error"])
-        truncated = server.parse_snakemake_log(log.replace("---SM_LOG_FULL---",""))
-        self.assertIsNone(truncated["finished_steps"])
-        self.assertIsNone(truncated["progress_pct"])
+        explicit = server.parse_snakemake_log(log + "0 of 4 steps (0%) done\n")
+        self.assertEqual((explicit["finished_steps"], explicit["progress_pct"]), (0, 0.0))
+
+    def test_cached_inferred_zero_and_changed_step_total(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "progress.db"
+            svc = server.LabMonitorService("node", "demo", "/home", "", 60, db)
+            snap = server.parse_probe_output(SAMPLE_PROBE_T1, "demo", {}, None)[0]
+            wf, = snap["workflows"]
+            wf.update(start="42", finished_steps=0, progress_pct=0, inferred_zero=True)
+            svc._record(snap)
+            run = wf["runID"]
+            svc = server.LabMonitorService("node", "demo", "/home", "", 60, db)
+            for done, total, previous in [(None, 40, False), (0, 40, False), (None, 40, True), (None, 80, False)]:
+                following = server.parse_probe_output(SAMPLE_PROBE_T1, "demo", {}, None)[0]
+                snap["timestamp"] += 60
+                following["timestamp"] = snap["timestamp"]
+                item, = following["workflows"]
+                item.update(start="42", finished_steps=done, total_steps=total, progress_pct=done)
+                svc._record(following)
+                self.assertEqual(item["runID"], run)
+                self.assertEqual(item.get("previousProgress", False), previous)
+                self.assertEqual((item["finished_steps"], item["total_steps"]), (0 if previous else done, total))
 
     def test_parallel_rules_track_only_unresolved_job_ids(self):
         log = """localrule render:
@@ -328,6 +352,7 @@ Finished jobid: 13 (Rule: compute)
                 self.assertEqual(snap["cpu"]["busy_pct"],90)
                 self.assertEqual(snap["cpu"]["iowait_pct"],5)
                 self.assertEqual(snap["cpu"]["idle_cores"],9.6)
+                self.assertEqual(snap["cpu"]["mine_cores"], 25.02)  # no inflation for unattributed time
                 run.return_value.stdout = ""
                 stale = svc.poll_once()
                 self.assertTrue(stale["stale"])
@@ -467,6 +492,9 @@ Finished jobid: 13 (Rule: compute)
 ===GPU_APPS===
 GPU-x, 4100, 2000
 GPU-x, 1001, 3200
+GPU-x, 1002, 1024
+GPU-y, 1001, 800
+GPU-y, 1001, 800
 GPU-y, 4100, 4200
 GPU-y, 7042, [N/A]
 GPU-y, 4100, 4200
@@ -480,15 +508,16 @@ GPU-y, 4100, 4200
         snap=server.parse_probe_output(raw,"demo",{},None,inventory=rows)[0]
         self.assertNotIn(556,[p["pid"] for p in rows])
         self.assertIn(5219,[p["pid"] for p in rows])
-        self.assertEqual(snap["workflows"][0]["gpuSlots"],[0])
+        self.assertEqual(snap["workflows"][0]["gpuSlots"],[0, 1])
+        self.assertEqual(snap["workflows"][0]["gpuMiB"], 5024)
         self.assertEqual(next(u for u in snap["users"] if u["user"]=="user3")["gpuMiB"],6200)
         with tempfile.TemporaryDirectory() as tmp:
             svc=server.LabMonitorService("node","demo","/home","",60,Path(tmp)/"sample.db")
             svc._record(snap)
             svc._publish(snap,rows,1)
             first, second = snap["gpus"]
-            self.assertEqual(first["owners"], [dict(user="demo", mib=3200), dict(user="user3", mib=2000)])
-            self.assertEqual(second["owners"], [dict(user="user3", mib=4200), dict(user=None, mib=None)])
+            self.assertEqual(first["owners"], [dict(user="demo", mib=4224), dict(user="user3", mib=2000)])
+            self.assertEqual(second["owners"], [dict(user="demo", mib=800), dict(user="user3", mib=4200), dict(user=None, mib=None)])
             self.assertNotIn("processes", first)
             self.assertNotIn("private", json.dumps(snap))
             self.assertNotIn("task219.sh", json.dumps(snap))
@@ -504,13 +533,39 @@ GPU-y, 4100, 4200
             self.assertEqual(sum(p["workflow"] == snap["workflows"][0]["runID"] for p in mine), 13)
             self.assertFalse(next(p for p in mine if p["pid"] == 5219)["active"])
             self.assertEqual(snap["otherCount"], 1)
-            self.assertEqual(snap["otherPreview"], [])
+            self.assertEqual([(p["pid"], p["etimes"]) for p in snap["otherPreview"]], [(1050, 900)])
+            self.assertNotIn("args", snap["otherPreview"][0])
             next_snap = dict(user="demo", gpus=[], workflows=[], timestamp=snap["timestamp"])
             svc._publish(next_snap, [p for p in rows if not p.get("root")], 1)
             self.assertEqual([p["pid"] for p in next_snap["otherPreview"]], [1050])
             self.assertNotIn("args", next_snap["otherPreview"][0])
             with self.assertRaises(ValueError):
                 svc.processes(key)
+
+    def test_mixed_preview_and_unknown_workflow_vram(self):
+        raw = SAMPLE_PROBE_T1.replace("===PS===", """===GPU===
+0, GPU-a, Test, 75, 12400, 48000, 88, 230, 280
+===GPU_APPS===
+GPU-a, 1001, 1400
+GPU-a, 1002, [N/A]
+GPU-a, 3020, 6000
+===PS===
+  3020 1 demo 0.0 1024 12 S python train.py --secret value
+  3021 1 demo 500.0 1024 34 R worker
+  3022 1 demo 300.0 1024 50 R worker
+""")
+        rows = []
+        snap = server.parse_probe_output(raw, "demo", {}, None, inventory=rows)[0]
+        wf, = snap["workflows"]
+        self.assertIsNone(wf["gpuMiB"])
+        self.assertEqual(wf["gpuSlots"], [0])
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = server.LabMonitorService("node", "demo", "/home", "", 60, Path(tmp)/"a.db")
+            svc._record(snap)
+            svc._publish(snap, rows, 1)
+            self.assertEqual(snap["otherCount"], 4)
+            self.assertEqual([p["pid"] for p in snap["otherPreview"]], [3020, 3021, 3022])
+            self.assertNotIn("--secret", json.dumps(snap))
 
     def test_unavailable_compute_and_unknown_memory(self):
         self.assertIsNone(server.gpu_owners(None, "demo"))

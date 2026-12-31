@@ -37,6 +37,8 @@ struct UsersView: View {
     private var wide: Bool { width >= 820 }
     private var metricWidth: CGFloat { compact ? 94 : 124 }
     private var columnGap: CGFloat { compact ? 6 : 12 }
+    private let gpuWidth: CGFloat = 152
+    private let activeWidth: CGFloat = 54
     private var userWidth: CGFloat? { wide ? 140 : nil }
 
     private func topProgram(_ user: UserUsage) -> some View {
@@ -96,8 +98,10 @@ struct UsersView: View {
                                     Button { inspection.toggle(user.id, in: ids) } label: {
                                         userRow(user, snap: snap, zh: zh).contentShape(Rectangle())
                                     }.buttonStyle(.plain)
+                                        .disabled(user.programs?.isEmpty != false)
+                                        .help(processHint(user, zh: zh))
                                         .accessibilityValue(expanded ? (zh ? "已展开" : "Expanded") : (zh ? "已收起" : "Collapsed"))
-                                    if expanded { programs(user, zh: zh) }
+                                    if expanded { programs(user, snap: snap) }
                                     if idx < users.count - 1 {
                                         Divider().padding(.horizontal, 16)
                                     }
@@ -135,7 +139,7 @@ struct UsersView: View {
                           "Active executables ranked by GPU use, then CPU and RSS.")
             }
             sortHeader(zh ? "活跃" : "Active", col: .active, alignment: .trailing)
-                .frame(width: 54, alignment: .trailing)
+                .frame(width: activeWidth, alignment: .trailing)
             sortHeader(zh ? "CPU（核）" : "CPU (cores)", col: .cores, alignment: .trailing)
                 .frame(width: metricWidth, alignment: .trailing)
             sortHeader("RSS (GiB)", col: .rss, alignment: .trailing)
@@ -143,7 +147,7 @@ struct UsersView: View {
                 .help(zh ? "RSS 可能重复统计共享页。" : "Shared pages can appear in more than one process’s RSS.")
             if !compact {
                 sortHeader(zh ? "显卡 / 显存" : "GPU / VRAM", col: .gpu, alignment: .trailing)
-                    .frame(width: 152, alignment: .trailing)
+                    .frame(width: gpuWidth, alignment: .trailing)
                     .help(zh ? "仅统计可归属的计算进程显存。" : "VRAM attributed to visible compute processes.")
             }
         }
@@ -174,14 +178,17 @@ struct UsersView: View {
         .buttonStyle(.plain)
     }
 
-    private func userRow(_ u: UserUsage, snap: Snapshot, zh: Bool) -> some View {
-        let cpuShare = snap.cpu.totalCores > 0 ? (u.cores / Double(snap.cpu.totalCores)) : 0
-        let memShare = snap.memory.totalGb > 0 ? (u.rssGb / snap.memory.totalGb) : 0
+    private func processHint(_ user: UserUsage, zh: Bool) -> String {
+        let count = "\(user.activeProcs) / \(user.totalProcs.map(String.init) ?? "—")"
+        return zh ? "活跃 / 可见进程 \(count) · 总计含低占用进程" :
+                    "Active / visible processes \(count) · Totals include low-usage processes"
+    }
 
+    private func userRow(_ u: UserUsage, snap: Snapshot, zh: Bool) -> some View {
         return HStack(spacing: columnGap) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    DisclosureArrow(open: inspection.expanded.contains(u.id))
+                    DisclosureArrow(open: inspection.expanded.contains(u.id)).opacity(u.programs?.isEmpty == false ? 1 : 0)
                     Text(u.user)
                         .font(.system(size: 13))
                         .foregroundStyle(LFGN.ink)
@@ -191,25 +198,12 @@ struct UsersView: View {
                     }
                 }
                 if !wide { topProgram(u).padding(.leading, 18) }
-                if compact, !(u.gpuSlots ?? []).isEmpty { gpuUsage(u).padding(.leading, 18) }
+                if compact, !(u.gpuSlots ?? []).isEmpty { gpuUsage(u.gpuSlots, u.gpuMiB).padding(.leading, 18) }
             }
             .frame(width: userWidth, alignment: .leading)
             .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
             if wide { topProgram(u).frame(maxWidth: .infinity, alignment: .leading) }
-            Text(String(u.activeProcs)).monospacedDigit().frame(width: 54, alignment: .trailing)
-
-            metricCell(
-                amount: formatMetricAmount(u.cores),
-                share: cpuShare
-            )
-            .frame(width: metricWidth, alignment: .trailing)
-
-            metricCell(
-                amount: formatMetricAmount(u.rssGb),
-                share: memShare
-            )
-            .frame(width: metricWidth, alignment: .trailing)
-            if !compact { gpuUsage(u).frame(width: 152, alignment: .trailing) }
+            usageCells(u.activeProcs, u.cores, u.rssGb, u.gpuSlots, u.gpuMiB, snap: snap)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, wide ? 0 : 6)
@@ -217,49 +211,53 @@ struct UsersView: View {
         .background(u.isMe ? LFGN.gold.opacity(0.065) : Color.clear)
     }
 
-    private func programs(_ user: UserUsage, zh: Bool) -> some View {
-        let count = "\(user.activeProcs) / \(user.totalProcs.map(String.init) ?? "—")"
-        return VStack(alignment: .leading, spacing: 9) {
-            Text(zh ? "活跃进程 / 可见进程　\(count)" : "Active / visible processes   \(count)")
-                .foregroundStyle(LFGN.label)
+    private func programs(_ user: UserUsage, snap: Snapshot) -> some View {
+        VStack(spacing: 0) {
             ForEach(user.programs ?? []) { program in
-                let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-                                     : AnyLayout(HStackLayout(spacing: 14))
-                layout {
-                    Text(program.label)
-                        .fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(program.name)
-                    if !compact { Spacer(minLength: 0) }
-                    HStack(spacing: 12) {
-                        if !program.gpuSlots.isEmpty {
-                            Text("GPU " + program.gpuSlots.map(String.init).joined(separator: ", ") +
-                                 " · " + Fmt.mib(program.gpuMiB))
-                        }
-                        Text(Fmt.cpuUsage(program.cores, zh: zh))
-                            .frame(width: compact ? nil : metricWidth, alignment: .trailing)
-                        Text("\(Fmt.rss(program.rssGb)) RSS")
-                            .frame(width: compact ? nil : metricWidth, alignment: .trailing)
-                    }.foregroundStyle(LFGN.secondary)
+                HStack(spacing: columnGap) {
+                    if wide { Color.clear.frame(width: userWidth, height: 1) }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(program.name).font(.system(size: 12, design: .monospaced))
+                            .lineLimit(1).truncationMode(.middle).help(program.name)
+                        if compact && !program.gpuSlots.isEmpty { gpuUsage(program.gpuSlots, program.gpuMiB) }
+                    }
+                    .padding(.leading, wide ? 0 : 18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    usageCells(program.count, program.cores, program.rssGb, program.gpuSlots, program.gpuMiB,
+                               snap: snap, detail: true)
                 }
+                .padding(.horizontal, 16).padding(.vertical, 7)
+                .font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.secondary)
             }
         }
-        .font(.system(size: 12).monospacedDigit())
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, 36).padding(.trailing, 16).padding(.vertical, 10)
+        .padding(.vertical, 3)
         .background(LFGN.surfaceSub)
     }
 
-    private func gpuUsage(_ user: UserUsage) -> some View {
-        let names = (user.gpuSlots ?? []).map { String($0) }.joined(separator: ", ")
-        let text = names.isEmpty ? "—" : "GPU \(names) · " + Fmt.mib(user.gpuMiB)
-        return Text(text).font(.system(size: compact ? 12 : 13).monospacedDigit())
-            .foregroundStyle(LFGN.secondary).lineLimit(compact ? 2 : 1).help(text)
+    private func gpuUsage(_ slots: [Int]?, _ mib: Double?) -> some View {
+        let text = Fmt.gpu(slots ?? [], mib: mib)
+        return Text(text).monospacedDigit().foregroundStyle(LFGN.secondary)
+            .lineLimit(compact ? 2 : 1).minimumScaleFactor(0.85).help(text)
     }
 
-    private func metricCell(amount: String, share: Double) -> some View {
+    @ViewBuilder private func usageCells(_ active: Int, _ cores: Double, _ rss: Double, _ slots: [Int]?,
+                                         _ mib: Double?, snap: Snapshot, detail: Bool = false) -> some View {
+        Text(String(active)).monospacedDigit().frame(width: activeWidth, alignment: .trailing)
+        metricCell(amount: formatMetricAmount(cores),
+                   share: snap.cpu.totalCores > 0 ? cores / Double(snap.cpu.totalCores) : 0, detail: detail)
+            .frame(width: metricWidth, alignment: .trailing)
+        metricCell(amount: formatMetricAmount(rss),
+                   share: snap.memory.totalGb > 0 ? rss / snap.memory.totalGb : 0, detail: detail)
+            .frame(width: metricWidth, alignment: .trailing)
+        if !compact { gpuUsage(slots, mib).frame(width: gpuWidth, alignment: .trailing) }
+    }
+
+    private func metricCell(amount: String, share: Double, detail: Bool) -> some View {
         let pct = share * 100
         let layout = compact ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 3)) : AnyLayout(HStackLayout(spacing: 10))
         return layout {
-            Text(amount).font(.system(size: 13, weight: .medium).monospacedDigit()).foregroundStyle(LFGN.ink)
+            Text(amount).font(.system(size: detail ? 12 : 13, weight: detail ? .regular : .medium).monospacedDigit())
+                .foregroundStyle(detail ? LFGN.secondary : LFGN.ink)
             Text(pct > 0 && pct < 0.1 ? "<0.1%" : Fmt.pct(pct))
                 .font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.muted)
                 .frame(width: 50, alignment: .trailing)
@@ -267,6 +265,7 @@ struct UsersView: View {
     }
 
     private func formatMetricAmount(_ val: Double) -> String {
+        if val > 0 && val < 0.01 { return "<0.01" }
         if val > 0 && val < 0.1 {
             return String(format: "%.2f", val)
         }

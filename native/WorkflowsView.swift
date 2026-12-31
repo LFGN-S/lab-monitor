@@ -7,7 +7,7 @@ struct WorkflowsView: View {
 
     @Binding var inspection: RowInspection
     @State private var visibleWorkflow: WorkflowInfo.ID?
-    @State private var browsing = false
+    @State private var showAllProcesses = false
     @State private var liveQuery = ""
     @State private var dates = CalendarRange(first: Date(), last: Date())
     @State private var showDates = false
@@ -45,14 +45,14 @@ struct WorkflowsView: View {
             MonitorPicker(selection: $store.taskView, options: TaskView.allCases.map { ($0, $0.label(zh)) })
             MonitorSearchField(current ? (zh ? "程序、工作流或 PID" : "Task or PID")
                                        : (zh ? "工作流名称" : "Workflow name"),
-                               text: searchText, zh: zh, browsing: current ? $browsing : .constant(false))
+                               text: searchText, zh: zh)
                 .id(store.taskView)
         }
     }
 
     private func closeSearch() {
         liveQuery = ""
-        browsing = false
+        showAllProcesses = false
     }
 
     @ViewBuilder private var live: some View {
@@ -60,7 +60,7 @@ struct WorkflowsView: View {
             let tasks = store.currentTasks ?? CurrentTasks(workflows: snap.prioritizedWorkflows, rows: [])
             let ids = tasks.workflows.map(\.id)
             let matches = tasks.workflows(matching: query)
-            let others = tasks.processes(matching: query, searching: browsing)
+            let others = tasks.processes(matching: query, showAll: showAllProcesses)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     if !matches.isEmpty {
@@ -80,18 +80,34 @@ struct WorkflowsView: View {
                     } else if store.currentTasks == nil {
                         if !store.isStale { ProgressView().controlSize(.small) }
                     } else if !others.isEmpty {
-                        Text(zh ? "进程" : "Processes")
-                            .font(.system(size: 14, weight: .semibold))
-                            .padding(.top, matches.isEmpty ? 0 : 8)
+                        HStack(spacing: 10) {
+                            Text(zh ? "独立进程" : "Processes")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text(!query.isEmpty || showAllProcesses ? String(others.count) :
+                                    (zh ? "\(others.count) 个活跃" : "\(others.count) active"))
+                                .font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.label)
+                            Spacer()
+                            if query.isEmpty && (showAllProcesses || others.count < tasks.other.count) {
+                                processScope(tasks.other.count)
+                            }
+                        }.padding(.top, matches.isEmpty ? 0 : 8)
                         NativeCard(padding: 0) {
                             ProcessTable(rows: others, width: width, zh: zh)
                         }
-                    } else if matches.isEmpty {
-                        Text(query.isEmpty ? (zh ? "暂无活跃任务" : "No active tasks")
-                                           : (zh ? "没有匹配的任务" : "No matching tasks"))
-                            .foregroundStyle(LFGN.label).padding(.vertical, 12)
+                    } else if matches.isEmpty || (query.isEmpty && !tasks.other.isEmpty) {
+                        HStack {
+                            if matches.isEmpty {
+                                Text(query.isEmpty ? (zh ? "暂无活跃任务" : "No active tasks")
+                                                   : (zh ? "没有匹配的任务" : "No matching tasks"))
+                                    .foregroundStyle(LFGN.label)
+                            }
+                            Spacer()
+                            if query.isEmpty && !tasks.other.isEmpty {
+                                processScope(tasks.other.count, standalone: true)
+                            }
+                        }.padding(.vertical, matches.isEmpty ? 12 : 0)
                     }
-                    if query.isEmpty && !browsing {
+                    if query.isEmpty {
                         if let error = store.historyError {
                             Text(error).font(.system(size: 12)).foregroundStyle(LFGN.danger)
                         } else if !store.recentWorkflows.isEmpty {
@@ -124,6 +140,15 @@ struct WorkflowsView: View {
         } else if store.isConnecting { ProgressView() }
     }
 
+    private func processScope(_ count: Int, standalone: Bool = false) -> some View {
+        let all = standalone ? (zh ? "全部独立进程" : "All independent processes") : (zh ? "全部" : "Show all")
+        return Button(showAllProcesses ? (zh ? "仅活跃" : "Active only") : "\(all) (\(count))") {
+            showAllProcesses.toggle()
+        }
+        .buttonStyle(.plain).font(.system(size: 12, weight: .medium).monospacedDigit())
+        .foregroundStyle(LFGN.series)
+    }
+
     private func reveal(_ id: String, in active: [WorkflowInfo]) {
         guard let workflow = active.first(where: { $0.id == id }) else { return }
         inspection.refresh([])
@@ -148,9 +173,11 @@ struct WorkflowsView: View {
                                 HStack(spacing: 6) {
                                     Text(wf.steps(zh))
                                     Spacer(minLength: 0)
-                                    if wf.hasProgress { Text(Fmt.pct(wf.effectiveProgressPct)) }
+                                    if let value = wf.progressLabel { Text(value).fixedSize() }
+                                }.foregroundStyle(wf.previousProgress == true ? LFGN.muted : LFGN.ink)
+                                if let pct = wf.progressPct {
+                                    ResourceBar(percent: pct, color: wf.previousProgress == true ? LFGN.muted : LFGN.ink, height: 5)
                                 }
-                                if wf.hasProgress { ResourceBar(percent: wf.effectiveProgressPct, height: 5) }
                             }
                             .lineLimit(1).minimumScaleFactor(0.82)
                             .frame(width: compact ? nil : min(255, width * 0.28))
@@ -243,7 +270,7 @@ struct WorkflowsView: View {
                 if !wrap { historyFilters }
             }.font(.system(size: 12)).foregroundStyle(LFGN.label).frame(minHeight: 26)
             if store.outcomeTargets != nil || store.notifiedRuns != nil {
-                Button(zh ? "仅显示通知中的任务  ×" : "Only outcomes from this notification  ×") { store.showResults() }
+                Button(zh ? "仅显示通知中的工作流  ×" : "Only outcomes from this notification  ×") { store.showResults() }
             }
         }.padding(.bottom, 12).background(LFGN.paper)
     }
@@ -334,13 +361,16 @@ private struct WorkflowName: View {
     var body: some View {
         let rule = wf.ruleText(failed: wf.status == "error", detail: false)
         return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                Text(wf.name).font(.system(size: 14, weight: .semibold))
-                    .lineLimit(1).truncationMode(.middle).help(wf.name)
-                if let slots = wf.gpuSlots, !slots.isEmpty {
-                    Text("GPU " + slots.map(String.init).joined(separator: ", "))
-                        .font(.system(size: 12)).foregroundStyle(LFGN.secondary).lineLimit(1)
+            let title = Text(wf.name).font(.system(size: 14, weight: .semibold))
+                .lineLimit(1).truncationMode(.middle).help(wf.name)
+            if let gpu = wf.gpuLabel {
+                let reading = Text(gpu).font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { title; reading }.fixedSize()
+                    VStack(alignment: .leading, spacing: 4) { title; reading }
                 }
+            } else {
+                title
             }
             HStack(spacing: 8) {
                 WorkflowStatus(status: wf.status, zh: zh)

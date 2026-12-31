@@ -5,9 +5,9 @@ import UniformTypeIdentifiers
 
 func eventTitle(_ event: String, _ zh: Bool) -> String {
     switch event {
-    case "completed": return zh ? "任务完成" : "Workflow completed"
-    case "failed": return zh ? "任务失败" : "Workflow failed"
-    case "interrupted": return zh ? "任务中断" : "Workflow interrupted"
+    case "completed": return zh ? "工作流完成" : "Workflow completed"
+    case "failed": return zh ? "工作流失败" : "Workflow failed"
+    case "interrupted": return zh ? "工作流中断" : "Workflow interrupted"
     case "ruleError": return zh ? "首次报错，工作流仍在运行" : "First error while running"
     case "offline": return zh ? "连接中断" : "Connection lost"
     case "online": return zh ? "连接恢复" : "Connection restored"
@@ -615,7 +615,7 @@ struct ArchivePanel: View {
                     (.delete, zh ? "到期删除" : "Auto-delete")
                 ], expanded: true)
                 if draft.choice == .all {
-                    Text(zh ? "永久保留原始采样和任务结果。" : "Keep original readings and workflow results forever.")
+                    Text(zh ? "永久保留原始采样和工作流结果。" : "Keep original readings and workflow results forever.")
                         .foregroundStyle(LFGN.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     HStack {
@@ -649,10 +649,10 @@ struct ArchivePanel: View {
     private var consequence: String {
         let days = draft.days == 1 ? "1 day" : "\(draft.days) days"
         if draft.choice == .delete {
-            return zh ? "超过 \(draft.days) 天的采样、汇总和任务结果将被删除。" :
+            return zh ? "超过 \(draft.days) 天的采样、汇总和工作流结果将被删除。" :
                 "Readings, summaries and workflow results older than \(days) will be deleted."
         }
-        return zh ? "超过 \(draft.days) 天的原始采样将替换为 \(draft.minutes) 分钟汇总，任务结果保留。" :
+        return zh ? "超过 \(draft.days) 天的原始采样将替换为 \(draft.minutes) 分钟汇总，工作流结果保留。" :
             "After \(days), \(draft.minutes)-minute summaries replace individual readings. Workflow results are kept."
     }
 
@@ -661,7 +661,7 @@ struct ArchivePanel: View {
             VStack(spacing: 12) {
                 HStack {
                     MonitorPicker(selection: $dataset, options: [
-                        ("resources", zh ? "资源采样" : "Resources"), ("workflows", zh ? "任务结果" : "Workflows")
+                        ("resources", zh ? "资源采样" : "Resources"), ("workflows", zh ? "工作流结果" : "Workflows")
                     ])
                     Spacer()
                     Button(zh ? "导出 CSV…" : "Export CSV…") { export(profile) }
@@ -710,7 +710,7 @@ struct ArchivePanel: View {
                         MicroStat(label: zh ? "归档区间" : "Summary bins", value: client.info?.bins.formatted() ?? "—")
                         Spacer()
                     }
-                    MicroStat(label: zh ? "任务结果" : "Workflows", value: client.info?.tasks.formatted() ?? "—", alignment: .trailing)
+                    MicroStat(label: zh ? "工作流结果" : "Workflows", value: client.info?.tasks.formatted() ?? "—", alignment: .trailing)
                 }
                 if let info = client.info, let file = info.fileBytes, let reusable = info.reusable {
                     HStack {
@@ -780,7 +780,7 @@ struct ArchivePanel: View {
     private func purge(_ server: ServerProfile) {
         let date = Fmt.archiveDay(cutoffDay)
         guard confirm(zh ? "清理 \(server.title) 的历史？" : "Delete history for \(server.title)?",
-                      zh ? "永久删除 \(date) 之前的资源采样、归档和任务结果。此操作不可撤销。"
+                      zh ? "永久删除 \(date) 之前的资源采样、归档和工作流结果。此操作不可撤销。"
                          : "Permanently delete samples, archives and workflow results before \(date). This cannot be undone.",
                       zh ? "永久删除" : "Delete Permanently") else { return }
         client.perform(ArchiveOperation(kind: "purge", end: cutoffDay.timeIntervalSince1970), profile: server, store: store)

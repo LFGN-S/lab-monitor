@@ -252,8 +252,8 @@ struct CurrentTasks {
         }
     }
 
-    func processes(matching text: String, searching: Bool) -> [LiveProcess] {
-        other.filter { (searching || !text.isEmpty || $0.active) && $0.matches(text) }
+    func processes(matching text: String, showAll: Bool) -> [LiveProcess] {
+        other.filter { (showAll || !text.isEmpty || $0.active) && $0.matches(text) }
     }
 }
 
@@ -306,7 +306,6 @@ struct WorkflowInfo: Decodable, Identifiable {
     let procCount: Int?
     let finishedSteps: Int?
     let totalSteps: Int?
-    let progressPct: Double?
     let rules: [String]?
     let runningJobs: [String: [Int]]?
     let failedJobs: [String: [Int]]?
@@ -315,6 +314,7 @@ struct WorkflowInfo: Decodable, Identifiable {
     let progressAt: Double?
     let errorSummary: String?
     let gpuSlots: [Int]?
+    let gpuMiB: Double?
     let previousProgress: Bool?
     let runID: String?
 
@@ -327,24 +327,26 @@ struct WorkflowInfo: Decodable, Identifiable {
     }
 
     func steps(_ zh: Bool) -> String {
-        guard let totalSteps, totalSteps > 0 else { return zh ? "暂无步数进度" : "Steps unavailable" }
+        guard let totalSteps, totalSteps > 0 else { return "—" }
         let prefix = previousProgress == true ? (zh ? "上次确认 " : "Last seen ") : ""
         return prefix + "\(finishedSteps.map(String.init) ?? "—") / \(totalSteps)" + (zh ? " 步" : " steps")
     }
 
-    var hasProgress: Bool {
-        if let finishedSteps, let totalSteps, totalSteps > 0 {
-            return finishedSteps >= 0
-        }
-        return false
+    var gpuLabel: String? {
+        guard let gpuSlots, !gpuSlots.isEmpty else { return nil }
+        return Fmt.gpu(gpuSlots, mib: gpuMiB)
     }
 
-    var effectiveProgressPct: Double {
-        if let progressPct { return min(100, max(0, progressPct)) }
-        if let finishedSteps, let totalSteps, totalSteps > 0 {
-            return min(100, max(0, (Double(finishedSteps) / Double(totalSteps)) * 100.0))
-        }
-        return 0
+    var progressPct: Double? {
+        guard let finishedSteps, finishedSteps >= 0, let totalSteps, totalSteps > 0 else { return nil }
+        return min(100, 100 * Double(finishedSteps) / Double(totalSteps))
+    }
+
+    var progressLabel: String? {
+        guard let pct = progressPct else { return nil }
+        if pct > 0 && pct < 0.1 { return "<0.1%" }
+        if pct > 99.9 && pct < 100 { return ">99.9%" }
+        return Fmt.pct(pct)
     }
 
     var hasWarning: Bool { status == "error" || status == "stalled" }
@@ -366,13 +368,12 @@ struct WorkflowInfo: Decodable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case pid, start, name, cwd, status, cores, rules, gpuSlots, previousProgress, runID
+        case pid, start, name, cwd, status, cores, rules, gpuSlots, gpuMiB, previousProgress, runID
         case rssGb = "rss_gb"
         case elapsedS = "elapsed_s"
         case procCount = "proc_count"
         case finishedSteps = "finished_steps"
         case totalSteps = "total_steps"
-        case progressPct = "progress_pct"
         case runningJobs = "running_jobs"
         case failedJobs = "failed_jobs"
         case logFile = "log_file"
@@ -405,9 +406,17 @@ struct WorkflowSummary {
         if stalled > 0 { parts.append(issueLabel("stalled", zh: zh)) }
         return parts.joined(separator: " · ")
     }
-    func description(_ zh: Bool) -> String {
-        let label = zh ? "\(total) 个活跃工作流" : "\(total) active \(total == 1 ? "workflow" : "workflows")"
-        return hasWarning ? label + " · " + issueDescription(zh) : label
+    func counts(_ zh: Bool, independent: Int) -> String {
+        var parts: [String] = []
+        if total > 0 {
+            parts.append(zh ? "\(total) 个工作流" : "\(total) \(total == 1 ? "workflow" : "workflows")")
+        }
+        if independent > 0 {
+            let noun = independent == 1 ? "process" : "processes"
+            parts.append(zh ? "\(independent) 个独立活跃进程" :
+                         "\(independent) \(total > 0 ? "other " : "")active \(noun)")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -826,6 +835,11 @@ enum UserSortColumn: String, CaseIterable {
 // MARK: - Formatting Helpers
 
 enum Fmt {
+    static func gpu(_ slots: [Int], mib: Double?) -> String {
+        guard !slots.isEmpty else { return "—" }
+        return "GPU " + slots.map(String.init).joined(separator: ", ") + " · " + Fmt.mib(mib)
+    }
+
     static func cpuUsage(_ value: Double, zh: Bool) -> String {
         let amount = cores(value)
         return amount + (zh ? " 核" : (amount == "1" ? " core" : " cores"))
@@ -1146,7 +1160,7 @@ struct CompletionBatch {
 
     func body(_ zh: Bool) -> String {
         if count > 1 { return zh ? "\(count) 个工作流已完成" : "\(count) workflows completed" }
-        let label = zh ? "任务完成" : "Workflow completed"
+        let label = zh ? "工作流完成" : "Workflow completed"
         return detail.isEmpty ? label : "\(label) · \(detail)"
     }
 }
