@@ -59,7 +59,7 @@ struct UsersView: View {
 
     var body: some View {
         let zh = store.zh
-        ScrollView {
+        StableScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 StatusBanner(store: store)
 
@@ -121,8 +121,7 @@ struct UsersView: View {
                 }
             }
             .frame(maxWidth: 1040)
-            .padding(20)
-            .frame(maxWidth: .infinity)
+            .padding(.vertical, 20)
         }
     }
 

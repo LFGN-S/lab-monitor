@@ -63,10 +63,10 @@ struct SettingsView: View {
                     serverEditor
                 }
             } else {
-                ScrollView {
+                StableScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         if tab == 0 { general } else { monitoring }
-                    }.padding(24)
+                    }.padding(.vertical, 24)
                 }
             }
         }
@@ -80,7 +80,6 @@ struct SettingsView: View {
         .onChange(of: store.preferences.profiles) {
             if let saved {
                 draft.archive = saved.archive
-                draft.legacy = saved.legacy
             }
         }
         .sheet(isPresented: $showArchive) { ArchivePanel(store: store) }
@@ -167,7 +166,7 @@ struct SettingsView: View {
             }
             Divider()
             row(zh ? "菜单栏显示 CPU 占用" : "Include CPU usage") {
-                Toggle("CPU", isOn: Binding(get: { store.preferences.compactMenu == true }, set: { value in
+                Toggle("CPU", isOn: Binding(get: { store.preferences.compactMenu }, set: { value in
                     var next = store.preferences
                     next.compactMenu = value
                     store.save(next)
@@ -225,7 +224,7 @@ struct SettingsView: View {
                 if let profile = store.profile {
                     Text(profile.title).lineLimit(1)
                     Spacer()
-                    Text((profile.archive ?? ArchivePolicy()).summary(zh))
+                    Text(profile.archive.summary(zh))
                         .foregroundStyle(LFGN.secondary).lineLimit(1)
                 } else {
                     Text(zh ? "未选择服务器" : "No server selected").foregroundStyle(LFGN.label)
@@ -266,7 +265,7 @@ struct SettingsView: View {
 
     private var profileList: some View {
         VStack(spacing: 8) {
-            ScrollView {
+            StableScrollView(inset: 22) {
                 VStack(spacing: 4) {
                     ForEach(store.preferences.profiles) { server in
                         Button { edit(server) } label: {
@@ -288,14 +287,14 @@ struct SettingsView: View {
                     }
                 }
             }
-            Divider()
+            Divider().padding(.horizontal, 16)
             HStack {
                 Button { edit(ServerProfile()) } label: { Image(systemName: "plus") }.help(zh ? "添加服务器" : "Add Server")
                 Button { remove() } label: { Image(systemName: "minus") }.disabled(saved == nil)
                     .help(zh ? "移除配置" : "Remove profile")
                 Spacer()
-            }.padding(4).disabled(store.demoMode)
-        }.padding(10).frame(width: 186).background(LFGN.sidebar)
+            }.padding(.horizontal, 20).padding(.vertical, 4).disabled(store.demoMode)
+        }.padding(.vertical, 10).frame(width: 196).background(LFGN.sidebar)
     }
 
     private func remove() {
@@ -329,7 +328,7 @@ struct SettingsView: View {
     private var ready: Bool { draft.valid && validThreshold && (!privateKey || !draft.key.isEmpty) && !store.demoMode }
     private var serverEditor: some View {
         VStack(spacing: 0) {
-            ScrollView {
+            StableScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     connection
                     group(zh ? "监控范围" : "Monitoring scope") {
@@ -362,7 +361,7 @@ struct SettingsView: View {
                     if let snap = store.testState?.snapshot ?? (draft == store.profile ? store.snapshot : nil) {
                         information(snap)
                     }
-                }.padding(18)
+                }.padding(.vertical, 18)
             }
             Divider()
             VStack(alignment: .leading, spacing: 8) {
@@ -384,7 +383,7 @@ struct SettingsView: View {
                         }.buttonStyle(.borderedProminent).disabled(!ready || store.testing || saved == draft)
                     }
                 }
-            }.padding(16).background(LFGN.surface)
+            }.padding(.vertical, 16).padding(.horizontal, LFGN.contentInset).background(LFGN.surface)
         }
     }
 
@@ -494,7 +493,7 @@ final class ArchiveClient {
         let job = Worker()
         worker = job
         let start = StartWorker(mode: "archive", profile: profile, settings: store.preferences.monitoring,
-                                source: "", operation: op)
+                                operation: op)
         do {
             try job.launch(start, in: store.folder) { [weak self, weak job] event in
                 guard let self, let job, self.worker === job else { return }
@@ -540,7 +539,7 @@ struct ArchivePanel: View {
     @State private var cutoff = Calendar.current.date(byAdding: .day, value: -90, to: Date())!
     private var zh: Bool { store.zh }
     private var profile: ServerProfile? { store.preferences.profiles.first { $0.id == profileID } }
-    private var saved: ArchivePolicy { profile?.archive ?? ArchivePolicy(days: store.preferences.monitoring.days) }
+    private var saved: ArchivePolicy { profile?.archive ?? ArchivePolicy() }
     private var cutoffDay: Date { Calendar.current.startOfDay(for: cutoff) }
 
     init(store: MonitorStore) {
@@ -562,19 +561,19 @@ struct ArchivePanel: View {
                         .foregroundStyle(LFGN.secondary).help(profile.title)
                 }
             }
+            .padding(.horizontal, LFGN.contentInset)
             if let profile {
-                ScrollView {
+                StableScrollView {
                     VStack(spacing: 14) {
                         overview
                         retention
                         if saved == policy { historyActions(profile) }
                     }
                 }
-                .scrollBounceBehavior(.basedOnSize)
                 .modifier(InspectorFocus())
                 .disabled(client.busy)
             }
-            Divider()
+            Divider().padding(.horizontal, LFGN.contentInset)
             HStack {
                 if saved == policy {
                     if client.busy { ProgressView().controlSize(.small) }
@@ -594,9 +593,9 @@ struct ArchivePanel: View {
                         }.buttonStyle(.borderedProminent)
                     }
                 }
-            }.disabled(client.busy)
+            }.padding(.horizontal, LFGN.contentInset).disabled(client.busy)
         }
-        .padding(22).frame(width: 550, height: 518)
+        .padding(.vertical, 22).frame(width: 550, height: 518)
         .background(LFGN.paper).tint(LFGN.series)
         .environment(\.locale, Locale(identifier: zh ? "zh_CN" : "en_US"))
         .interactiveDismissDisabled(client.busy)

@@ -13,7 +13,7 @@ enum NativeChecks {
         defer { try? FileManager.default.removeItem(at: data) }
         let config = data.appendingPathComponent("config.json")
         let profile = ServerProfile(host: "demo-node", login: "reader", port: "22",
-                                    key: "/example/reader's key", user: "demo", legacy: true)
+                                    key: "/example/reader's key", user: "demo")
         precondition(profile.valid && profile.verifyCommand.hasSuffix("-- 'demo-node'"))
         precondition(profile.verifyCommand.contains("-l 'reader'"))
         precondition(profile.terminalCommand(for: "keyPermissions") == "chmod 600 '/example/reader'\\''s key'")
@@ -29,9 +29,8 @@ enum NativeChecks {
             """)
         precondition(aliases == ["one", "third", "two"])
 
-        // A 3.0 profile has no archive field, regardless of its old rolling window.
         let original = try JSONDecoder().decode(ServerProfile.self, from: JSONEncoder().encode(profile))
-        precondition((original.archive ?? ArchivePolicy(days: 1)).mode == .original)
+        precondition(original.archive.mode == .original)
         for mode in [ArchivePolicy.Mode.original, .compact5, .compact15, .rolling] {
             let saved = ArchivePolicy(mode: mode, days: 3)
             var draft = ArchivePolicy.Draft(saved)
@@ -46,9 +45,15 @@ enum NativeChecks {
         compact.archive = ArchivePolicy(mode: .compact15, days: 3)
         var managed = Preferences(profiles: [compact], selected: compact.id)
         precondition(managed.saveProfile(original).archive == compact.archive)
-        precondition(managed.saveProfile(compact, asNew: true).archive == nil)
+        precondition(managed.saveProfile(compact, asNew: true).archive == ArchivePolicy())
         let from = Date(timeIntervalSince1970: 120)
         let to = Date(timeIntervalSince1970: 86400)
+        let blank = MonitorStore(demoMode: false, dataDirectory: data.appendingPathComponent("blank"))
+        var setup = false
+        blank.openSettings = { _ in setup = true }
+        blank.start()
+        precondition(setup && blank.liveStatus == .unconfigured && blank.profile == nil)
+        blank.stop()
         let custom = TrendWindow.dates(from, to).request(pixels: 480)
         precondition(custom.hours == 0 && custom.start == 120 && custom.end == 86400)
         precondition(HistoryRange.days90.rawValue == 2160 && HistoryRange.days30.rawValue == 720)
@@ -130,17 +135,21 @@ enum NativeChecks {
         precondition(jumping.nextIssue("error", in: [a,b]) == nil)
         let parallel = try JSONDecoder().decode(WorkflowInfo.self, from: Data("""
         {"pid":5,"name":"jobs","status":"error","cores":1,"rss_gb":1,"elapsed_s":33,
+         "cwd":"/work/run","log_file":"/work/run/.logs/run.log",
          "running_jobs":{"render":[6]},"failed_jobs":{"render":[2,4]},
-         "gpuSlots":[0,1],"gpuMiB":3072,"finished_steps":6,"total_steps":873,"progress_pct":1}
+         "gpuSlots":[0,1],"gpuMiB":3072,"finished_steps":6,"total_steps":873}
         """.utf8))
+        precondition(parallel.logDisplayPath == "./.logs/run.log" && parallel.logFile == "/work/run/.logs/run.log")
         precondition(parallel.ruleText(failed: false, detail: false) == "render #6")
         precondition(parallel.ruleText(failed: true, detail: true) == "render #2, #4")
         precondition(parallel.gpuLabel == "GPU 0, 1 · 3 GiB" && Fmt.pct(parallel.progressPct) == "0.7%")
         let partial = try JSONDecoder().decode(WorkflowInfo.self, from: Data("""
         {"pid":5,"name":"jobs","status":"error","cores":1,"rss_gb":1,"elapsed_s":33,
-         "rules":[],"latest_rule":"render","failed_jobs":{"render":[]},"gpuSlots":[1],
-         "total_steps":1109,"progress_pct":0}
+         "cwd":"/work/run","log_file":"/work/run-other/out.log",
+         "rules":[],"failed_jobs":{"render":[]},"gpuSlots":[1],
+         "total_steps":1109}
         """.utf8))
+        precondition(partial.logDisplayPath == "/work/run-other/out.log")
         precondition(partial.ruleText(failed: false, detail: false) == nil)
         precondition(partial.ruleText(failed: true, detail: true) == "render")
         precondition(partial.progressPct == nil && partial.steps(false) == "— / 1109 steps")
@@ -185,11 +194,10 @@ enum NativeChecks {
         _ = prefs.saveProfile(profile)
         precondition(prefs.active == profile)
         let other = prefs.saveProfile(profile, asNew: true)
-        precondition(other.id != profile.id && !other.legacy && prefs.active == profile)
-        precondition(prefs.finishMigration(profile.id) && !prefs.finishMigration(profile.id))
+        precondition(other.id != profile.id && prefs.active == profile)
         var edited = profile
         edited.name = "Renamed"
-        precondition(!prefs.saveProfile(edited).legacy)
+        precondition(prefs.saveProfile(edited).id == profile.id)
         edited.host = "another"
         precondition(prefs.saveProfile(edited).id != profile.id && prefs.active?.id == profile.id)
         prefs.removeProfile(profile.id)
@@ -215,7 +223,7 @@ enum NativeChecks {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: service.path)
         let worker = Worker()
         var results: [String] = []
-        try worker.launch(StartWorker(mode: "test", profile: profile, settings: Monitoring(), source: ""),
+        try worker.launch(StartWorker(mode: "test", profile: profile, settings: Monitoring()),
                           in: folder) { event in
             switch event {
             case .decodeError: results.append("bad")
@@ -232,11 +240,10 @@ enum NativeChecks {
         precondition(results == ["bad", "online", "completed", "exit 0"])
         precondition(Worker.drain() && !worker.process.isRunning)
 
-        // Exercise the real store with a live fake worker and an unchanged legacy profile.
+        // Exercise the real store with a live fake worker and a saved profile.
         let stream = """
         #!/bin/sh
         read -r request
-        echo '{"migrated":"\(profile.id.uuidString)"}'
         echo 'bad line'
         echo '{"state":{"demo":false,"ok":false,"stale":false,"error":"changed","errorKind":"identity","paused":true}}'
         while read -r command; do
@@ -273,7 +280,7 @@ enum NativeChecks {
         }
         precondition(store.connectionError == nil && store.state?.errorKind == "identity")
         let persisted = try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: config))
-        precondition(persisted.active?.legacy == false)
+        precondition(persisted.active == profile)
         await store.manualRefresh()
         for _ in 0..<200 {
             if live { break }
@@ -300,6 +307,22 @@ enum NativeChecks {
         precondition(store.plot?.id == cached && !store.loadingHistory)
         store.selectedSection = .storage
         precondition(store.plot?.id == diskWeek && !store.loadingHistory)
+        // A disk-only week must not populate the full seven-day chart cache.
+        precondition(TrendWindow.storageWeek.request(pixels: 480).diskOnly == true)
+        store.trendWindow = .preset(.days7)
+        store.selectedSection = .trends
+        for _ in 0..<200 {
+            if !store.loadingHistory { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(store.plot != nil && store.plot?.id != diskWeek)
+        // Resizing Trends must not change the independent Storage cache.
+        store.chartWidth(750)
+        store.selectedSection = .storage
+        precondition(store.plot?.id == diskWeek && !store.loadingHistory)
+        store.chartWidth(480)
+        store.trendWindow = .preset(.days90)
+        precondition(store.plot?.id == diskWeek)
         let session = store.session
         var renamed = store.preferences
         renamed.profiles[0].name = "Renamed"
@@ -315,14 +338,14 @@ enum NativeChecks {
         store.state = try JSONDecoder().decode(MonitorState.self, from: Data(#"""
         {"demo":true,"ok":true,"stale":false,"snapshot":{
           "timestamp":100,"hostname":"example","user":"demo","load_avg":[],"uptime_s":100,
-          "cpu":{"total_cores":8,"idle_cores":6,"mine_cores":0,"others_cores":2},
-          "memory":{"total_gb":128,"mine_gb":0,"free_gb":96},
+          "cpu":{"total_cores":8,"busy_pct":25,"mine_cores":0,"others_cores":2},
+          "memory":{"total_gb":128,"mine_gb":0,"used_gb":32},
           "disk":{"mount":"/home","total_gb":158600,"free_gb":113,"used_gb":158487,
-                  "used_pct":99.93,"free_pct":0.07,"threshold":200,"alert":true},
+                  "used_pct":99.93,"threshold":200,"alert":true},
           "workflows":[],"otherCount":0}}
         """#.utf8))
         let reading = store.snapshot!
-        precondition(reading.cpu.effectiveBusyPct == 25 && reading.memory.usedPct == 25)
+        precondition(reading.cpu.busyPct == 25 && reading.memory.usedPct == 25)
         precondition(reading.disk.usageLabel == "99.93%")
         precondition(reading.disk.alertDescription(limit: store.diskThreshold, zh: false) == "87 GiB below limit")
         store.dashboardVisible = false

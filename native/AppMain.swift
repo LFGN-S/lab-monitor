@@ -40,7 +40,7 @@ struct MainContentView: View {
                             Button(store.zh ? "打开设置" : "Open Settings") { store.openSettings?(.servers) }
                         }
                     } else {
-                        detailView(width: max(0, width - 40)).id(store.session)
+                        detailView(width: max(0, width - 2 * LFGN.contentInset)).id(store.session)
                     }
                 }
                     .frame(width: width, height: max(0, geo.size.height / zoom))
@@ -117,30 +117,29 @@ struct MainContentView: View {
     private var sidebar: some View {
         let zh = store.zh
         return VStack(spacing: 0) {
-            ScrollView {
-                VStack(spacing: 6) {
-                    ForEach(SidebarSection.allCases) { section in
-                        let selected = section == store.selectedSection
-                        Button {
-                            focusedSection = nil
-                            store.selectedSection = section
-                        } label: {
-                            sidebarRow(section, zh: zh)
-                                .font(.system(size: 14, weight: selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? LFGN.ink : LFGN.secondary)
-                                .padding(.horizontal, 12)
-                                .frame(height: 42)
-                                .background(selected ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .focused($focusedSection, equals: section)
-                        .focusEffectDisabled()
-                        .accessibilityAddTraits(selected ? .isSelected : [])
+            VStack(spacing: 6) {
+                ForEach(SidebarSection.allCases) { section in
+                    let selected = section == store.selectedSection
+                    Button {
+                        focusedSection = nil
+                        store.selectedSection = section
+                    } label: {
+                        sidebarRow(section, zh: zh)
+                            .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? LFGN.ink : LFGN.secondary)
+                            .padding(.horizontal, 12)
+                            .frame(height: 42)
+                            .background(selected ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .focused($focusedSection, equals: section)
+                    .focusEffectDisabled()
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                .padding(.horizontal, 12).padding(.vertical, 14)
             }
+            .padding(.horizontal, 12).padding(.vertical, 14)
+            .frame(maxHeight: .infinity, alignment: .top)
             Divider().opacity(0.5)
 
             sidebarFooter(zh: zh)
@@ -309,9 +308,9 @@ final class MenuReadingsView: NSView {
               color: stale ? .systemRed : .secondaryLabelColor, size: 12)
         y += 24
         separator()
-        let cpuVal = (snap.cpu.estimated == true ? "~" : "") + String(format: "%.1f%%", snap.cpu.effectiveBusyPct)
+        let cpuVal = (snap.cpu.estimated == true ? "~" : "") + String(format: "%.1f%%", snap.cpu.busyPct)
         row("cpu", zh ? "CPU 使用率" : "CPU usage", cpuVal)
-        row("memorychip", zh ? "已用内存" : "Memory used", Fmt.gib(snap.memory.effectiveUsedGb))
+        row("memorychip", zh ? "已用内存" : "Memory used", Fmt.gib(snap.memory.usedGb))
         row(snap.disk.alert ? "exclamationmark.triangle.fill" : "internaldrive",
             zh ? "磁盘剩余" : "Disk free", snap.disk.available == false ? "—" : Fmt.gib(snap.disk.freeGb), warning: snap.disk.alert)
         separator()
@@ -608,8 +607,8 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Lab Monitor")
                 ?? NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Lab Monitor")
         }
-        let text = store.preferences.compactMenu == true && store.liveStatus == .online
-            ? store.snapshot.map { " " + Fmt.pct($0.cpu.effectiveBusyPct) } ?? "" : ""
+        let text = store.preferences.compactMenu && store.liveStatus == .online
+            ? store.snapshot.map { " " + Fmt.pct($0.cpu.busyPct) } ?? "" : ""
         if statusItem.button?.title != text {
             statusItem.length = text.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
             statusItem.button?.imagePosition = text.isEmpty ? .imageOnly : .imageLeading
@@ -620,7 +619,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             let stale = store.liveStatus != .online
             let demo = store.state?.demo == true
             let est = snap.cpu.estimated == true ? "~" : ""
-            let cpuStr = est + String(format: "%.1f%%", snap.cpu.effectiveBusyPct)
+            let cpuStr = est + String(format: "%.1f%%", snap.cpu.busyPct)
             let low = snap.disk.alert
             message = stale
                 ? (zh ? "数据过期 · " : "Stale · ") + Fmt.stamp(snap.timestamp)

@@ -11,6 +11,7 @@ struct WorkflowsView: View {
     @State private var liveQuery = ""
     @State private var dates = CalendarRange(first: Date(), last: Date())
     @State private var showDates = false
+    private let resultInset: CGFloat = 16
     private var zh: Bool { store.zh }
     private var current: Bool { store.taskView == .current }
     private var query: String { liveQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -20,21 +21,23 @@ struct WorkflowsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            StatusBanner(store: store)
-            if current {
+            VStack(alignment: .leading, spacing: 14) {
+                StatusBanner(store: store)
                 heading
-                live.opacity(store.isStale ? 0.72 : 1)
-            } else {
-                history
+                if !current { historyToolbar }
             }
+            .frame(maxWidth: 1200)
+            .padding(.horizontal, LFGN.contentInset)
+            .frame(maxWidth: .infinity)
+            if current { live.opacity(store.isStale ? 0.72 : 1) }
+            else { history }
         }
         .onChange(of: store.taskView) {
             closeSearch()
             if !current { inspection.refresh([]) }
         }
-        .frame(maxWidth: 1200, maxHeight: .infinity, alignment: .topLeading)
-        .padding([.horizontal, .top], 20)
-        .frame(maxWidth: .infinity, alignment: .top)
+        .padding(.top, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private var heading: some View {
@@ -42,7 +45,12 @@ struct WorkflowsView: View {
             Text(zh ? "任务" : "Tasks")
                 .font(.system(size: 23, design: .serif)).foregroundStyle(LFGN.ink).fixedSize()
             Spacer(minLength: 0)
-            MonitorPicker(selection: $store.taskView, options: TaskView.allCases.map { ($0, $0.label(zh)) })
+            MonitorPicker(selection: $store.taskView, options: TaskView.allCases.map {
+                ($0, width < 500 && !zh && $0 == .history ? "History" : $0.label(zh))
+            })
+            if current, let tasks = store.currentTasks, showAllProcesses || tasks.other.contains(where: { !$0.active }) {
+                processScope(tasks.other.count)
+            }
             MonitorSearchField(current ? (zh ? "程序、工作流或 PID" : "Task or PID")
                                        : (zh ? "工作流名称" : "Workflow name"),
                                text: searchText, zh: zh)
@@ -61,7 +69,7 @@ struct WorkflowsView: View {
             let ids = tasks.workflows.map(\.id)
             let matches = tasks.workflows(matching: query)
             let others = tasks.processes(matching: query, showAll: showAllProcesses)
-            ScrollView {
+            StableScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     if !matches.isEmpty {
                         WorkflowHeading(summary: WorkflowSummary(matches), zh: zh) { status in
@@ -69,6 +77,7 @@ struct WorkflowsView: View {
                                 reveal(id, in: tasks.workflows)
                             }
                         }
+                        .padding(.horizontal, LFGN.sectionInset)
                         ForEach(inspection.rows(matches)) { wf in
                             workflowCard(wf, members: tasks.members[wf.id] ?? [], ids: ids).id(wf.id)
                         }
@@ -87,25 +96,14 @@ struct WorkflowsView: View {
                                     (zh ? "\(others.count) 个活跃" : "\(others.count) active"))
                                 .font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.label)
                             Spacer()
-                            if query.isEmpty && (showAllProcesses || others.count < tasks.other.count) {
-                                processScope(tasks.other.count)
-                            }
-                        }.padding(.top, matches.isEmpty ? 0 : 8)
+                        }.padding(.horizontal, LFGN.sectionInset).padding(.top, matches.isEmpty ? 0 : 8)
                         NativeCard(padding: 0) {
                             ProcessTable(rows: others, width: width, zh: zh)
                         }
-                    } else if matches.isEmpty || (query.isEmpty && !tasks.other.isEmpty) {
-                        HStack {
-                            if matches.isEmpty {
-                                Text(query.isEmpty ? (zh ? "暂无活跃任务" : "No active tasks")
-                                                   : (zh ? "没有匹配的任务" : "No matching tasks"))
-                                    .foregroundStyle(LFGN.label)
-                            }
-                            Spacer()
-                            if query.isEmpty && !tasks.other.isEmpty {
-                                processScope(tasks.other.count, standalone: true)
-                            }
-                        }.padding(.vertical, matches.isEmpty ? 12 : 0)
+                    } else if matches.isEmpty {
+                        Text(query.isEmpty ? (zh ? "暂无活跃任务" : "No active tasks")
+                                           : (zh ? "没有匹配的任务" : "No matching tasks"))
+                            .foregroundStyle(LFGN.label).padding(.vertical, 12)
                     }
                     if query.isEmpty {
                         if let error = store.historyError {
@@ -113,13 +111,17 @@ struct WorkflowsView: View {
                         } else if !store.recentWorkflows.isEmpty {
                             HStack {
                                 Text(zh ? "最近工作流" : "Recent workflows")
-                                    .font(.system(size: 18, design: .serif))
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .padding(.leading, LFGN.sectionInset)
                                 Spacer()
                                 Button { store.showResults() } label: {
                                     HStack(spacing: 5) {
                                         Text(zh ? "查看全部" : "View all")
-                                        Image(systemName: "chevron.right").font(.system(size: 11))
+                                        Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
                                     }
+                                    .font(.system(size: 12))
+                                    .padding(.trailing, LFGN.sectionInset)
+                                    .contentShape(Rectangle())
                                 }.buttonStyle(.plain).foregroundStyle(LFGN.label)
                             }.padding(.top, 8)
                             workflowTable(store.recentWorkflows)
@@ -127,6 +129,7 @@ struct WorkflowsView: View {
                     }
                 }
                 .scrollTargetLayout()
+                .frame(maxWidth: 1200)
                 .padding(.bottom, 20)
             }
             .scrollPosition(id: $visibleWorkflow, anchor: .top)
@@ -140,13 +143,28 @@ struct WorkflowsView: View {
         } else if store.isConnecting { ProgressView() }
     }
 
-    private func processScope(_ count: Int, standalone: Bool = false) -> some View {
-        let all = standalone ? (zh ? "全部独立进程" : "All independent processes") : (zh ? "全部" : "Show all")
-        return Button(showAllProcesses ? (zh ? "仅活跃" : "Active only") : "\(all) (\(count))") {
+    private func processScope(_ count: Int) -> some View {
+        let action = showAllProcesses ? (zh ? "仅活跃" : "Active only") :
+            (zh ? "全部独立进程" : "All independent processes")
+        return Button {
             showAllProcesses.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "list.bullet").fontWeight(.medium)
+                if width >= 610 { Text(zh ? "进程" : "Processes") }
+                if width >= 500 { Text(String(count)).monospacedDigit() }
+            }
+            .font(.system(size: 12)).lineLimit(1)
+            .foregroundStyle(showAllProcesses ? LFGN.ink : LFGN.secondary)
+            .padding(.horizontal, 9).frame(height: 28)
+            .background(showAllProcesses ? LFGN.selection : LFGN.surface, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(LFGN.line))
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).font(.system(size: 12, weight: .medium).monospacedDigit())
-        .foregroundStyle(LFGN.series)
+        .fixedSize().buttonStyle(.plain)
+        .disabled(!query.isEmpty)
+        .help(action).accessibilityLabel("\(action) (\(count))")
+        .accessibilityAddTraits(showAllProcesses ? .isSelected : [])
     }
 
     private func reveal(_ id: String, in active: [WorkflowInfo]) {
@@ -160,28 +178,18 @@ struct WorkflowsView: View {
     }
 
     private func workflowCard(_ wf: WorkflowInfo, members: [LiveProcess], ids: [String]) -> some View {
-        let compact = width < 660
+        let compact = width < 685
         let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 9))
                              : AnyLayout(HStackLayout(spacing: 22))
-        return NativeCard(leftAccent: wf.hasWarning ? LFGN.warning : nil, padding: 14) {
-            VStack(alignment: .leading, spacing: 10) {
+        return NativeCard(leftAccent: wf.hasWarning ? LFGN.warning : nil, padding: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 Button { inspection.reveal(wf, in: ids) } label: {
                     layout {
                         WorkflowName(wf: wf, zh: zh)
                         HStack(spacing: compact ? 18 : 24) {
-                            VStack(alignment: .leading, spacing: 7) {
-                                HStack(spacing: 6) {
-                                    Text(wf.steps(zh))
-                                    Spacer(minLength: 0)
-                                    if let value = wf.progressLabel { Text(value).fixedSize() }
-                                }.foregroundStyle(wf.previousProgress == true ? LFGN.muted : LFGN.ink)
-                                if let pct = wf.progressPct {
-                                    ResourceBar(percent: pct, color: wf.previousProgress == true ? LFGN.muted : LFGN.ink, height: 5)
-                                }
-                            }
-                            .lineLimit(1).minimumScaleFactor(0.82)
-                            .frame(width: compact ? nil : min(255, width * 0.28))
-                            .frame(maxWidth: compact ? .infinity : nil)
+                            WorkflowProgress(wf: wf, zh: zh)
+                                .frame(width: compact ? nil : min(255, width * 0.28))
+                                .frame(maxWidth: compact ? .infinity : nil)
                             VStack(alignment: .trailing, spacing: 4) {
                                 Text("\(Fmt.cpuUsage(wf.cores, zh: zh)) · \(Fmt.rss(wf.rssGb)) RSS")
                                 Text((zh ? "已运行 " : "Elapsed ") + Fmt.duration(wf.elapsedS, zh: zh))
@@ -190,12 +198,12 @@ struct WorkflowsView: View {
                             .lineLimit(1).minimumScaleFactor(0.82)
                             .frame(width: compact ? 166 : 190, alignment: .trailing)
                         }.font(.system(size: 12).monospacedDigit())
-                    }.contentShape(Rectangle())
+                    }
                 }
-                .buttonStyle(.plain).foregroundStyle(LFGN.ink)
+                .buttonStyle(WorkflowLinkStyle())
                 .accessibilityHint(zh ? "查看工作流详情" : "Show workflow details")
                 if !query.isEmpty && !wf.matches(query) {
-                    ProcessTable(rows: members.filter { $0.matches(query) }, width: width - 28, zh: zh)
+                    ProcessTable(rows: members.filter { $0.matches(query) }, width: width, zh: zh)
                 }
             }
         }
@@ -246,16 +254,15 @@ struct WorkflowsView: View {
 
     private var historyToolbar: some View {
         let page = store.workflowPage
-        let wrap = width < (store.taskDates != nil && width >= 600 ? 810 : 624)
+        let wrap = width - LFGN.sectionInset < (store.taskDates != nil && width >= 600 ? 810 : 624)
         return VStack(alignment: .trailing, spacing: 8) {
-            heading
             if wrap { historyFilters }
             HStack(spacing: 10) {
                 if let page {
                     Text(zh ? "\(page.total) 条记录" : page.total == 1 ? "1 result" : "\(page.total) results")
-                        .monospacedDigit().fixedSize()
-                        .help(zh ? "从最后一次看到运行到首次发现结束。旧记录仅有发现时间。" :
-                              "Last seen running to first observed end. Older records have only the observation time.")
+                        .monospacedDigit().fixedSize().padding(.leading, LFGN.sectionInset)
+                        .help(zh ? "最后运行时间至首次发现结束时间" :
+                              "Last seen running to first observed end.")
                 }
                 Spacer(minLength: 0)
                 if let range = store.taskDates, width < 600 {
@@ -271,28 +278,30 @@ struct WorkflowsView: View {
             }.font(.system(size: 12)).foregroundStyle(LFGN.label).frame(minHeight: 26)
             if store.outcomeTargets != nil || store.notifiedRuns != nil {
                 Button(zh ? "仅显示通知中的工作流  ×" : "Only outcomes from this notification  ×") { store.showResults() }
+                    .padding(.trailing, LFGN.sectionInset)
             }
-        }.padding(.bottom, 12).background(LFGN.paper)
+        }
     }
 
-    // Keep the controls and the table on the same trailing edge, including with a visible scroll bar.
     private var history: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    Section {
-                        if let err = store.historyError { Text(err).foregroundStyle(LFGN.danger).padding(.bottom, 10) }
-                        if let page = store.workflowPage {
-                            workflowTable(page.rows)
-                        } else if store.loadingHistory { ProgressView().controlSize(.small) }
-                    } header: {
-                        historyToolbar.id("history-header")
+        ScrollViewReader { reader in
+            StableScrollView {
+                VStack(spacing: 0) {
+                    if let err = store.historyError { Text(err).foregroundStyle(LFGN.danger).padding(.bottom, 10) }
+                    if let page = store.workflowPage {
+                        workflowTable(page.rows)
+                    } else if store.loadingHistory {
+                        ProgressView().controlSize(.small)
                     }
-                }.padding(.bottom, 20)
+                }
+                .padding(.bottom, 20)
+                .frame(maxWidth: 1200)
+                .id("history-top")
             }
-            .onChange(of: store.workflowPage?.page) {
-                proxy.scrollTo("history-header", anchor: .top)
-            }
+            .onChange(of: store.workflowPage?.page) { reader.scrollTo("history-top", anchor: .top) }
+            .onChange(of: store.taskFilter) { reader.scrollTo("history-top", anchor: .top) }
+            .onChange(of: store.taskDates) { reader.scrollTo("history-top", anchor: .top) }
+            .onChange(of: store.historyQuery) { reader.scrollTo("history-top", anchor: .top) }
         }
     }
 
@@ -315,7 +324,7 @@ struct WorkflowsView: View {
                                 .frame(width: timeWidth, alignment: .trailing)
                                 .help(zh ? "最后一次看到运行到首次发现结束的区间。" : "Last seen running to first observed end.")
                         }.font(.system(size: 12, weight: .medium)).foregroundStyle(LFGN.label)
-                            .padding(.horizontal, 16).frame(height: 34).background(LFGN.paper.opacity(0.7))
+                            .padding(.horizontal, resultInset).frame(height: 34).background(LFGN.paper.opacity(0.7))
                         Divider()
                     }
                     ForEach(rows) { row in
@@ -345,12 +354,49 @@ struct WorkflowsView: View {
                                     .foregroundStyle(row.status == "failed" ? LFGN.danger : LFGN.label)
                                     .textSelection(.enabled)
                             }
-                        }.padding(.horizontal, 16).padding(.vertical, 8).frame(minHeight: 40)
-                        if row.id != rows.last?.id { Divider().padding(.horizontal, 16) }
+                        }.padding(.horizontal, resultInset).padding(.vertical, 8).frame(minHeight: 40)
+                        if row.id != rows.last?.id { Divider().padding(.horizontal, resultInset) }
                     }
                 }
             }
         }
+    }
+}
+
+private struct WorkflowLinkStyle: ButtonStyle {
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 12) {
+            configuration.label.foregroundStyle(LFGN.ink)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(hovered ? LFGN.series : LFGN.controlLine)
+                .accessibilityHidden(true)
+        }
+        .padding(14)
+        .background(LFGN.series.opacity(configuration.isPressed ? 0.10 : hovered ? 0.05 : 0),
+                    in: RoundedRectangle(cornerRadius: 8))
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct WorkflowProgress: View {
+    let wf: WorkflowInfo
+    let zh: Bool
+
+    var body: some View {
+        let color = wf.previousProgress == true ? LFGN.muted : LFGN.ink
+        VStack(spacing: 7) {
+            HStack(spacing: 6) {
+                Text(wf.steps(zh)).frame(maxWidth: .infinity, alignment: .leading)
+                if let value = wf.progressLabel { Text(value).fixedSize() }
+            }
+            if let pct = wf.progressPct { ResourceBar(percent: pct, color: color, height: 5) }
+        }
+        .font(.system(size: 12).monospacedDigit()).foregroundStyle(color)
+        .lineLimit(1).minimumScaleFactor(0.82)
     }
 }
 
@@ -390,7 +436,6 @@ struct WorkflowInspector: View {
     let dismiss: () -> Void
     private var zh: Bool { store.zh }
     @FocusState private var doneFocused: Bool
-    @State private var detailsHeight: CGFloat?
 
     var body: some View {
         GeometryReader { area in
@@ -403,8 +448,21 @@ struct WorkflowInspector: View {
                     .onTapGesture(perform: dismiss)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        WorkflowName(wf: workflow, zh: zh)
+                    HStack(spacing: 18) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(workflow.name).font(.system(size: 15, weight: .semibold))
+                                .lineLimit(1).truncationMode(.middle).help(workflow.name)
+                            HStack(spacing: 10) {
+                                WorkflowStatus(status: workflow.status, zh: zh)
+                                Text("PID \(String(workflow.pid))")
+                                Text(Fmt.duration(workflow.elapsedS, zh: zh))
+                                if let gpu = workflow.gpuLabel { Text(gpu).help(gpu) }
+                            }
+                            .lineLimit(1).font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.label)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        if workflow.totalSteps != nil {
+                            WorkflowProgress(wf: workflow, zh: zh).frame(width: min(216, panelWidth * 0.29))
+                        }
                         Button(action: dismiss) {
                             Text(zh ? "完成" : "Done")
                                 .foregroundStyle(LFGN.series)
@@ -420,25 +478,21 @@ struct WorkflowInspector: View {
                                     .allowsHitTesting(false)
                             }
                         }
-                    }.fixedSize(horizontal: false, vertical: true)
-                    Divider()
-                    ScrollView {
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, LFGN.contentInset)
+                    Divider().padding(.horizontal, LFGN.contentInset)
+                    StableScrollView(fitHeight: true) {
                         VStack(alignment: .leading, spacing: 14) {
                             workflowDetails(workflow)
                             if let rows = store.currentTasks?.members[workflow.id], !rows.isEmpty {
-                                ProcessTable(rows: rows, width: panelWidth - 36, zh: zh)
+                                ProcessTable(rows: rows, width: panelWidth - 2 * LFGN.contentInset, zh: zh)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        // Measure wrapped rule text and live rows, not the scroll viewport.
-                        .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: {
-                            detailsHeight = $0
-                        }
                     }
-                    .frame(maxHeight: detailsHeight)
-                    .scrollBounceBehavior(.basedOnSize)
                 }
-                .padding(18)
+                .padding(.vertical, 16)
                 .frame(width: panelWidth)
                 .modifier(InspectorFocus())
                 .background {
@@ -455,39 +509,91 @@ struct WorkflowInspector: View {
     }
 
     private func workflowDetails(_ wf: WorkflowInfo) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            if let rules = wf.ruleText(failed: false, detail: true) {
-                ruleRow(zh ? "运行中" : "Running", rules)
-            }
-            if let failed = wf.ruleText(failed: true, detail: true) ?? wf.errorSummary, !failed.isEmpty {
-                ruleRow(zh ? "已报错" : "Failed", failed, warning: true)
-            }
-            if let cwd = wf.cwd, !cwd.isEmpty { pathRow(zh ? "工作目录" : "Directory", cwd) }
-            if let log = wf.logFile, !log.isEmpty { pathRow(zh ? "日志" : "Log", log) }
-            else { Text(zh ? "日志路径不可用" : "Log path unavailable") }
+        VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 12) {
-                Text("PID \(String(wf.pid))")
-                if let count = wf.procCount { Text(zh ? "\(count) 个进程" : "\(count) processes") }
-                if let age = wf.logAgeS { Text("\(zh ? "日志" : "Log") \(Fmt.ago(Double(age), zh: zh))") }
-                if let at = wf.progressAt { Text("\(zh ? "步数变化" : "Step Δ") \(Fmt.stamp(at))") }
+                MicroStat(label: "CPU", value: Fmt.cpuUsage(wf.cores, zh: zh))
+                Spacer()
+                MicroStat(label: "RSS", value: Fmt.rss(wf.rssGb))
+                Spacer()
+                MicroStat(label: zh ? "进程数" : "Processes", value: wf.procCount.map(String.init) ?? "—")
+                Spacer()
+                MicroStat(label: zh ? "日志更新" : "Log updated",
+                          value: wf.logAgeS.map { Fmt.ago(Double($0), zh: zh) } ?? "—")
+                Spacer()
+                MicroStat(label: zh ? "最近进度" : "Last progress",
+                          value: wf.progressAt.map { Fmt.stamp($0) } ?? "—")
             }
-        }.font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.label)
+            .padding(.bottom, 3)
+            Divider().padding(.bottom, 3)
+            RuleDetails(wf: wf, failed: false, zh: zh)
+            RuleDetails(wf: wf, failed: true, zh: zh)
+            if let cwd = wf.cwd, !cwd.isEmpty { pathRow(zh ? "工作目录" : "Directory", cwd) }
+            pathRow(zh ? "日志" : "Log", wf.logFile, display: wf.logDisplayPath)
+        }.font(.system(size: 12)).foregroundStyle(LFGN.label)
     }
 
-    private func pathRow(_ label: String, _ path: String) -> some View {
+    private func pathRow(_ label: String, _ path: String?, display: String? = nil) -> some View {
         HStack(spacing: 8) {
-            Text(label).fixedSize()
-            Text(path).lineLimit(1).truncationMode(.middle).help(path).textSelection(.enabled)
-            CopyCommand(command: path, zh: zh, label: (zh ? "复制" : "Copy ") + label)
+            Text(label).frame(width: 78, alignment: .leading)
+            if let path, !path.isEmpty {
+                Text(display ?? path).lineLimit(1).truncationMode(.middle).help(path).textSelection(.enabled)
+                    .foregroundStyle(LFGN.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                CopyCommand(command: path, zh: zh, label: (zh ? "复制" : "Copy ") + label)
+            } else {
+                Text("—")
+            }
         }
     }
+}
 
-    private func ruleRow(_ label: String, _ text: String, warning: Bool = false) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label).fixedSize()
-            Text(text).font(.system(size: 12, design: .monospaced))
-                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-        }.foregroundStyle(warning ? LFGN.warning : LFGN.secondary)
+private struct RuleDetails: View {
+    let wf: WorkflowInfo
+    let failed: Bool
+    let zh: Bool
+    @State private var expanded = false
+
+    var body: some View {
+        let jobs = (failed ? wf.failedJobs : wf.runningJobs) ?? [:]
+        let label = failed ? (zh ? "报错规则" : "Failed rules") : (zh ? "活跃规则" : "Active rules")
+        let fallback = failed ? wf.errorSummary : wf.rules?.joined(separator: "  ·  ")
+        if !jobs.isEmpty || fallback?.isEmpty == false {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(label).frame(width: 78, alignment: .leading)
+                    .foregroundStyle(failed ? LFGN.warning : LFGN.label)
+                if jobs.count > 1 || jobs.values.contains(where: { $0.count > 2 }) {
+                    let names = jobs.keys.sorted()
+                    let count = jobs.values.reduce(0) { $0 + $1.count }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button { expanded.toggle() } label: {
+                            HStack(spacing: 6) {
+                                Text(names.joined(separator: "  ·  ")).lineLimit(1).truncationMode(.middle)
+                                    .fontWeight(.medium)
+                                Spacer(minLength: 0)
+                                if jobs.values.contains(where: \.isEmpty) {
+                                    Text(zh ? "\(names.count) 条规则" : "\(names.count) rules")
+                                } else {
+                                    Text(zh ? "\(count) 个作业" : "\(count) jobs")
+                                }
+                                DisclosureArrow(open: expanded)
+                            }.frame(height: 16).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityValue(expanded ? (zh ? "已展开" : "Expanded") : (zh ? "已折叠" : "Collapsed"))
+                        if expanded {
+                            ForEach(names, id: \.self) { name in
+                                let ids = (jobs[name] ?? []).map { "#\($0)" }.joined(separator: ", ")
+                                Text(names.count == 1 ? ids : "\(name)  \(ids)")
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                            }
+                        }
+                    }
+                } else if let text = wf.ruleText(failed: failed, detail: true) ?? fallback {
+                    Text(text).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+            }
+            .foregroundStyle(failed ? LFGN.warning : LFGN.secondary)
+        }
     }
 }
 
@@ -546,51 +652,61 @@ private struct ProcessTable: View {
     private var compact: Bool { width < 620 }
 
     var body: some View {
+        let gpu = rows.contains { !$0.devices.isEmpty }
+        let readingWidth = gpu ? 80.0 : min(114, max(80, width * 0.15))
         let sorted = sort.sorted(rows, ascending: ascending)
         let ids = sorted.map(\.id)
-        LazyVStack(spacing: 0) {
-            HStack(spacing: 9) {
-                if !compact { Text(zh ? "程序 / PID" : "Process / PID") }
-                Spacer(minLength: 0)
-                header(zh ? "CPU 核" : "CPU cores", .cores, 78)
-                header("RSS", .rss, 75)
-                header(zh ? "GPU / 显存" : "GPU / VRAM", .vram, 128)
-                header(zh ? "已运行" : "Elapsed", .elapsed, 69)
-            }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(LFGN.paper.opacity(0.7), in: RoundedRectangle(cornerRadius: 6))
-            .font(.system(size: 12)).foregroundStyle(LFGN.label)
-            ForEach(inspection.rows(sorted)) { row in
-                Divider()
-                Button {
-                    inspection.refresh([])
-                    inspection.toggle(row.id, in: ids)
-                } label: { process(row) }
-                    .buttonStyle(.plain)
-                    .accessibilityHint(zh ? "查看完整命令" : "Show full command")
-                    .popover(isPresented: Binding(get: { inspection.expanded.contains(row.id) }, set: { open in
-                        if !open && inspection.expanded.contains(row.id) { inspection.refresh([]) }
-                    })) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Text("PID \(String(row.pid))").fontWeight(.medium)
-                                Text(row.stat ?? "—").foregroundStyle(LFGN.label)
-                                    .help(zh ? "进程状态" : "Process state")
-                                Spacer()
-                                if let args = row.args, !args.isEmpty { CopyCommand(command: args, zh: zh) }
-                            }
-                            ScrollView {
-                                Text(row.args.flatMap { $0.isEmpty ? nil : $0 } ?? row.shortCmd)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }.frame(maxHeight: 180).fixedSize(horizontal: false, vertical: true)
-                                .modifier(InspectorFocus())
-                        }.padding(14).frame(width: min(500, width - 24))
-                    }
+        LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+            Section {
+                ForEach(inspection.rows(sorted)) { row in
+                    Divider()
+                    Button {
+                        inspection.refresh([])
+                        inspection.toggle(row.id, in: ids)
+                    } label: { process(row, gpu: gpu, readingWidth: readingWidth) }
+                        .buttonStyle(.plain)
+                        .accessibilityHint(zh ? "查看完整命令" : "Show full command")
+                        .popover(isPresented: Binding(get: { inspection.expanded.contains(row.id) }, set: { open in
+                            if !open && inspection.expanded.contains(row.id) { inspection.refresh([]) }
+                        })) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Text("PID \(String(row.pid))").fontWeight(.medium)
+                                    Text(row.stat ?? "—").foregroundStyle(LFGN.label)
+                                        .help(zh ? "进程状态" : "Process state")
+                                    Spacer()
+                                    if let args = row.args, !args.isEmpty { CopyCommand(command: args, zh: zh) }
+                                }
+                                .padding(.horizontal, LFGN.contentInset)
+                                StableScrollView(fitHeight: true) {
+                                    Text(row.args.flatMap { $0.isEmpty ? nil : $0 } ?? row.shortCmd)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }.frame(maxHeight: 180).fixedSize(horizontal: false, vertical: true)
+                                    .modifier(InspectorFocus())
+                            }.padding(.vertical, 14).frame(width: min(500, width - 24))
+                        }
+                }
+            } header: {
+                HStack(spacing: 9) {
+                    if !compact { Text(zh ? "程序" : "Process") }
+                    Spacer(minLength: 0)
+                    if !compact { Text("PID").frame(width: 70, alignment: .trailing) }
+                    header(zh ? "CPU 核" : "CPU cores", .cores, readingWidth)
+                    header("RSS", .rss, readingWidth)
+                    if gpu { header(zh ? "GPU / 显存" : "GPU / VRAM", .vram, 128) }
+                    header(zh ? "已运行" : "Elapsed", .elapsed, readingWidth)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(LFGN.surfaceSub)
+                .font(.system(size: 12)).foregroundStyle(LFGN.label)
             }
         }
         .onChange(of: ids) { inspection.refresh(ids) }
+        .onChange(of: gpu) {
+            if !gpu && sort == .vram { sort = .cores; ascending = false }
+        }
     }
 
     private func header(_ title: String, _ key: ProcessSort, _ size: CGFloat) -> some View {
@@ -609,27 +725,31 @@ private struct ProcessTable: View {
         }.buttonStyle(.plain)
     }
 
-    private func process(_ p: LiveProcess) -> some View {
+    private func process(_ p: LiveProcess, gpu: Bool, readingWidth: CGFloat) -> some View {
         let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
                              : AnyLayout(HStackLayout(spacing: 9))
         return layout {
             HStack(spacing: 9) {
                 Text(p.shortCmd).lineLimit(1).truncationMode(.middle).fontWeight(.medium).help(p.shortCmd)
                 Spacer(minLength: 0)
-                Text("PID \(String(p.pid))").font(.system(size: 12)).foregroundStyle(LFGN.label).fixedSize()
+                Text((compact ? "PID " : "") + String(p.pid))
+                    .font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.label)
+                    .frame(width: compact ? nil : 70, alignment: .trailing)
             }
             HStack(spacing: 9) {
                 if compact { Spacer(minLength: 0) }
-                Text(Fmt.cores(p.cores)).frame(width: 78, alignment: .trailing)
-                Text(Fmt.rss(p.rssGb)).frame(width: 75, alignment: .trailing)
-                VStack(alignment: .trailing, spacing: 2) {
-                    if p.devices.isEmpty { Text("—").foregroundStyle(LFGN.label) }
-                    ForEach(p.cards, id: \.index) { card in
-                        Text("GPU \(card.index) · \(Fmt.mib(card.mib))")
-                    }
-                }.frame(width: 128, alignment: .trailing)
+                Text(Fmt.cores(p.cores)).frame(width: readingWidth, alignment: .trailing)
+                Text(Fmt.rss(p.rssGb)).frame(width: readingWidth, alignment: .trailing)
+                if gpu {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        if p.devices.isEmpty { Text("—").foregroundStyle(LFGN.label) }
+                        ForEach(p.cards, id: \.index) { card in
+                            Text("GPU \(card.index) · \(Fmt.mib(card.mib))")
+                        }
+                    }.frame(width: 128, alignment: .trailing)
+                }
                 Text(Fmt.duration(p.etimes.map(Double.init), zh: zh, compact: true))
-                    .frame(width: 69, alignment: .trailing)
+                    .frame(width: readingWidth, alignment: .trailing)
             }.lineLimit(1).minimumScaleFactor(0.88)
         }
         .foregroundStyle(LFGN.ink).font(.system(size: 13).monospacedDigit())

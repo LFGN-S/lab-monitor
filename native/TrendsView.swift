@@ -163,7 +163,6 @@ struct TrendsView: View {
     let width: CGFloat
     private let contentLimit: CGFloat = 1280
     private let columnGap: CGFloat = 14
-    @State private var scrollInset: CGFloat = 0
     @State private var cursor = TrendCursor()
     @State private var firstCard: String?
     @State private var secondCard: String?
@@ -208,22 +207,18 @@ struct TrendsView: View {
                 StatusBanner(store: store)
                 heading
             }
-            .padding(.top, 20).padding(.bottom, 14).padding(.trailing, scrollInset)
+            .frame(maxWidth: contentLimit)
+            .padding(.horizontal, LFGN.contentInset)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 20).padding(.bottom, 14)
             GeometryReader { area in
-                let availableWidth = area.size.width
-                ScrollView {
+                StableScrollView {
                     chartContent(height: area.size.height)
-                        .frame(maxWidth: .infinity)
-                        .onGeometryChange(for: CGFloat.self) { max(0, availableWidth - $0.size.width) } action: {
-                            scrollInset = $0
-                        }
+                        .frame(maxWidth: contentLimit)
                         .padding(.bottom, 20)
                 }
             }
         }
-        .frame(maxWidth: contentLimit)
-        .padding(.horizontal, 20)
-        .frame(maxWidth: .infinity)
         .onChange(of: width, initial: true) { _, w in store.chartWidth(w / (w < 600 ? 1 : 2)) }
         .onChange(of: store.trendWindow) { cursor.clear() }
         .onChange(of: store.plot?.id) { cursor.refresh(store.plot) }
@@ -339,6 +334,7 @@ struct TrendsView: View {
             }
             Spacer(minLength: 0)
         }.labelsHidden().fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, LFGN.sectionInset)
     }
 
     private func deviceTrend(_ data: HistoryResponse, _ a: String, _ b: String?, _ suffix: String,

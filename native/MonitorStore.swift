@@ -6,7 +6,6 @@ struct StartWorker: Encodable {
     let mode: String
     let profile: ServerProfile?
     let settings: Monitoring
-    let source: String
     var operation: ArchiveOperation?
 }
 
@@ -185,7 +184,6 @@ final class Worker {
 final class MonitorStore {
     let demoMode: Bool
     let folder: URL
-    let source: String
     private var worker: Worker?
     private var tester: Worker?
     private var clockTask: Task<Void, Never>?
@@ -196,21 +194,32 @@ final class MonitorStore {
     var zoomStep = min(3, max(-1, UserDefaults.standard.integer(forKey: "lm.zoom"))) {
         didSet { if !demoMode { UserDefaults.standard.set(zoomStep, forKey: "lm.zoom") } }
     }
-    private struct CachedPlot {
-        let data: HistoryResponse
-        let sampledAt: Double?
+    private struct PlotKey: Equatable {
+        let window: TrendWindow
         let pixels: Int
-        let closedRange: Bool
         let revision: Int?
+        let sampledAt: Double?
+        let closed: Bool
+
+        init(_ window: TrendWindow, pixels: Int, revision: Int?, sampledAt: Double?) {
+            self.window = window
+            self.pixels = window == .storageWeek ? 480 : pixels
+            self.revision = revision
+            // Refresh across midnight, then stop invalidating a completed date range.
+            if case .dates(_, let end) = window, end < Date() {
+                closed = true
+                self.sampledAt = sampledAt.flatMap { $0 < end.timeIntervalSince1970 ? $0 : nil }
+            } else {
+                closed = false
+                self.sampledAt = sampledAt
+            }
+        }
     }
-    @ObservationIgnored private var requestedAt: Double?
-    @ObservationIgnored private var requestedRevision: Int?
-    @ObservationIgnored private var requestedClosedRange = false
-    @ObservationIgnored private var plots: [TrendWindow: CachedPlot] = [:]
-    @ObservationIgnored private var requestID: UUID?
+    @ObservationIgnored private var plots: [TrendWindow: (key: PlotKey, data: HistoryResponse)] = [:]
+    private var pendingHistory: (id: UUID, key: PlotKey?)?
     @ObservationIgnored private var pixels = 480
     private(set) var plot: HistoryResponse?
-    private(set) var loadingHistory = false
+    var loadingHistory: Bool { pendingHistory != nil }
     private(set) var workflowPage: WorkflowPage?
     private(set) var recentWorkflows: [RecentWorkflow] = []
     private(set) var lastCompleted: RecentWorkflow?
@@ -231,7 +240,7 @@ final class MonitorStore {
         didSet {
             guard oldValue != taskView else { return }
             if taskView != .current { workflowTarget = nil }
-            updatePage()
+            if selectedSection == .workflows { updatePage() }
         }
     }
     private var taskPageIndex = 0
@@ -285,9 +294,7 @@ final class MonitorStore {
         self.demoMode = demoMode
         let fm = FileManager.default
         folder = dataDirectory ?? (demoMode ? fm.temporaryDirectory.appendingPathComponent("LabMonitorDemo") :
-            fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Lab Monitor"))
-        let original = fm.homeDirectoryForCurrentUser.appendingPathComponent("Projects/lab-monitor/lab_monitor.db")
-        source = dataDirectory == nil && fm.fileExists(atPath: original.path) ? original.path : folder.appendingPathComponent("lab_monitor.db").path
+            fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Lab Monitor/V4"))
         do {
             try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
@@ -343,12 +350,8 @@ final class MonitorStore {
                 self.checkFreshness()
             }
         }
-        if !demoMode && !FileManager.default.fileExists(atPath: config.path) && FileManager.default.fileExists(atPath: source) {
-            connect(inspect: true)
-        } else {
-            connect()
-            if profile == nil { openSettings?(.servers) }
-        }
+        connect()
+        if profile == nil { openSettings?(.servers) }
     }
 
     func stop() {
@@ -420,7 +423,7 @@ final class MonitorStore {
         return true
     }
 
-    private func connect(inspect: Bool = false) {
+    private func connect() {
         cancelTest()
         session = UUID()
         let token = session
@@ -443,8 +446,7 @@ final class MonitorStore {
         pendingNotice = nil
         plots = [:]
         plot = nil
-        requestID = nil
-        loadingHistory = false
+        pendingHistory = nil
         workflowPage = nil
         recentWorkflows = []
         lastCompleted = nil
@@ -456,13 +458,13 @@ final class MonitorStore {
         connectionError = nil
         databaseUnavailable = false
         historyError = nil
-        isConnecting = inspect || profile != nil
+        isConnecting = profile != nil
         onStateUpdated?(nil)
         guard isConnecting else { return }
         let process = Worker()
         worker = process
-        let request = StartWorker(mode: inspect ? "inspect" : demoMode ? "demo" : "run",
-                                  profile: profile, settings: preferences.monitoring, source: source)
+        let request = StartWorker(mode: demoMode ? "demo" : "run",
+                                  profile: profile, settings: preferences.monitoring)
         var invalidLines = 0
         do {
             try process.launch(request, in: folder) { [weak self] event in
@@ -470,25 +472,7 @@ final class MonitorStore {
                 switch event {
                 case .message(let msg):
                     invalidLines = 0
-                    if let legacy = msg.legacy {
-                        var next = self.preferences
-                        next.profiles = [legacy]
-                        next.selected = legacy.id
-                        self.save(next)
-                    } else if let id = msg.migrated, id == self.profile?.id {
-                        var next = self.preferences
-                        if next.finishMigration(id) {
-                            do {
-                                try next.write(to: self.config)
-                                self.preferences = next
-                            } catch {
-                                self.connectionError = error.localizedDescription
-                                self.worker?.close()
-                            }
-                        }
-                    } else {
-                        self.accept(msg)
-                    }
+                    self.accept(msg)
                 case .decodeError:
                     invalidLines += 1
                     if invalidLines == 1 { NSLog("Lab Monitor: invalid worker message ignored") }
@@ -501,13 +485,13 @@ final class MonitorStore {
                     self.isConnecting = false
                     self.isRefreshing = false
                     self.isScanningDisk = false
-                    self.loadingHistory = false
+                    self.pendingHistory = nil
                     self.processRequest = nil
                     self.worker = nil
                     self.onStateUpdated?(nil)
                 }
             }
-            if !inspect { updatePage() }
+            updatePage()
         } catch {
             connectionError = error.localizedDescription
             isConnecting = false
@@ -550,13 +534,12 @@ final class MonitorStore {
                 processError = true
             }
         }
-        if let id = msg.requestID, id == requestID {
-            loadingHistory = false
+        if let pending = pendingHistory, msg.requestID == pending.id {
+            pendingHistory = nil
             historyError = msg.historyError
             if selectedSection == .overview { lastCompleted = msg.lastCompleted }
-            if let data = msg.history, let window = displayWindow {
-                plots[window] = CachedPlot(data: data, sampledAt: requestedAt, pixels: pixels,
-                                           closedRange: requestedClosedRange, revision: requestedRevision)
+            if let data = msg.history, let key = pending.key {
+                plots[key.window] = (key, data)
                 plot = data
             }
             if selectedSection == .workflows && taskView == .current {
@@ -564,6 +547,8 @@ final class MonitorStore {
             } else if let page = msg.workflows {
                 workflowPage = page
                 taskPageIndex = page.page
+            } else if selectedSection == .workflows, msg.historyError != nil {
+                workflowPage = nil
             }
         }
         if msg.event != nil { onEvent?(msg) }
@@ -659,7 +644,7 @@ final class MonitorStore {
     }
 
     func tasks(status: String, page: Int = 0) {
-        if taskFilter != status { workflowPage = nil }
+        searchTask?.cancel()
         taskFilter = status
         taskPageIndex = page
         requestRange()
@@ -681,7 +666,7 @@ final class MonitorStore {
     private var displayWindow: TrendWindow? {
         switch selectedSection {
         case .trends: return trendWindow
-        case .storage: return .preset(.days7)
+        case .storage: return .storageWeek
         default: return nil
         }
     }
@@ -694,28 +679,16 @@ final class MonitorStore {
 
     private func requestRange() {
         guard let worker else { return }
-        let pending = requestID != nil && loadingHistory
-        requestID = nil
-        historyError = nil
-        loadingHistory = false
         var request: HistoryRequest?
+        var plotKey: PlotKey?
         if dashboardVisible, let window = displayWindow {
+            let key = PlotKey(window, pixels: pixels, revision: state?.revision, sampledAt: snapshot?.timestamp)
+            if pendingHistory?.key == key { return }
             let cached = plots[window]
             if plot?.id != cached?.data.id { plot = cached?.data }
-            let fixedPast: Bool
-            if case .dates(_, let end) = window { fixedPast = end < Date() }
-            else { fixedPast = false }
-            let needsFinalRead = fixedPast && cached?.closedRange != true
-            let withinRange: Bool
-            if case .dates(_, let end) = window {
-                withinRange = (snapshot?.timestamp ?? 0) < end.timeIntervalSince1970
-            } else { withinRange = true }
-            if cached == nil || cached?.pixels != pixels || needsFinalRead ||
-               cached?.revision != state?.revision || ((!fixedPast || withinRange) && cached?.sampledAt != snapshot?.timestamp) {
-                requestedClosedRange = fixedPast
-                requestedAt = snapshot?.timestamp
-                requestedRevision = state?.revision
-                request = window.request(pixels: pixels)
+            if cached?.key != key {
+                plotKey = key
+                request = window.request(pixels: key.pixels)
             }
         } else if dashboardVisible && selectedSection == .workflows && taskView == .current && snapshot != nil {
             request = HistoryRequest(kind: "tasks", page: 0, status: "all", preview: true)
@@ -727,15 +700,20 @@ final class MonitorStore {
         } else if dashboardVisible && selectedSection == .overview && snapshot?.hasNoActiveTasks == true {
             request = HistoryRequest(kind: "lastCompleted")
         }
+        historyError = nil
         guard let request else {
-            if pending { try? worker.send(HistoryRequest(kind: "cancel")) }
+            if loadingHistory {
+                pendingHistory = nil
+                try? worker.send(HistoryRequest(kind: "cancel"))
+            }
             return
         }
         do {
             try worker.send(request)
-            requestID = request.id
-            loadingHistory = true
+            pendingHistory = (request.id, plotKey)
         } catch {
+            pendingHistory = nil
+            if selectedSection == .workflows && taskView == .history { workflowPage = nil }
             historyError = error.localizedDescription
         }
     }
@@ -776,7 +754,7 @@ final class MonitorStore {
         do {
             var copy = preferences
             let profile = copy.saveProfile(draft)
-            try candidate.launch(StartWorker(mode: "test", profile: profile, settings: preferences.monitoring, source: ""),
+            try candidate.launch(StartWorker(mode: "test", profile: profile, settings: preferences.monitoring),
                                  in: folder) { [weak self, weak candidate] event in
                 guard let self, let candidate, self.tester === candidate else { return }
                 switch event {

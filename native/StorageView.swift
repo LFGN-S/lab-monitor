@@ -15,7 +15,7 @@ struct StorageView: View {
         let total = store.state?.diskScan?.partial == true ? nil : entries.first(where: { $0.name == "~ (total)" })?.gb
         let items = entries.filter { $0.name != "~ (total)" }
             .sorted { $0.gb == $1.gb ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : $0.gb > $1.gb }
-        ScrollView {
+        StableScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 StatusBanner(store: store)
                 if store.snapshot != nil || store.state?.diskScan != nil || store.plot != nil {
@@ -29,8 +29,7 @@ struct StorageView: View {
                 }
             }
             .frame(maxWidth: 1160)
-            .padding(20)
-            .frame(maxWidth: .infinity)
+            .padding(.vertical, 20)
         }
     }
 
@@ -45,6 +44,7 @@ struct StorageView: View {
                 Text(path).lineLimit(1).truncationMode(.middle).help(path)
                 if let time { Text("·  " + time).fixedSize() }
             }.font(.system(size: 13).monospacedDigit()).foregroundStyle(LFGN.label)
+                .padding(.trailing, LFGN.sectionInset)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 

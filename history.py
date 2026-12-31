@@ -53,10 +53,7 @@ class Block:
 
     @classmethod
     def decode(cls, payload):
-        block = cls(*json.loads(zlib.decompress(payload)))
-        # Older bins already have independently aggregated host memory.
-        block.metrics.pop("mem_others_gb", None)
-        return block
+        return cls(*json.loads(zlib.decompress(payload)))
 
     def absorb(self, other):
         self.end = other.end
@@ -228,14 +225,6 @@ def add_results(db, rows):
          for row in rows if row.get("ended") is not None))
 
 
-def migrate_results(db):
-    for key, raw in db.execute("SELECT key,value FROM kv_cache WHERE key LIKE 'runs:%'").fetchall():
-        runs = json.loads(raw)
-        if "recent" in runs:
-            add_results(db, runs.pop("recent"))
-            db.execute("UPDATE kv_cache SET value=? WHERE key=?", (json.dumps(runs), key))
-
-
 def delete_before(db, cutoff):
     # Rebuild the intersected hour so deleted samples can never reappear via its cache.
     db.execute("DELETE FROM devices WHERE ts<?", (cutoff,))
@@ -264,18 +253,24 @@ def plot_step(seconds, interval, pixels):
     return math.ceil(seconds / (target * 86400)) * 86400
 
 
-def chart_data(blocks, start, end, step):
+def chart_data(blocks, start, end, step, *, disk_only=False):
     points, totals, cards, capacities = [], {}, {}, {}
     prior = None
     for b in blocks:
-        cards.update(b.cards)
-        pt = {"ts": (b.start + b.end) / 2, "interval": b.interval, "devices": {}}
+        pt = {"ts": (b.start + b.end) / 2, "interval": b.interval}
         if prior is not None and discontinuous(prior, b):
             pt["gap"] = True
         if b.count > 1:
             pt.update(first=b.start, last=b.end, count=b.count)
         bands = {}
-        for key, (mn, total, mx, n) in b.metrics.items():
+        # Project after grouping so time bounds, gaps and extrema agree with Trends.
+        if disk_only:
+            metrics = {"disk_free_gb": b.metrics["disk_free_gb"]} if "disk_free_gb" in b.metrics else {}
+        else:
+            metrics = b.metrics
+            cards.update(b.cards)
+            pt["devices"] = {}
+        for key, (mn, total, mx, n) in metrics.items():
             if key in ("total_cores", "mem_total_gb") or key.endswith("_capacity"):
                 capacities[key] = max(mx, capacities.get(key, 0))
                 continue
@@ -294,7 +289,7 @@ def chart_data(blocks, start, end, step):
             if key in PLOT:
                 pt[key] = total/n
         pt.setdefault("disk_free_gb", None)
-        for uid, index in b.cards.items():
+        for uid in (() if disk_only else b.cards):
             metrics = {}
             for suffix in ("pct", "gib", "temp", "watts"):
                 stats = b.metrics.get(uid + "_" + suffix)
@@ -304,12 +299,12 @@ def chart_data(blocks, start, end, step):
             pt["bands"] = bands
         points.append(pt)
         prior = b
-    return dict(hours=(end-start)/3600, start=start, end=end, step=step, cards=cards, capacities=capacities,
+    return dict(diskOnly=disk_only, hours=(end-start)/3600, start=start, end=end, step=step, cards=cards, capacities=capacities,
                 stats={k: [a,b/n,c] for k,(a,b,c,n) in totals.items()}, points=points)
 
 
 class HistoryStore:
-    """Per-profile samples and scan cache. Version 3 keeps UUID-indexed GPU data."""
+    """Per-profile samples and scan cache. GPU devices are keyed by UUID."""
 
     def __init__(self, db_path: Path, interval=60, days=7, policy="original") -> None:
         if policy not in ("original", "rolling", *ARCHIVE_STEPS) or days not in (1, 3, 7):
@@ -330,111 +325,47 @@ class HistoryStore:
         return conn
 
     def _init_db(self) -> None:
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    # DDL and conversion must commit together, even on a first open
-                    # racing an archive request. The column name is the migration flag.
-                    conn.execute("BEGIN IMMEDIATE")
-                    conn.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS samples (
-                            ts REAL PRIMARY KEY,
-                            total_cores INTEGER NOT NULL,
-                            mine_cores REAL NOT NULL,
-                            others_cores REAL NOT NULL,
-                            mem_total_gb REAL NOT NULL,
-                            mem_mine_gb REAL NOT NULL,
-                            mem_used_gb REAL NOT NULL,
-                            disk_free_gb REAL,
-                            load_1m REAL NOT NULL
-                        )
-                        """
-                    )
-                    conn.execute("DROP INDEX IF EXISTS idx_samples_ts")  # Already indexed by the primary key.
-                    cols = {row[1]: row for row in conn.execute("PRAGMA table_info(samples)")}
-                    if "mem_others_gb" in cols:
-                        # Reconstruct the *old* total before retiring the signed residual.
-                        # Clipping negative residuals would change the measured host usage.
-                        conn.execute("ALTER TABLE samples RENAME COLUMN mem_others_gb TO mem_used_gb")
-                        conn.execute("UPDATE samples SET mem_used_gb=round(mem_mine_gb + mem_used_gb,1)")
-                    if "interval_s" not in cols:
-                        conn.execute("ALTER TABLE samples ADD COLUMN interval_s INTEGER NOT NULL DEFAULT 60")
-                    if "disk_valid" not in cols:
-                        conn.execute("ALTER TABLE samples ADD COLUMN disk_valid INTEGER NOT NULL DEFAULT 1")
-                    conn.execute("""CREATE TABLE IF NOT EXISTS devices (
-                        ts REAL, uuid TEXT, card INTEGER, util REAL, mib REAL, total REAL, temp REAL, watts REAL,
-                        PRIMARY KEY(ts, uuid))""")
-                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gpu_history'").fetchone():
-                        # 2.x stored volatile slot numbers without device identities.
-                        conn.execute("DROP TABLE gpu_history")
-                    conn.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS kv_cache (
-                            key TEXT PRIMARY KEY,
-                            value TEXT NOT NULL
-                        )
-                        """
-                    )
-                    conn.execute("""CREATE TABLE IF NOT EXISTS history_blocks (
-                         resolution INTEGER NOT NULL, ts REAL NOT NULL, through REAL NOT NULL,
-                         payload BLOB NOT NULL, PRIMARY KEY(resolution,ts)) WITHOUT ROWID""")
-                    conn.execute("""CREATE TABLE IF NOT EXISTS workflow_results (
-                         ended REAL NOT NULL, pid INTEGER NOT NULL, started REAL NOT NULL,
-                         name TEXT NOT NULL, status TEXT NOT NULL, finished_steps INTEGER,
-                         total_steps INTEGER, peak_cores REAL, peak_rss_gb REAL, error_summary TEXT,
-                         last_seen REAL, run_id TEXT,
-                         PRIMARY KEY(ended,pid,started)) WITHOUT ROWID""")
-                    columns = {r[1] for r in conn.execute("PRAGMA table_info(workflow_results)")}
-                    if "last_seen" not in columns:
-                        # 'ended' is the observation that found the process gone.
-                        # Legacy results have no trustworthy lower bound.
-                        conn.execute("ALTER TABLE workflow_results ADD COLUMN last_seen REAL")
-                    if "run_id" not in columns:
-                        conn.execute("ALTER TABLE workflow_results ADD COLUMN run_id TEXT")
-                    conn.execute("CREATE TABLE IF NOT EXISTS clock_conflicts (ts REAL NOT NULL,payload BLOB NOT NULL)")
-                    conn.execute("CREATE INDEX IF NOT EXISTS workflow_status ON workflow_results(status,ended)")
-                    conn.execute("CREATE INDEX IF NOT EXISTS workflow_errors ON workflow_results(ended) WHERE error_summary IS NOT NULL")
-                    if "mem_others_gb" in cols:
-                        # Zero encodes unknown in this non-null key. Keep both rows on a collision.
-                        conn.execute("UPDATE OR IGNORE workflow_results SET started=0 WHERE started<0 OR started>ended")
-                    migrate_results(conn)
-                    # A previous worker may have left a raw reading inside a summary
-                    # after a failed compaction. Rebuild only the disposable indexes.
-                    earliest = conn.execute("SELECT min(ts) FROM samples").fetchone()[0]
-                    if earliest is not None and isolate_overlaps(conn, earliest, math.inf):
-                        conn.execute("DELETE FROM history_blocks WHERE resolution < 0")
-                        conn.execute("DELETE FROM kv_cache WHERE key IN ('indexed_300','indexed_3600')")
-                    latest = conn.execute("SELECT MAX(ts) FROM samples").fetchone()[0]
-                    self._latest_ts = latest or 0
-                    if latest is not None:
-                        index_samples(conn, latest)
-            finally:
-                conn.close()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0 and not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                conn.execute("""CREATE TABLE samples (
+                    ts REAL PRIMARY KEY, total_cores INTEGER NOT NULL,
+                    mine_cores REAL NOT NULL, others_cores REAL NOT NULL, mem_total_gb REAL NOT NULL,
+                    mem_mine_gb REAL NOT NULL, mem_used_gb REAL NOT NULL, disk_free_gb REAL,
+                    load_1m REAL NOT NULL, interval_s INTEGER NOT NULL, disk_valid INTEGER NOT NULL)""")
+                conn.execute("""CREATE TABLE devices (
+                    ts REAL, uuid TEXT, card INTEGER, util REAL, mib REAL, total REAL, temp REAL, watts REAL,
+                    PRIMARY KEY(ts, uuid))""")
+                conn.execute("CREATE TABLE kv_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                conn.execute("""CREATE TABLE history_blocks (
+                    resolution INTEGER NOT NULL, ts REAL NOT NULL, through REAL NOT NULL,
+                    payload BLOB NOT NULL, PRIMARY KEY(resolution,ts)) WITHOUT ROWID""")
+                conn.execute("""CREATE TABLE workflow_results (
+                    ended REAL NOT NULL, pid INTEGER NOT NULL, started REAL NOT NULL,
+                    name TEXT NOT NULL, status TEXT NOT NULL, finished_steps INTEGER,
+                    total_steps INTEGER, peak_cores REAL, peak_rss_gb REAL, error_summary TEXT,
+                    last_seen REAL, run_id TEXT,
+                    PRIMARY KEY(ended,pid,started)) WITHOUT ROWID""")
+                conn.execute("CREATE TABLE clock_conflicts (ts REAL NOT NULL,payload BLOB NOT NULL)")
+                conn.execute("CREATE INDEX workflow_status ON workflow_results(status,ended)")
+                conn.execute("CREATE INDEX workflow_errors ON workflow_results(ended) WHERE error_summary IS NOT NULL")
+                conn.execute("PRAGMA user_version=4")
+            elif version != 4:
+                raise sqlite3.DatabaseError("Unsupported history schema")
+            latest = conn.execute("SELECT MAX(ts) FROM samples").fetchone()[0]
+            self._latest_ts = latest or 0
+            if latest is not None:
+                index_samples(conn, latest)
 
     def save(self, payload: Any, key="disk_scan") -> None:
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO kv_cache (key, value) VALUES (?, ?)",
-                        (key, json.dumps(payload, ensure_ascii=False)),
-                    )
-            finally:
-                conn.close()
+        with self._lock, closing(self._connect()) as db, db:
+            db.execute("INSERT OR REPLACE INTO kv_cache VALUES (?,?)", (key, json.dumps(payload)))
 
     def load(self, key="disk_scan") -> Any:
-        with self._lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    "SELECT value FROM kv_cache WHERE key = ?", (key,)
-                ).fetchone()
-                return json.loads(row[0]) if row else None
-            finally:
-                conn.close()
+        with self._lock, closing(read_only(self.db_path)) as db:
+            row = db.execute("SELECT value FROM kv_cache WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else None
 
     def insert(self, snap: dict[str, Any], *, runs_key=None, active=None, finished=(), metadata=None) -> bool:
         cutoff = min(time.time(), snap["timestamp"]) - self.retention
@@ -557,7 +488,7 @@ class HistoryStore:
             return dict(status=status, page=page, limit=limit, total=count,
                         rows=[dict(row, started=valid_start(row["started"], row["ended"])) for row in rows])
 
-    def trends(self, hours, interval, *, start=None, end=None, pixels=540, cancel=None):
+    def trends(self, hours, interval, *, start=None, end=None, pixels=540, cancel=None, disk_only=False):
         """Re-read rolling range edges, reuse completed bins and reject stale responses."""
         end = time.time() if end is None else end
         start = end - hours*3600 if start is None else start
@@ -597,7 +528,7 @@ class HistoryStore:
             if cancel and cancel():
                 raise InterruptedError("Superseded history query")
             self._last_query = (cache_key, start, end, data)
-            return chart_data(data, start, end, step)
+            return chart_data(data, start, end, step, disk_only=disk_only)
 
     def invalidate(self):
         # A separate local archive worker may have committed a manual cleanup.
@@ -689,12 +620,8 @@ class HistoryStore:
         return deltas, fallback
 
     def count(self) -> int:
-        with self._lock:
-            conn = self._connect()
-            try:
-                return int(conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0])
-            finally:
-                conn.close()
+        with closing(read_only(self.db_path)) as db:
+            return db.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
 
 
 def export_resources(db, writer, start, end):
@@ -749,25 +676,6 @@ def iso(ts):
 
 def csv_text(text):
     return "'"+text if str(text).lstrip().startswith(("=", "+", "-", "@")) else text
-
-
-def migrate(source: Path, target: Path):
-    """Copy a WAL-consistent snapshot, verify it, then publish it atomically."""
-    if target.exists():
-        return
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".migrating-") as staging:
-        tmp = Path(staging) / target.name
-        with closing(read_only(source)) as src, closing(sqlite3.connect(tmp)) as dst:
-            src.backup(dst)
-            before = dst.execute("SELECT count(*) FROM samples").fetchone()[0]
-        if HistoryStore(tmp).count() != before:
-            raise ValueError("History verification failed")
-        with closing(sqlite3.connect(tmp)) as check:
-            if (check.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",)
-                    or check.execute("PRAGMA integrity_check").fetchone() != ("ok",)):
-                raise ValueError("Legacy database integrity check failed")
-        # Atomic publication without replacing a database another worker already created.
-        os.link(tmp, target)
 
 
 def read_only(path):

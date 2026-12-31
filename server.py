@@ -18,11 +18,12 @@ import threading
 import tempfile
 import time
 import uuid
+from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from history import HistoryStore, migrate, read_only, valid_start
+from history import HistoryStore, read_only, valid_start
 
 DISK_SCAN_INTERVAL_S = 2 * 3600
 DISK_ALERT_FREE_GB = 500.0
@@ -198,7 +199,7 @@ def _short_cmd(args: str) -> str:
 
 def parse_snakemake_log(log_text: str) -> dict[str, Any]:
     """Resolve visible jobs by ID. A rule may have live and failed jobs at once."""
-    finished = total = percent = stats_total = latest_rule = None
+    finished = total = stats_total = None
     terminal = generic_error = process_error = None
     active: dict[int, str] = {}
     failed: dict[int, str] = {}
@@ -239,11 +240,9 @@ def parse_snakemake_log(log_text: str) -> dict[str, Any]:
         if not in_tail:
             continue
         rule = re.match(r"((?:local|Error in )?(?:rule|checkpoint))\s+([A-Za-z0-9_.-]+)\s*:", line, re.I)
-        if rule and not rule[1].lower().startswith("error"):
-            latest_rule = rule[2]
-        step = re.match(r"(\d+)\s+of\s+(\d+)\s+steps\s*\((\d+(?:\.\d+)?)%\)\s+done", line)
+        step = re.match(r"(\d+)\s+of\s+(\d+)\s+steps\s*\(\d+(?:\.\d+)?%\)\s+done", line)
         if step:
-            finished, total, percent = int(step[1]), int(step[2]), float(step[3])
+            finished, total = int(step[1]), int(step[2])
         if rule:
             close_block()
             failing = rule[1].lower().startswith("error")
@@ -308,8 +307,6 @@ def parse_snakemake_log(log_text: str) -> dict[str, Any]:
     return {
         "finished_steps": finished,
         "total_steps": total,
-        "progress_pct": percent,
-        "latest_rule": latest_rule,
         "has_error": bool(summary),
         "rules": sorted(running_jobs),
         "running_jobs": running_jobs,
@@ -331,7 +328,7 @@ def _derive_workflow_name(cwd: str, args: str) -> str:
     return parts[-1] if parts else "snakemake"
 
 
-def parse_gpus(sections, procs, me):
+def parse_gpus(sections, procs):
     """Keep driver totals separate from the memory attributed to compute PIDs."""
     def number(value):
         try:
@@ -359,8 +356,7 @@ def parse_gpus(sections, procs, me):
             pid = int(row[1])
             proc = procs.get(pid, {})
             cards[row[0]]["processes"].append(dict(
-                pid=pid, user=proc.get("user"), is_me=proc.get("user") == me,
-                used_mib=number(row[2])))
+                pid=pid, user=proc.get("user"), used_mib=number(row[2])))
     except (csv.Error, ValueError):
         return []
     return sorted(cards.values(), key=lambda card: card["index"])
@@ -370,64 +366,56 @@ def active_process(row):
     return row["cores"] >= 0.05 or row["rss_gb"] >= 0.1 or bool(row["devices"])
 
 
-def workflow_gpu(devices):
-    # One allocation per (PID, device UUID). Never report a partial sum as a total.
-    slots = set()
-    mib = 0
-    for device in devices:
-        slots.add(device["index"])
-        mib = mib + device["mib"] if mib is not None and device["mib"] is not None else None
+def add_mib(total, value):
+    # Unknown allocations make the aggregate unknown, not zero.
+    return None if total is None or value is None else total + value
+
+
+def gpu_usage(rows):
+    slots, mib = set(), 0
+    for row in rows:
+        for device in row["devices"].values():
+            slots.add(device["index"])
+            mib = add_mib(mib, device["mib"])
     return {"gpuSlots": sorted(slots), "gpuMiB": mib if slots else None}
 
 
+def attach_devices(cards, procs):
+    for row in procs.values():
+        row["devices"] = {}
+    for card in cards:
+        for item in card["processes"] or ():
+            if row := procs.get(item["pid"]):
+                row["devices"][card["uuid"]] = dict(index=card["index"], mib=item["used_mib"])
+
+
 def user_summaries(rows, me):
-    """Count each PID once. Only active executables contribute to program groups."""
-    def usage():
-        return dict(cores=0.0, rss_gb=0.0, count=0, gpuSlots=set(), gpuMiB=0)
+    """Each account includes every visible PID. Programs include only active PIDs."""
+    def usage(group):
+        return dict(cores=sum(r["cores"] for r in group),
+                    rss_gb=sum(r["rss_gb"] for r in group), **gpu_usage(group))
 
-    def add(summary, row):
-        summary["count"] += 1
-        summary["cores"] += row["cores"]
-        summary["rss_gb"] += row["rss_gb"]
-        for device in row["devices"].values():
-            summary["gpuSlots"].add(device["index"])
-            value = device["mib"]
-            if value is None or summary["gpuMiB"] is None:
-                summary["gpuMiB"] = None
-            else:
-                summary["gpuMiB"] += value
-
-    def finish(summary):
-        summary["cores"] = round(summary["cores"], 2)
-        summary["gpuSlots"] = sorted(summary["gpuSlots"])
-        if not summary["gpuSlots"]:
-            summary["gpuMiB"] = None
-        return summary
-
-    users = {}
+    users = defaultdict(list)
     for row in rows:
-        name = row["user"]
-        if name is None:
-            continue
-        if name not in users:
-            users[name] = dict(usage(), user=name, is_me=name == me, active_procs=0, programs={})
-        user = users[name]
-        add(user, row)
-        if active_process(row):
-            user["active_procs"] += 1
-            programs = user["programs"]
-            program = row.get("executable") or row["short_cmd"].partition(" ")[0] or "—"
-            if program not in programs:
-                programs[program] = dict(usage(), name=program)
-            add(programs[program], row)
-
+        if row["user"] is not None:
+            users[row["user"]].append(row)
     result = []
-    for user in users.values():
-        if user["is_me"] or user["cores"] >= 0.05 or user["rss_gb"] >= 0.2 or user["gpuSlots"]:
-            user["total_procs"] = user.pop("count")
-            user["programs"] = sorted((finish(g) for g in user["programs"].values()),
-                                      key=lambda g: (not g["gpuSlots"], -g["cores"], -g["rss_gb"], g["name"]))
-            result.append(finish(user))
+    for name, group in users.items():
+        total = usage(group)
+        if name != me and total["cores"] < 0.05 and total["rss_gb"] < 0.2 and not total["gpuSlots"]:
+            continue
+        programs = defaultdict(list)
+        for row in group:
+            if active_process(row):
+                executable = row.get("executable") or row["short_cmd"].partition(" ")[0] or "—"
+                programs[executable].append(row)
+        active = [dict(name=k, count=len(v), **usage(v)) for k, v in programs.items()]
+        # Apply the activity thresholds before rounding the display values.
+        for item in [total, *active]:
+            item["cores"] = round(item["cores"], 2)
+        active.sort(key=lambda g: (not g["gpuSlots"], -g["cores"], -g["rss_gb"], g["name"]))
+        result.append(dict(user=name, is_me=name == me, total_procs=len(group), programs=active,
+                           active_procs=sum(p["count"] for p in active), **total))
     return sorted(result, key=lambda u: (-u["cores"], -u["rss_gb"], u["user"]))
 
 
@@ -439,8 +427,7 @@ def gpu_owners(apps, me):
     for app in {item["pid"]: item for item in apps}.values():
         name = app["user"]
         owner = owners.setdefault(name, dict(user=name, mib=0))
-        value = app["used_mib"]
-        owner["mib"] = None if value is None or owner["mib"] is None else owner["mib"] + value
+        owner["mib"] = add_mib(owner["mib"], app["used_mib"])
     return sorted(owners.values(), key=lambda u: (u["user"] != me, u["user"] is None,
                                                  -(u["mib"] or 0), u["user"] or ""))
 
@@ -456,80 +443,13 @@ def process_age(seconds, ticks, hz, uptime, now):
     return seconds if 0 <= seconds < now else None
 
 
-def parse_probe_output(
-    raw: str,
-    target_user: str,
-    prev_ticks: dict[int, tuple[int, float, str]],
-    prev_total_cpu: tuple[int, int, int] | None,
-    interval_s: int = 60, threshold: float = DISK_ALERT_FREE_GB,
-    *, inventory=None,
-) -> tuple[dict[str, Any], dict[int, tuple[int, float, str]], tuple[int, int, int] | None]:
-    """Parse structured remote probe output into a normalized dashboard snapshot."""
-    sections: dict[str, list[str]] = {}
-    current: str | None = None
-    for line in raw.splitlines():
-        if line in ("===META===", "===LOADAVG===", "===MEMINFO===", "===CPUSTAT===", "===DF===", "===IDENTITY_END===", "===GPU===", "===GPU_APPS===", "===GPU_STATUS===", "===PS===", "===PROC_TICKS===", "===SNAKEMAKE===", "===FINAL===", "===END==="):
-            current = line.strip("=")
-            sections[current] = []
-        elif current is not None:
-            sections[current].append(line)
-
-    meta: dict[str, str] = {}
-    for line in sections.get("META", []):
-        if "=" in line:
-            k, v = line.split("=", 1)
-            meta[k.strip()] = v.strip()
-
-    now_s = _safe_float(meta.get("epoch_ms", "0")) / 1000.0
-    if now_s <= 0:
-        now_s = time.time()
-    hostname = meta.get("hostname", "unknown")
-    me = target_user or meta.get("whoami", "")
-    total_cores = max(1, _safe_int(meta.get("nproc", "1"), 1))
-    clk_tck = max(1, _safe_int(meta.get("clk_tck", "100"), 100))
-    uptime_s = _safe_float(meta.get("uptime_s", "0"))
-
-    load_parts = (" ".join(sections.get("LOADAVG", []))).split()
-    load_avg = [
-        _safe_float(load_parts[i]) if i < len(load_parts) else 0.0
-        for i in range(3)
-    ]
-
-    mem_kib: dict[str, int] = {}
-    for line in sections.get("MEMINFO", []):
-        parts = line.split()
-        if len(parts) >= 2:
-            mem_kib[parts[0].rstrip(":")] = _safe_int(parts[1])
-    mem_total_gb = mem_kib.get("MemTotal", 0) / (1024 * 1024)
-    if "MemAvailable" in mem_kib:
-        mem_avail_gb = mem_kib["MemAvailable"] / (1024 * 1024)
-    else:
-        mem_avail_gb = (
-            mem_kib.get("MemFree", 0)
-            + mem_kib.get("Buffers", 0)
-            + mem_kib.get("Cached", 0)
-        ) / (1024 * 1024)
-    mem_used_system_gb = max(0.0, mem_total_gb - mem_avail_gb)
-
-    if not mem_total_gb or not sections.get("PS") or not meta.get("nproc"):
-        raise ValueError("Incomplete system sample")
-    vals = [int(x) for x in sections["CPUSTAT"][0].split()[1:9]]
-    total_ticks, idle_ticks, wait_ticks = sum(vals), vals[3], vals[4]
-    new_total_cpu = (total_ticks, idle_ticks, wait_ticks)
-    sys_busy_cores = wait_pct = None
-    if prev_total_cpu:
-        dt, idle, wait = (a - b for a, b in zip(new_total_cpu, prev_total_cpu))
-        if dt > 0 and idle >= 0:
-            wait_pct = round(100 * max(0, wait) / dt, 2)
-            sys_busy_cores = total_cores * max(0, 1 - (idle + max(0, wait)) / dt)
-
+def parse_disk(sections, meta, threshold):
     disk = {
         "mount": meta.get("path", "/"),
         "total_gb": 0.0,
         "used_gb": 0.0,
         "free_gb": 0.0,
         "used_pct": 0.0,
-        "free_pct": 0.0,
         "alert": False,
     }
     df_lines = [l for l in sections.get("DF", []) if l.strip()]
@@ -547,7 +467,6 @@ def parse_probe_output(
             used_gb = used_b / gb
             free_gb = avail_b / gb
             used_pct = (used_b / usable_b * 100.0) if usable_b > 0 else 0.0
-            free_pct = (avail_b / usable_b * 100.0) if usable_b > 0 else 0.0
             if threshold == 0 and total_gb > 0:
                 threshold = min(500, max(1, round(total_gb / 10)), total_gb / 2)
             disk = {
@@ -556,7 +475,6 @@ def parse_probe_output(
                 "used_gb": round(used_gb, 1),
                 "free_gb": round(free_gb, 1),
                 "used_pct": round(used_pct, 2),
-                "free_pct": round(free_pct, 2),
                 "alert": free_gb < threshold,
             }
 
@@ -564,6 +482,11 @@ def parse_probe_output(
     if not disk["available"] and "tools" in meta and "timeout" not in meta["tools"].split():
         disk["issue"] = "missingTimeout"
     disk["threshold"] = threshold
+    return disk
+
+
+def parse_processes(sections, meta, me, now_s, uptime_s, total_cores, prev_ticks, interval_s):
+    clk_tck = max(1, _safe_int(meta.get("clk_tck", "100"), 100))
     curr_ticks: dict[int, tuple[int, float, str]] = {}
     for line in sections.get("PROC_TICKS", []):
         parts = line.split()
@@ -620,14 +543,35 @@ def parse_probe_output(
 
     if not procs:
         raise ValueError("Missing process table")
+    return procs, curr_ticks
 
-    # Tick deltas and lifetime averages (new PIDs) can together exceed host
-    # activity. Apply one factor to all CPU amounts, never scaling them up.
-    # Keep the stall check on measured activity, independent of attribution.
-    process_total = sum(p["cores"] for p in procs.values())
-    busy = sys_busy_cores if sys_busy_cores is not None else min(total_cores, process_total)
-    scale = busy / process_total if process_total > busy else 1.0
 
+def workflow_groups(procs, me, roots):
+    """Resolve each ancestry path once per snapshot, choosing the outermost run."""
+    owners = {}
+    groups = defaultdict(list)
+    if not roots:
+        return groups
+    for pid, row in procs.items():
+        if row["user"] != me:
+            continue
+        path = {}
+        parent = pid
+        while parent and parent in procs and parent not in owners and parent not in path:
+            path[parent] = None
+            parent = procs[parent]["ppid"]
+        owner = owners.get(parent)
+        for ancestor in reversed(path):
+            if owner is None and ancestor in roots:
+                owner = ancestor
+            owners[ancestor] = owner
+        if owner is not None:
+            row["root"] = owner
+            groups[owner].append(row)
+    return groups
+
+
+def parse_workflows(sections, meta, me, procs, now_s, scale):
     sm_meta: dict[int, dict[str, Any]] = {}
     sm_lines = sections.get("SNAKEMAKE", [])
     i = 0
@@ -661,56 +605,15 @@ def parse_probe_output(
     for pid, proc in procs.items():
         if proc["user"] == me and re.match(r"^(?:\S*/)?(?:snakemake|python[.0-9]*\s+(?:-[bBdEhiIOPqsSuvVx]+\s+)*(?:-m\s+|\S*/)?snakemake)(?:\s|$)", proc["args"]):
             sm_meta.setdefault(pid, {})
-    sm_pids = {pid for pid in sm_meta if pid in procs and procs[pid]["user"] == me}
-    sm_roots: set[int] = set()
-    for pid in sm_pids:
-        curr = procs.get(pid, {}).get("ppid", 0)
-        has_sm_ancestor = False
-        visited = {pid}
-        while curr and curr not in visited:
-            visited.add(curr)
-            if curr in sm_pids:
-                has_sm_ancestor = True
-                break
-            curr = procs.get(curr, {}).get("ppid", 0)
-        if not has_sm_ancestor:
-            sm_roots.add(pid)
-
-    sm_children: dict[int, list[dict[str, Any]]] = {r: [] for r in sm_roots}
-    cards = parse_gpus(sections, procs, me)
-    gpu_by_pid = {}
-    for card in cards:
-        for item in card["processes"] or ():
-            gpu_by_pid.setdefault(item["pid"], {})[card["uuid"]] = dict(
-                index=card["index"], mib=item["used_mib"])
-
-    for pid, p in procs.items():
-        if p["user"] != me:
-            continue
-        owner_root: int | None = None
-        curr = pid
-        visited: set[int] = set()
-        while curr and curr not in visited:
-            visited.add(curr)
-            if curr in sm_roots:
-                owner_root = curr
-                break
-            curr = procs.get(curr, {}).get("ppid", 0)
-
-        if owner_root is not None:
-            sm_children[owner_root].append(p)
-            p["root"] = owner_root
-
+    roots = {pid for pid in sm_meta if pid in procs and procs[pid]["user"] == me}
+    groups = workflow_groups(procs, me, roots)
     workflows: list[dict[str, Any]] = []
-    for root_pid in sorted(sm_roots):
-        root_proc = procs.get(root_pid)
+    for root_pid, members in sorted(groups.items()):
+        root_proc = procs[root_pid]
         meta_info = sm_meta.get(root_pid, {})
-        members = sm_children.get(root_pid, [])
         wf_cores = sum(m["cores"] for m in members)
         wf_rss_gb = sum(m["rss_gb"] for m in members)
-        elapsed_s = root_proc["etimes"] if root_proc else None
         cwd = meta_info.get("cwd", "")
-        args = root_proc["args"] if root_proc else ""
         log_mtime = meta_info.get("log_mtime", 0)
         log_age_s = max(0, int(now_s - log_mtime)) if log_mtime > 0 else None
 
@@ -724,45 +627,118 @@ def parse_probe_output(
         workflows.append(
             {
                 "pid": root_pid,
-                "start": curr_ticks.get(root_pid, (0, 0, ""))[2],
+                "start": root_proc["start"],
                 "boot": meta.get("boot", ""),
-                **workflow_gpu(d for p in members for d in gpu_by_pid.get(p["pid"], {}).values()),
+                **gpu_usage(members),
                 "rules": meta_info.get("rules", []),
                 "running_jobs": meta_info.get("running_jobs", {}),
                 "failed_jobs": meta_info.get("failed_jobs", {}),
                 "terminal": meta_info.get("terminal"),
                 "error_summary": meta_info.get("error_summary"),
-                "name": _derive_workflow_name(cwd, args),
+                "name": _derive_workflow_name(cwd, root_proc["args"]),
                 "cwd": cwd,
                 "status": status,
                 "cores": round(wf_cores * scale, 2),
                 "rss_gb": wf_rss_gb,
-                "elapsed_s": elapsed_s,
+                "elapsed_s": root_proc["etimes"],
                 "proc_count": len(members),
                 "finished_steps": meta_info.get("finished_steps"),
                 "total_steps": meta_info.get("total_steps"),
-                "progress_pct": meta_info.get("progress_pct"),
-                "latest_rule": meta_info.get("latest_rule"),
                 "log_file": meta_info.get("log_file", ""),
                 "log_age_s": log_age_s,
             }
         )
 
     workflows.sort(key=lambda w: (w["cores"], w["rss_gb"]), reverse=True)
+    return workflows
+
+
+def parse_probe_output(
+    raw: str,
+    target_user: str,
+    prev_ticks: dict[int, tuple[int, float, str]],
+    prev_total_cpu: tuple[int, int, int] | None,
+    interval_s: int = 60, threshold: float = DISK_ALERT_FREE_GB,
+    *, inventory=None,
+) -> tuple[dict[str, Any], dict[int, tuple[int, float, str]], tuple[int, int, int] | None]:
+    """Parse structured remote probe output into a normalized dashboard snapshot."""
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in raw.splitlines():
+        if line in ("===META===", "===LOADAVG===", "===MEMINFO===", "===CPUSTAT===", "===DF===", "===IDENTITY_END===", "===GPU===", "===GPU_APPS===", "===GPU_STATUS===", "===PS===", "===PROC_TICKS===", "===SNAKEMAKE===", "===FINAL===", "===END==="):
+            current = line.strip("=")
+            sections[current] = []
+        elif current is not None:
+            sections[current].append(line)
+
+    meta: dict[str, str] = {}
+    for line in sections.get("META", []):
+        if "=" in line:
+            k, v = line.split("=", 1)
+            meta[k.strip()] = v.strip()
+
+    now_s = _safe_float(meta.get("epoch_ms", "0")) / 1000.0
+    if now_s <= 0:
+        now_s = time.time()
+    hostname = meta.get("hostname", "unknown")
+    me = target_user or meta.get("whoami", "")
+    total_cores = max(1, _safe_int(meta.get("nproc", "1"), 1))
+    uptime_s = _safe_float(meta.get("uptime_s", "0"))
+
+    load_parts = (" ".join(sections.get("LOADAVG", []))).split()
+    load_avg = [
+        _safe_float(load_parts[i]) if i < len(load_parts) else 0.0
+        for i in range(3)
+    ]
+
+    mem_kib: dict[str, int] = {}
+    for line in sections.get("MEMINFO", []):
+        parts = line.split()
+        if len(parts) >= 2:
+            mem_kib[parts[0].rstrip(":")] = _safe_int(parts[1])
+    mem_total_gb = mem_kib.get("MemTotal", 0) / (1024 * 1024)
+    if "MemAvailable" in mem_kib:
+        mem_avail_gb = mem_kib["MemAvailable"] / (1024 * 1024)
+    else:
+        mem_avail_gb = (
+            mem_kib.get("MemFree", 0)
+            + mem_kib.get("Buffers", 0)
+            + mem_kib.get("Cached", 0)
+        ) / (1024 * 1024)
+    mem_used_system_gb = max(0.0, mem_total_gb - mem_avail_gb)
+
+    if not mem_total_gb or not sections.get("PS") or not meta.get("nproc"):
+        raise ValueError("Incomplete system sample")
+    vals = [int(x) for x in sections["CPUSTAT"][0].split()[1:9]]
+    total_ticks, idle_ticks, wait_ticks = sum(vals), vals[3], vals[4]
+    new_total_cpu = (total_ticks, idle_ticks, wait_ticks)
+    sys_busy_cores = wait_pct = None
+    if prev_total_cpu:
+        dt, idle, wait = (a - b for a, b in zip(new_total_cpu, prev_total_cpu))
+        if dt > 0 and idle >= 0:
+            wait_pct = round(100 * max(0, wait) / dt, 2)
+            sys_busy_cores = total_cores * max(0, 1 - (idle + max(0, wait)) / dt)
+
+    disk = parse_disk(sections, meta, threshold)
+    procs, curr_ticks = parse_processes(sections, meta, me, now_s, uptime_s, total_cores, prev_ticks, interval_s)
+    cards = parse_gpus(sections, procs)
+    attach_devices(cards, procs)
+    # Tick deltas and lifetime averages (new PIDs) can together exceed host
+    # activity. Apply one factor to all CPU amounts, never scaling them up.
+    # Keep the stall check on measured activity, independent of attribution.
+    process_total = sum(p["cores"] for p in procs.values())
+    busy = sys_busy_cores if sys_busy_cores is not None else min(total_cores, process_total)
+    scale = busy / process_total if process_total > busy else 1.0
+
+    workflows = parse_workflows(sections, meta, me, procs, now_s, scale)
     for p in procs.values():
         p["cores"] *= scale
-        p["devices"] = gpu_by_pid.get(p["pid"], {})
     users_list = user_summaries(procs.values(), me)
 
-    my_cores = next((u["cores"] for u in users_list if u["is_me"]), 0.0)
-    my_mem_gb = sum(p["rss_gb"] for p in procs.values() if p["user"] == me)
+    mine = next((u for u in users_list if u["is_me"]), {})
+    my_cores = mine.get("cores", 0.0)
     swap = mem_kib.get("SwapTotal", 0)
     if inventory is not None:
-        # Keep the full list in worker memory, separate from the dashboard pipe
-        # and the persisted workflow cache. Never guess an owner for a GPU-only PID.
-        for pid in gpu_by_pid.keys() - procs.keys():
-            procs[pid] = dict(pid=pid, user=None, cores=None, rss_gb=None, short_cmd="—", args="",
-                              devices=gpu_by_pid[pid])
         for p in procs.values():
             start = p.get("start")
             p["stamp"] = meta.get("boot", "") + ":" + start if start else str(now_s)
@@ -784,15 +760,13 @@ def parse_probe_output(
             "total_cores": total_cores,
             "mine_cores": my_cores,
             "others_cores": max(0.0, round(round(busy, 2) - my_cores, 2)),
-            "idle_cores": round(total_cores - busy, 2),
             "estimated": sys_busy_cores is None,
             "busy_pct": round(busy * 100 / total_cores, 1),
             "iowait_pct": wait_pct,
         },
         "memory": {
             "total_gb": round(mem_total_gb, 1),
-            "mine_gb": round(my_mem_gb, 1),
-            "free_gb": round(mem_avail_gb, 1),
+            "mine_gb": round(mine.get("rss_gb", 0.0), 1),
             "used_gb": round(mem_used_system_gb, 1),
             "swap_total": round(swap / 1048576, 2),
             "swap_used": round((swap - mem_kib.get("SwapFree", 0)) / 1048576, 2),
@@ -881,7 +855,7 @@ class LabMonitorService:
         interval_s: int,
         db_path: Path,
         disk_scan_interval_s: int = DISK_SCAN_INTERVAL_S,
-        demo: bool = False, *, profile=None, socket=None, days=7, emit=None, testing=False,
+        demo: bool = False, *, profile=None, socket=None, emit=None, testing=False,
     ) -> None:
         self.ssh_host = ssh_host
         self.target_user = target_user
@@ -902,7 +876,7 @@ class LabMonitorService:
         self._manual = False
         self.demo = demo
         archive = self.profile.get("archive") or {}
-        self.store = HistoryStore(db_path, 600 if demo else self.interval_s, archive.get("days", days),
+        self.store = HistoryStore(db_path, 600 if demo else self.interval_s, archive.get("days", 7),
                                   archive.get("mode", "original"))
 
         self._lock = threading.Lock()
@@ -927,12 +901,6 @@ class LabMonitorService:
         self._runs_key = f"runs:{ssh_host}:{target_user}"
         runs = self.store.load(self._runs_key) or {}
         self._active = runs.get("active", {})
-        # Earlier versions cached zero from job stats alone, sometimes carried
-        # forward into a later truncated log. Preserve confirmed observations.
-        for run in self._active.values():
-            if (run.get("finished_steps") == 0 and "inferred_zero" in run
-                    and (run["inferred_zero"] or run.get("previousProgress"))):
-                run.update(finished_steps=None, progress_pct=None)
         self._failures = 0
         self._renew_master = False
         self._low = self.store.load("low") or False
@@ -949,17 +917,18 @@ class LabMonitorService:
 
         # Group the whole inventory before choosing a short dashboard preview.
         # Only the current Tasks view requests personal commands over the pipe.
+        preview = ("pid", "stamp", "short_cmd", "etimes", "cores", "rss_gb", "devices")
+        detail = preview + ("stat", "args")
         personal = []
         for row in rows:
             if row["user"] == me:
-                row["workflow"] = runs.get(row.get("root"))
-                row["active"] = active_process(row)
-                personal.append(row)
+                item = {k: row[k] for k in detail}
+                item.update(workflow=runs.get(row.get("root")), active=active_process(row))
+                personal.append(item)
         other = [p for p in personal if not p["workflow"] and p["active"]]
         snap["otherCount"] = len(other)
         other.sort(key=lambda p: (not p["devices"], -p["cores"], -p["rss_gb"], p["pid"]))
-        fields = ("pid", "stamp", "short_cmd", "etimes", "cores", "rss_gb", "devices", "active")
-        snap["otherPreview"] = [{k: p[k] for k in fields} for p in other[:3]]
+        snap["otherPreview"] = [{k: p[k] for k in preview + ("active",)} for p in other[:3]]
         snap["sampleID"] = uuid.uuid4().hex
         with self._lock:
             self._personal = personal
@@ -1093,7 +1062,6 @@ class LabMonitorService:
         user4_cores = round(max(1.0, 3.6 + self._rng.uniform(-0.5, 0.5)), 2)
         others_cores = round(user2_cores + user3_cores + user4_cores, 2)
         total_cores = 96
-        idle_cores = round(max(0.0, total_cores - mine_cores - others_cores), 2)
 
         mine_mem = 94.6
         others_mem = 186.4
@@ -1109,7 +1077,7 @@ class LabMonitorService:
                         "1, GPU-b, NVIDIA RTX 5880 Ada Generation, 82, 8210, 49140, 58, 169, 285"],
                 "GPU_APPS": ["GPU-a, 17230, 12400", "GPU-b, 17230, 2048", "GPU-b, 17231, 6144"],
             }, {17230: {"user": "user2", "executable": "python3"},
-                17231: {"user": "user3", "executable": "worker"}}, self.target_user),
+                17231: {"user": "user3", "executable": "worker"}}),
             "user": self.target_user or "demo",
             "uptime_s": 42 * 86400 + 7 * 3600 + 1840,
             "load_avg": [round(mine_cores + others_cores + 2.1, 2), 68.42, 64.15],
@@ -1117,13 +1085,11 @@ class LabMonitorService:
                 "total_cores": total_cores,
                 "mine_cores": mine_cores,
                 "others_cores": others_cores,
-                "idle_cores": idle_cores,
-                "busy_pct": round(100 * (1-idle_cores/total_cores), 1), "iowait_pct": 1.2,
+                "busy_pct": round(100 * (mine_cores + others_cores) / total_cores, 1), "iowait_pct": 1.2,
             },
             "memory": {
                 "total_gb": total_mem,
                 "mine_gb": mine_mem,
-                "free_gb": free_mem,
                 "used_gb": total_mem - free_mem, "swap_total": 16, "swap_used": 1.2,
             },
             "disk": {
@@ -1132,7 +1098,6 @@ class LabMonitorService:
                 "used_gb": 167566.0,
                 "free_gb": 370.0,
                 "used_pct": 99.78,
-                "free_pct": 0.22,
                 "alert": True,
                 "threshold": 500,
             },
@@ -1148,8 +1113,7 @@ class LabMonitorService:
                     "proc_count": 4,
                     "finished_steps": steps_done,
                     "total_steps": 48,
-                    "progress_pct": round(steps_done / 48 * 100, 1),
-                    "rules": ["star_align_sample_demo", "miniprot"], "latest_rule": "star_align_sample_demo",
+                    "rules": ["star_align_sample_demo", "miniprot"],
                     "log_file": "/home/demo/projects/example/.snakemake/log/example.snakemake.log",
                     "log_age_s": 14,
                     "children": [
@@ -1192,9 +1156,7 @@ class LabMonitorService:
                     "proc_count": 2,
                     "finished_steps": 6,
                     "total_steps": 9,
-                    "progress_pct": 66.7,
                     "rules": ["diamond_bidirectional_blast"],
-                    "latest_rule": "diamond_bidirectional_blast",
                     "log_file": "/home/demo/projects/example/.snakemake/log/sample.snakemake.log",
                     "log_age_s": 42,
                     "children": [
@@ -1244,11 +1206,8 @@ class LabMonitorService:
                                  short_cmd=["", "python3","worker","Rscript"][i],args="",etimes=4100-i*117))
         for p in rows:
             p.setdefault("user", me)
-            p.update(stamp="demo",stat="R",devices={})
-            for g in snap["gpus"]:
-                for item in g["processes"]:
-                    if item["pid"] == p["pid"]:
-                        p["devices"][g["uuid"]] = dict(index=g["index"],mib=item["used_mib"])
+            p.update(stamp="demo", stat="R")
+        attach_devices(snap["gpus"], {p["pid"]: p for p in rows})
         rows.append(dict(pid=28777, user=me, short_cmd="bash wait.sh", args="bash wait.sh",
                          cores=0, rss_gb=0.004, etimes=2700, stamp="demo", stat="S", devices={}))
         snap["users"] = user_summaries(rows, me)
@@ -1293,11 +1252,12 @@ class LabMonitorService:
             steps = wf["finished_steps"]
             if (steps is None and old.get("finished_steps") is not None
                     and wf.get("total_steps") in (None, old.get("total_steps"))):
-                wf.update(finished_steps=old["finished_steps"], total_steps=old.get("total_steps"),
-                          progress_pct=old.get("progress_pct"), previousProgress=True)
+                wf.update(finished_steps=old["finished_steps"], total_steps=old.get("total_steps"), previousProgress=True)
             changed = old.get("finished_steps") is not None and steps is not None and steps > old["finished_steps"]
             wf["progress_at"] = now if changed else old.get("progress_at")
-            record = {k: v for k, v in wf.items() if k not in ("children", "rules", "running_jobs", "failed_jobs")}
+            # Whitelist just the state needed to resume this run or record its outcome.
+            record = {k: wf.get(k) for k in ("pid", "boot", "runID", "name", "log_file", "terminal",
+                                              "error_summary", "finished_steps", "total_steps", "progress_at")}
             for key in ("log_file", "terminal", "total_steps"):
                 if record.get(key) in (None, ""):
                     record[key] = old.get(key)
@@ -1327,7 +1287,7 @@ class LabMonitorService:
                 summary = old["error_summary"]
             row = dict(old, ended=now, status=result, error_summary=None if result == "completed" else summary)
             if tail["finished_steps"] is not None and tail["total_steps"]:
-                row.update({k: tail[k] for k in ("finished_steps", "total_steps", "progress_pct")})
+                row.update({k: tail[k] for k in ("finished_steps", "total_steps")})
             finished.append(row)
         disk = snap["disk"]
         available = disk.get("available", True)
@@ -1566,7 +1526,6 @@ class LabMonitorService:
             stale = bool(self._latest_snapshot and (self._last_error or time.time()-self._received > 2*self.interval_s+15))
             return {
                 "ok": bool(self._latest_snapshot and not stale),
-                "platform": sys.platform,
                 "stale": stale,
                 "received": self._received,
                 "home": self.home_dir,
@@ -1576,7 +1535,6 @@ class LabMonitorService:
                 "disk_error": self._scan_error,
                 "error": self._last_error,
                 "demo": self.demo,
-                "ssh_host": self.ssh_host,
                 "interval_s": self.interval_s,
                 "probe_ms": self._last_probe_ms,
                 "snapshot": self._latest_snapshot,
@@ -1618,7 +1576,7 @@ class LabMonitorService:
                             raise ValueError("Invalid history range")
                         result = dict(history=self.store.trends(
                             hrs, self.store.interval, start=request.get("start"), end=request.get("end"),
-                            pixels=request["pixels"], cancel=cancelled))
+                            pixels=request["pixels"], cancel=cancelled, disk_only=request.get("diskOnly", False)))
                     if not cancelled():
                         self.emit(requestID=request["id"], **result)
                 except Exception as exc:
@@ -1717,18 +1675,6 @@ class LabMonitorService:
                     thread.join(timeout=0.3)
 
 
-def legacy_profile(source):
-    with closing(read_only(source)) as db:
-        keys = db.execute("SELECT key FROM kv_cache WHERE key LIKE 'runs:%'").fetchall()
-        if len(keys) != 1:
-            raise ValueError("Legacy history has no unique connection. Original data retained.")
-        host, user = keys[0][0][5:].rsplit(":", 1)
-        scan = db.execute("SELECT value FROM kv_cache WHERE key='disk_scan'").fetchone()
-        home = json.loads(scan[0]).get("path", "") if scan else ""
-    return dict(id=str(uuid.uuid4()), name=host, host=host, user=user, login="", port="",
-                home=home, mount="/home", key="", threshold=500, legacy=True)
-
-
 def session_directory():
     # Leave room for OpenSSH's temporary socket suffix inside macOS sun_path.
     base = tempfile.gettempdir()
@@ -1756,14 +1702,11 @@ def main():
 
     try:
         mode = request["mode"]
-        if mode == "inspect":
-            emit(legacy=legacy_profile(Path(request["source"])))
-            return
         profile = request["profile"]
         demo, testing = mode == "demo", mode == "test"
         settings = request["settings"]
-        if settings["days"] not in (1, 3, 7) or settings["interval"] not in (15, 30, 60, 120, 300):
-            raise ValueError("Invalid retention or sampling interval")
+        if settings["interval"] not in (15, 30, 60, 120, 300):
+            raise ValueError("Invalid sampling interval")
         if settings["scan"] not in (0, 3600, 7200, 21600, 43200, 86400):
             raise ValueError("Invalid storage interval")
         key = str(uuid.UUID(profile["id"]))
@@ -1799,15 +1742,10 @@ def main():
             root = Path(folder) if testing or demo else Path("history")
             root.mkdir(mode=0o700, exist_ok=True)
             path = root / (key + ".db")
-            importing = profile.get("legacy") and not testing and not demo
-            if importing:
-                migrate(Path(request["source"]), path)
             service = LabMonitorService(profile["host"], profile["user"], profile["mount"],
                                         profile["home"], settings["interval"], path,
                                         settings["scan"], demo, profile=profile, socket=socket,
-                                        days=settings["days"], emit=emit, testing=testing)
-            if importing:
-                emit(migrated=key)
+                                        emit=emit, testing=testing)
             if testing:
                 saved = Path("history") / path.name
                 if saved.is_file():

@@ -4,6 +4,9 @@ import AppKit
 // MARK: - LFGN Adaptive Theme (Light & Dark)
 
 enum LFGN {
+    static let contentInset: CGFloat = 26
+    static let sectionInset: CGFloat = 8
+
     private static func dynamic(light: UInt32, dark: UInt32) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -31,6 +34,31 @@ enum LFGN {
     static let online      = dynamic(light: 0x327458, dark: 0x83C7A2)
     static let warning     = dynamic(light: 0x9A5808, dark: 0xF4B961)
     static let danger      = dynamic(light: 0x9C4335, dark: 0xFF9985)
+}
+
+// Measure the outer view once. Both overlay and always-visible scrollers live
+// inside the same trailing margin, even when a page is wider than its cards.
+struct StableScrollView<Content: View>: View {
+    var inset = LFGN.contentInset
+    var fitHeight = false
+    @ViewBuilder var content: () -> Content
+    @State private var height: CGFloat?
+
+    var body: some View {
+        GeometryReader { area in
+            ScrollView {
+                content()
+                    .frame(width: max(0, area.size.width - 2 * inset))
+                    .padding(.leading, inset)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self) { fitHeight ? ceil($0.size.height) : 0 } action: {
+                        if fitHeight { height = $0 }
+                    }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(idealHeight: height, maxHeight: height)
+    }
 }
 
 // MARK: - Native Card (LFGN Paper + Crisp Hairline)
@@ -265,7 +293,6 @@ private func workflowStatusBadge(_ status: String, zh: Bool) -> (String, Color) 
 struct WorkflowStatus: View {
     let status: String
     let zh: Bool
-    var compact = false
 
     var body: some View {
         let (label, color) = workflowStatusBadge(status, zh: zh)
@@ -273,50 +300,11 @@ struct WorkflowStatus: View {
             HStack(spacing: 5) {
                 Image(systemName: status == "error" ? "exclamationmark.triangle.fill" : "clock")
                     .font(.system(size: 11))
-                if !compact { Text(label).font(.system(size: 12, weight: .medium)) }
+                Text(label).font(.system(size: 12, weight: .medium))
             }.foregroundStyle(color).fixedSize().help(label)
                 .accessibilityElement(children: .ignore).accessibilityLabel(label)
         } else {
             StatusIndicator(text: label, color: color, prominent: status == "failed").fixedSize()
-        }
-    }
-}
-
-struct SectionHeaderRow<Accessory: View>: View {
-    let title: String
-    var subtitle: String? = nil
-    @ViewBuilder var accessory: () -> Accessory
-
-    init(title: String, subtitle: String? = nil, @ViewBuilder accessory: @escaping () -> Accessory = { EmptyView() }) {
-        self.title = title
-        self.subtitle = subtitle
-        self.accessory = accessory
-    }
-
-    private var heading: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(title)
-                .font(.system(size: 18, weight: .regular, design: .serif))
-                .foregroundStyle(LFGN.ink)
-            if let subtitle, !subtitle.isEmpty {
-                Text("(\(subtitle))")
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(LFGN.label)
-            }
-        }
-    }
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                heading
-                Spacer(minLength: 0)
-                accessory()
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                heading
-                accessory()
-            }
         }
     }
 }

@@ -109,7 +109,7 @@ class TestLabMonitor(unittest.TestCase):
         # PID 1050: +1000 -> 1.0 core; PID 2000 (user2): +24000 -> 24.0 cores
         inventory = []
         snap2, _, _ = server.parse_probe_output(SAMPLE_PROBE_T2, "demo", ticks1, cpu1, inventory=inventory)
-        self.assertEqual(snap2["cpu"]["idle_cores"], 75)
+        self.assertEqual(snap2["cpu"]["busy_pct"], 21.9)
         self.assertEqual(snap2["cpu"]["mine_cores"] + snap2["cpu"]["others_cores"], 21)
         # Account, workflow and process CPU all use the same attribution budget.
         scale = 21 / 49.02
@@ -123,7 +123,7 @@ class TestLabMonitor(unittest.TestCase):
         self.assertEqual(wf["name"], "workflows/example-run")
         self.assertEqual(wf["finished_steps"], 14)
         self.assertEqual(wf["total_steps"], 40)
-        self.assertEqual(wf["latest_rule"], "miniprot_align")
+        self.assertNotIn("latest_rule", wf)
         self.assertEqual(wf["cores"], round(24.02 * scale, 2))
         self.assertEqual(wf["cores"], round(sum(p["cores"] for p in inventory if p.get("root") == wf["pid"]), 2))
         self.assertEqual(sum(row.get("root") == wf["pid"] for row in inventory), 3)
@@ -136,7 +136,7 @@ class TestLabMonitor(unittest.TestCase):
         for gib in (499.9, 500, 524.5):
             sample = SAMPLE_PROBE_T1.replace("397290000000", str(int(gib * 1024**3)))
             disk = server.parse_probe_output(sample, "demo", {}, None)[0]["disk"]
-            self.assertLess(disk["free_pct"], 2)
+            self.assertGreater(disk["used_pct"], 98)
             self.assertEqual(disk["alert"], gib < 500)
 
     def test_gpu_readings_and_missing_process_data(self):
@@ -152,7 +152,7 @@ class TestLabMonitor(unittest.TestCase):
         self.assertEqual(idle["processes"], [])
         self.assertEqual(idle["util_pct"], 0)
         self.assertIsNone(busy["watts"])
-        self.assertTrue(busy["processes"][0]["is_me"])
+        self.assertEqual(busy["processes"][0]["user"], "demo")
         self.assertEqual(busy["processes"][0]["used_mib"], 8000)
         self.assertIsNone(busy["processes"][1]["user"])
 
@@ -176,19 +176,18 @@ Waiting for job...
         parsed = server.parse_snakemake_log(log)
         self.assertIsNone(parsed["finished_steps"])
         self.assertEqual(parsed["total_steps"], 4)
-        self.assertIsNone(parsed["progress_pct"])
-        self.assertEqual(parsed["latest_rule"], "cellranger_count")
+        self.assertNotIn("progress_pct", parsed)
         self.assertFalse(parsed["has_error"])
         explicit = server.parse_snakemake_log(log + "0 of 4 steps (0%) done\n")
-        self.assertEqual((explicit["finished_steps"], explicit["progress_pct"]), (0, 0.0))
+        self.assertEqual(explicit["finished_steps"], 0)
 
-    def test_cached_inferred_zero_and_changed_step_total(self):
+    def test_cached_progress_and_changed_step_total(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "progress.db"
             svc = server.LabMonitorService("node", "demo", "/home", "", 60, db)
             snap = server.parse_probe_output(SAMPLE_PROBE_T1, "demo", {}, None)[0]
             wf, = snap["workflows"]
-            wf.update(start="42", finished_steps=0, progress_pct=0, inferred_zero=True)
+            wf.update(start="42", finished_steps=None)
             svc._record(snap)
             run = wf["runID"]
             svc = server.LabMonitorService("node", "demo", "/home", "", 60, db)
@@ -197,7 +196,7 @@ Waiting for job...
                 snap["timestamp"] += 60
                 following["timestamp"] = snap["timestamp"]
                 item, = following["workflows"]
-                item.update(start="42", finished_steps=done, total_steps=total, progress_pct=done)
+                item.update(start="42", finished_steps=done, total_steps=total)
                 svc._record(following)
                 self.assertEqual(item["runID"], run)
                 self.assertEqual(item.get("previousProgress", False), previous)
@@ -351,7 +350,7 @@ Finished jobid: 13 (Rule: compute)
                 snap = svc.poll_once()["snapshot"]
                 self.assertEqual(snap["cpu"]["busy_pct"],90)
                 self.assertEqual(snap["cpu"]["iowait_pct"],5)
-                self.assertEqual(snap["cpu"]["idle_cores"],9.6)
+                self.assertEqual(snap["cpu"]["total_cores"],96)
                 self.assertEqual(snap["cpu"]["mine_cores"], 25.02)  # no inflation for unattributed time
                 run.return_value.stdout = ""
                 stale = svc.poll_once()
@@ -385,27 +384,16 @@ Finished jobid: 13 (Rule: compute)
             with out.open() as file:
                 self.assertEqual(next(csv.DictReader(file))["started_utc"], "")
 
-    def test_independent_memory_migration_and_rollback(self):
+    def test_independent_memory_and_export(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp)/"test.db"
             now = int(time.time()) - 120
             store = server.HistoryStore(db)
             with sqlite3.connect(db) as conn:
-                conn.execute("ALTER TABLE samples RENAME COLUMN mem_used_gb TO mem_others_gb")
-                conn.execute("INSERT INTO samples VALUES (?,8,1,2,512,45.5,-3.5,100,1,60,1)", (now,))
-                conn.execute("ALTER TABLE workflow_results DROP COLUMN last_seen")
-                conn.execute("ALTER TABLE workflow_results DROP COLUMN run_id")
-                conn.execute("INSERT INTO workflow_results VALUES (?,1,-100,'demo','completed',7,7,1,1,NULL)", (now,))
+                conn.execute("INSERT INTO samples VALUES (?,8,1,2,512,45.5,42,100,1,60,1)", (now,))
             conn.close()
-            with patch.object(history, "migrate_results", side_effect=sqlite3.OperationalError), self.assertRaises(sqlite3.Error):
-                server.HistoryStore(db)
-            with sqlite3.connect(db) as conn:
-                self.assertEqual(conn.execute("SELECT mem_others_gb FROM samples").fetchone(), (-3.5,))
-            conn.close()
-            for _ in range(2):
-                store = server.HistoryStore(db)
-                self.assertEqual(store.trends(6, 60)["stats"]["mem_used_gb"], [42, 42, 42])
-                self.assertIsNone(store.workflows()["rows"][0]["started"])
+            store = server.HistoryStore(db)
+            self.assertEqual(store.trends(6,60)["stats"]["mem_used_gb"], [42,42,42])
             snap = server.parse_probe_output(SAMPLE_PROBE_T1, "demo", {}, None)[0]
             snap["timestamp"] = now + 60
             snap["memory"].update(mine_gb=340, used_gb=125)
@@ -415,7 +403,6 @@ Finished jobid: 13 (Rule: compute)
             store.export(out, "resources", now, now+120)
             with out.open() as file:
                 rows = list(csv.DictReader(file))
-            self.assertNotIn("mem_others_gib", rows[0])
             self.assertEqual([(float(r["mem_mine_gib"]), float(r["mem_used_gib"])) for r in rows],
                              [(45.5, 42), (340, 125)])
 
@@ -528,7 +515,10 @@ GPU-y, 4100, 4200
                              ("python", 2, [0, 1], 6200))
             key = snap["sampleID"]
             mine = svc.processes(key)
-            self.assertTrue(all(p["user"] == "demo" for p in mine))
+            self.assertFalse({p["pid"] for p in mine} & {2000, 4100, 4101, 4102, 7042})
+            self.assertTrue(all(p.keys().isdisjoint({"user", "ppid", "start", "executable", "root"}) for p in mine))
+            run, = svc._active.values()
+            self.assertTrue(run.keys().isdisjoint({"cwd", "cores", "rss_gb", "gpuSlots", "gpuMiB"}))
             self.assertEqual(len(mine), len({p["pid"] for p in mine}))
             self.assertEqual(sum(p["workflow"] == snap["workflows"][0]["runID"] for p in mine), 13)
             self.assertFalse(next(p for p in mine if p["pid"] == 5219)["active"])
@@ -681,7 +671,7 @@ GPU-a, 3020, 6000
 
     def test_private_pipe(self):
         msg = dict(mode="demo", profile=dict(id=str(server.uuid.uuid4()), host="sample",
-                   user="demo", home="/home/demo", mount="/home"), settings=dict(interval=60, scan=0, days=7))
+                   user="demo", home="/home/demo", mount="/home"), settings=dict(interval=60, scan=0))
         with subprocess.Popen([sys.executable, "-B", "server.py"], text=True,
                               stdin=subprocess.PIPE,stdout=subprocess.PIPE) as worker:
             def send(payload):
@@ -835,7 +825,7 @@ GPU-a, 3020, 6000
             db = server.HistoryStore(root / (key+".db"))
             db.save({"hostname":"old-node"}, "identity")
             msg = dict(mode="test", profile=dict(id=key, host="example", user="demo", mount="/", home=""),
-                       settings=dict(days=7, interval=60, scan=0))
+                       settings=dict(interval=60, scan=0))
             program = """import sys,server,subprocess
 server.LabMonitorService._run_ssh = lambda *args: subprocess.CompletedProcess([],0,sys.argv[1])
 server.main()"""
@@ -864,7 +854,7 @@ server.main()"""
             for mode, sigterm in [("test", False), ("run", False), ("run", True)]:
                 pidfile.unlink(missing_ok=True)
                 msg = dict(mode=mode, profile=dict(id=str(server.uuid.uuid4()), host="example", user="demo", mount="/", home=""),
-                           settings=dict(days=7, interval=60, scan=0))
+                           settings=dict(interval=60, scan=0))
                 with subprocess.Popen([sys.executable, "-B", "-c", program], cwd=tmp,
                                       env=dict(os.environ, PYTHONPATH=str(Path(server.__file__).parent)),
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
@@ -927,35 +917,52 @@ server.main()"""
             self.assertIsNone(data["points"][0]["disk_free_gb"])
             self.assertNotIn("disk_free_gb", data["stats"])
 
-    def test_legacy_copy(self):
+    def test_fresh_schema_and_reject_foreign_database(self):
         with tempfile.TemporaryDirectory() as tmp:
-            legacy = Path(tmp)/"old.db"
-            dest = Path(tmp)/"new.db"
-            store = server.HistoryStore(legacy)
+            db = Path(tmp)/"fresh.db"
+            self.assertEqual(server.HistoryStore(db).count(), 0)
+            with sqlite3.connect(db) as conn:
+                self.assertEqual(conn.execute("pragma user_version").fetchone(), (4,))
+                conn.execute("PRAGMA user_version=5")
+            conn.close()
+            with self.assertRaises(sqlite3.DatabaseError):
+                server.HistoryStore(db)
+            with sqlite3.connect(db) as conn:
+                self.assertEqual(conn.execute("pragma user_version").fetchone(), (5,))
+            conn.close()
+
+    def test_nested_workflows_and_cycle(self):
+        procs = {pid: dict(pid=pid, ppid=parent, user="demo") for pid, parent in
+                 [(4, 3), (2, 1), (1, 0), (3, 2), (5, 3), (6, 7), (7, 6), (8, 9), (9, 1)]}
+        procs[9]["user"] = "other"
+        groups = server.workflow_groups(procs, "demo", {1, 3})
+        self.assertEqual(set(groups), {1})
+        self.assertEqual({p["pid"] for p in groups[1]}, {1, 2, 3, 4, 5, 8})
+        self.assertNotIn("root", procs[6])
+
+    def test_storage_projection_keeps_gaps_and_full_trends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = server.HistoryStore(Path(tmp)/"test.db")
             snap = server.parse_probe_output(SAMPLE_PROBE_T1, "demo", {}, None)[0]
-            snap["timestamp"]=time.time()
-            store.insert(snap)
-            with sqlite3.connect(legacy) as db:
-                db.execute("CREATE TABLE gpu_history(ts REAL, util0 REAL, util1 REAL, mib0 REAL, mib1 REAL)")
-                db.execute("INSERT INTO gpu_history VALUES (?, 0, 90, 20, 50)", (snap["timestamp"],))
-            server.migrate(legacy,dest)
-            self.assertEqual(list(Path(tmp).glob("*migrating*")), [])
-            server.migrate(Path(tmp)/"missing.db",dest)
-            migrated=server.HistoryStore(dest)
-            self.assertEqual(migrated.count(),1)
-            self.assertEqual(migrated.trends(6,60)["cards"], {})
-            self.assertEqual(db.execute("SELECT count(*) FROM gpu_history").fetchone()[0],1)
-            db.close()
-
-    def test_failed_migration_leaves_no_target_or_staging_files(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            source, dest = Path(tmp)/"old.db", Path(tmp)/"new.db"
-            server.HistoryStore(source)
-            with patch.object(server.HistoryStore, "count", return_value=99), self.assertRaises(ValueError):
-                server.migrate(source, dest)
-            self.assertFalse(dest.exists())
-            self.assertEqual(list(Path(tmp).glob("*migrating*")), [])
-
+            end = int(time.time() // 3600) * 3600
+            for i in [0,1,2,4,5,60,61]:
+                snap["timestamp"] = end - 7200 + 60*i
+                snap["disk"].update(available=i != 4,free_gb=90+i)
+                snap["gpus"] = [dict(index=0,uuid="test",util_pct=10+i,used_mib=2)]
+                store.insert(snap)
+            full = store.trends(168,60,end=end)
+            disk = store.trends(168,60,end=end,disk_only=True)
+            self.assertEqual(store.trends(168,60,end=end),full)
+            self.assertTrue(full["cards"])
+            self.assertFalse(disk["cards"])
+            self.assertEqual(disk["stats"], {"disk_free_gb":full["stats"]["disk_free_gb"]})
+            self.assertTrue(any(p.get("gap") for p in disk["points"]))
+            for a,b in zip(full["points"], disk["points"], strict=True):
+                self.assertNotIn("devices",b)
+                self.assertNotIn("mine_cores",b)
+                for k in ("ts","first","last","count","interval","gap","disk_free_gb"):
+                    self.assertEqual(a.get(k),b.get(k))
+                self.assertEqual(a.get("bands",{}).get("disk_free_gb"),b.get("bands",{}).get("disk_free_gb"))
 
     def test_original_is_default_and_long_ranges_use_complete_data(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1062,11 +1069,11 @@ server.main()"""
             cache=[dict(ended=now-i,started=now-i-5,pid=i,name="=demo",cwd="/private/path",args="do not export",
                         log_file="hidden.log",status="failed" if i%2 else "completed",error_summary="sensitive")
                    for i in range(147)]
-            store.save(dict(active={},recent=cache),"runs:demo:demo")
+            snap = server.parse_probe_output(SAMPLE_PROBE_T1, "demo", {}, None)[0]
+            store.insert(snap, finished=cache)
             store=server.HistoryStore(root/"test.db")
             self.assertEqual(store.workflows()["total"],147)
             self.assertEqual(len(store.workflows("failed",3)["rows"]),13)
-            self.assertNotIn("recent",store.load("runs:demo:demo"))
             self.assertNotIn("args",store.workflows()["rows"][0])
             self.assertEqual(store.export(root/"tasks.csv","workflows",now-1,now+1),2)
             content=(root/"tasks.csv").read_text()
@@ -1091,7 +1098,7 @@ server.main()"""
             other.insert(snap)
             def send(op):
                 msg=dict(mode="archive",profile=dict(id=profile,host="-invalid"),
-                         settings=dict(interval=60,scan=0,days=7),operation=op)
+                         settings=dict(interval=60,scan=0),operation=op)
                 result=subprocess.run([sys.executable,"-B",str(Path(server.__file__))],cwd=tmp,
                                       input=json.dumps(msg)+"\n",capture_output=True,text=True,check=True,timeout=10)
                 return json.loads(result.stdout)

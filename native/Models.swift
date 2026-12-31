@@ -4,7 +4,6 @@ import Foundation
 
 struct MonitorState: Decodable {
     let ok: Bool
-    let platform: String?
     let stale: Bool
     let received: Double?
     let home: String?
@@ -17,7 +16,6 @@ struct MonitorState: Decodable {
     let diskError: String?
     let error: String?
     let demo: Bool
-    let sshHost: String?
     let intervalS: Int?
     let probeMs: Int?
     let snapshot: Snapshot?
@@ -25,9 +23,8 @@ struct MonitorState: Decodable {
     let diskScanning: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case ok, platform, stale, received, home, errorKind, paused, retry, error, demo, snapshot, storageError, savedAt, revision
+        case ok, stale, received, home, errorKind, paused, retry, error, demo, snapshot, storageError, savedAt, revision
         case diskError = "disk_error"
-        case sshHost = "ssh_host"
         case intervalS = "interval_s"
         case probeMs = "probe_ms"
         case diskScan = "disk_scan"
@@ -44,7 +41,7 @@ struct Snapshot: Decodable {
     let cpu: CPUMetrics
     let memory: MemoryMetrics
     let disk: DiskMetrics
-    let login, home, os, cpuName, tools, gpuStatus: String?
+    let home, os, cpuName, tools, gpuStatus: String?
     let gpus: [GPUMetrics]?
     let workflows: [WorkflowInfo]?
     let users: [UserUsage]?
@@ -60,7 +57,7 @@ struct Snapshot: Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case login, home, os, cpuName, tools, gpuStatus
+        case home, os, cpuName, tools, gpuStatus
         case timestamp, hostname, user, cpu, memory, disk, gpus, workflows, users, sampleID, otherCount, otherPreview
         case uptimeS = "uptime_s"
         case loadAvg = "load_avg"
@@ -71,23 +68,16 @@ struct CPUMetrics: Decodable {
     let totalCores: Int
     let mineCores: Double
     let othersCores: Double
-    let idleCores: Double
     let estimated: Bool?
-    let busyPct: Double?
+    let busyPct: Double
     let iowaitPct: Double?
 
     var usedCores: Double { mineCores + othersCores }
-    var effectiveBusyPct: Double {
-        if let busyPct { return busyPct }
-        guard totalCores > 0 else { return 0 }
-        return (usedCores / Double(totalCores)) * 100.0
-    }
 
     enum CodingKeys: String, CodingKey {
         case totalCores = "total_cores"
         case mineCores = "mine_cores"
         case othersCores = "others_cores"
-        case idleCores = "idle_cores"
         case estimated
         case busyPct = "busy_pct"
         case iowaitPct = "iowait_pct"
@@ -97,24 +87,18 @@ struct CPUMetrics: Decodable {
 struct MemoryMetrics: Decodable {
     let totalGb: Double
     let mineGb: Double
-    let freeGb: Double
-    let usedGb: Double?
+    let usedGb: Double
     let swapTotal: Double?
     let swapUsed: Double?
 
-    var effectiveUsedGb: Double {
-        usedGb ?? max(0, totalGb - freeGb)
-    }
-
     var usedPct: Double {
         guard totalGb > 0 else { return 0 }
-        return (effectiveUsedGb / totalGb) * 100.0
+        return (usedGb / totalGb) * 100.0
     }
 
     enum CodingKeys: String, CodingKey {
         case totalGb = "total_gb"
         case mineGb = "mine_gb"
-        case freeGb = "free_gb"
         case usedGb = "used_gb"
         case swapTotal = "swap_total"
         case swapUsed = "swap_used"
@@ -208,7 +192,7 @@ struct LiveProcess: Decodable, Identifiable {
     }
 }
 
-enum ProcessSort: CaseIterable {
+enum ProcessSort {
     case cores, rss, vram, elapsed
 
     private func value(_ row: LiveProcess) -> Double? {
@@ -330,6 +314,13 @@ struct WorkflowInfo: Decodable, Identifiable {
         guard let totalSteps, totalSteps > 0 else { return "—" }
         let prefix = previousProgress == true ? (zh ? "上次确认 " : "Last seen ") : ""
         return prefix + "\(finishedSteps.map(String.init) ?? "—") / \(totalSteps)" + (zh ? " 步" : " steps")
+    }
+
+    // Shorten only a log inside this working directory. Copy always uses logFile.
+    var logDisplayPath: String? {
+        guard let cwd, !cwd.isEmpty, let logFile else { return logFile }
+        let prefix = cwd.hasSuffix("/") ? cwd : cwd + "/"
+        return logFile.hasPrefix(prefix) ? "./" + logFile.dropFirst(prefix.count) : logFile
     }
 
     var gpuLabel: String? {
@@ -551,24 +542,29 @@ struct DiskScanEntry: Decodable, Identifiable {
 struct DiskScan: Decodable {
     let partial: Bool?
     let lastComplete: Double?
-    let ok: Bool?
     let scannedAt: Double
     let path: String?
     let entries: [DiskScanEntry]
 
     enum CodingKeys: String, CodingKey {
-        case ok, path, entries, partial, lastComplete
+        case path, entries, partial, lastComplete
         case scannedAt = "scanned_at"
     }
 }
 
-struct HistoryPoint: Decodable, Identifiable {
+// Only the time axis survives alongside the numeric columns.
+struct HistoryPoint {
     let ts: Double
-    let totalCores: Int?
+    let interval: Int?
+    let gap: Bool?
+    let first, last: Double?
+    let count: Int?
+}
+
+private struct HistoryRow: Decodable {
+    let ts: Double
     let mineCores: Double?
-    let othersCores: Double?
     let totalUsedCores: Double?
-    let memTotalGb: Double?
     let memMineGb: Double?
     let memUsedGb: Double?
     let diskFreeGb: Double?
@@ -583,16 +579,10 @@ struct HistoryPoint: Decodable, Identifiable {
     let count: Int?
     let bands: [String: [Double]]?
 
-    var id: Double { ts }
-    var date: Date { Date(timeIntervalSince1970: ts) }
-
     enum CodingKeys: String, CodingKey {
         case ts, gap, first, last, count, bands
-        case totalCores = "total_cores"
         case mineCores = "mine_cores"
-        case othersCores = "others_cores"
         case totalUsedCores = "total_used_cores"
-        case memTotalGb = "mem_total_gb"
         case memMineGb = "mem_mine_gb"
         case memUsedGb = "mem_used_gb"
         case diskFreeGb = "disk_free_gb"
@@ -628,7 +618,7 @@ struct HistoryResponse: Decodable, Identifiable {
     let points: [HistoryPoint]
     let series: [String: [TrendValue?]]
 
-    private enum CodingKeys: String, CodingKey { case cards, start, end, stats, points, capacities }
+    private enum CodingKeys: String, CodingKey { case cards, start, end, stats, points, capacities, diskOnly }
 
     // Build the display columns on the worker's decode queue, once per response.
     init(from decoder: Decoder) throws {
@@ -638,21 +628,27 @@ struct HistoryResponse: Decodable, Identifiable {
         end = try c.decode(Double.self, forKey: .end)
         stats = try c.decode([String: [Double]].self, forKey: .stats)
         capacities = try c.decodeIfPresent([String: Double].self, forKey: .capacities) ?? [:]
-        let rows = try c.decode([HistoryPoint].self, forKey: .points)
-        points = rows
+        let rows = try c.decode([HistoryRow].self, forKey: .points)
+        points = rows.map {
+            HistoryPoint(ts: $0.ts, interval: $0.interval, gap: $0.gap, first: $0.first, last: $0.last, count: $0.count)
+        }
         var columns: [String: [TrendValue?]] = [:]
-        func column(_ key: String, _ read: (HistoryPoint) -> Double?) {
+        func column(_ key: String, _ read: (HistoryRow) -> Double?) {
             columns[key] = rows.map { point -> TrendValue? in
                 guard let value = read(point), value.isFinite else { return nil }
                 let band = point.bands?[key]
                 return TrendValue(mean: value, low: band?.first ?? value, high: band?.last ?? value)
             }
         }
+        column("disk_free_gb", { $0.diskFreeGb })
+        if try c.decodeIfPresent(Bool.self, forKey: .diskOnly) == true {
+            series = columns
+            return
+        }
         column("mine_cores", { $0.mineCores })
         column("total_used_cores", { $0.totalUsedCores })
         column("mem_mine_gb", { $0.memMineGb })
         column("mem_used_gb", { $0.memUsedGb })
-        column("disk_free_gb", { $0.diskFreeGb })
         column("load_1m", { $0.load1m })
         for uid in cards.keys {
             column(uid + "_pct", { $0.devices?[uid]?.pct })
@@ -741,6 +737,7 @@ struct HistoryRequest: Encodable {
     var targets: [OutcomeTarget]?
     var runs: [String]?
     var preview: Bool?
+    var diskOnly: Bool?
 }
 
 struct OutcomeTarget: Codable, Equatable {
@@ -803,11 +800,13 @@ enum HistoryRange: Int, CaseIterable, Identifiable {
 }
 
 enum TrendWindow: Hashable {
+    case storageWeek
     case preset(HistoryRange)
     case dates(Date, Date) // Local calendar days, exclusive upper bound.
 
     func request(pixels: Int) -> HistoryRequest {
         switch self {
+        case .storageWeek: return HistoryRequest(kind: "trends", hours: 168, pixels: pixels, diskOnly: true)
         case .preset(let range): return HistoryRequest(kind: "trends", hours: range.rawValue, pixels: pixels)
         case let .dates(from, until):
             return HistoryRequest(kind: "trends", hours: 0, pixels: pixels,
@@ -824,7 +823,7 @@ struct CalendarRange: Equatable {
     var valid: Bool { start < end }
 }
 
-enum UserSortColumn: String, CaseIterable {
+enum UserSortColumn {
     case active
     case cores
     case rss
@@ -870,11 +869,8 @@ enum Fmt {
         return String(format: "%.1f%%", rounded)
     }
 
-    static func gib(_ value: Double?, compactSmall: Bool = false) -> String {
+    static func gib(_ value: Double?) -> String {
         guard let value, value.isFinite else { return "—" }
-        if compactSmall && value < 0.1 {
-            return value == 0 ? "<0.01 GiB" : String(format: "%.2f GiB", value)
-        }
         if value >= 1024 {
             return String(format: "%.1f TiB", value / 1024.0)
         }
@@ -1005,8 +1001,7 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     var home = ""
     var mount = ""
     var threshold = 0
-    var legacy = false
-    var archive: ArchivePolicy?
+    var archive = ArchivePolicy()
 
     var title: String { name.isEmpty ? host : name }
     var scope: [String] { [host.lowercased(), port, login, user, mount, home] }
@@ -1068,7 +1063,6 @@ struct ServerProfile: Codable, Identifiable, Equatable {
 struct Monitoring: Codable, Equatable {
     var interval = 60
     var scan = 7200
-    var days = 7
 }
 
 struct Preferences: Codable, Equatable {
@@ -1078,7 +1072,7 @@ struct Preferences: Codable, Equatable {
     var appearance = "system"
     var landing = "last"
     var menu = true
-    var compactMenu: Bool?
+    var compactMenu = false
     var monitoring = Monitoring()
     var notify = true
     var events: Set<String> = ["completed", "failed", "online", "offline", "disk"]
@@ -1089,14 +1083,12 @@ struct Preferences: Codable, Equatable {
         var item = draft
         if let index = profiles.firstIndex(where: { $0.id == item.id }) {
             if !asNew && profiles[index].scope == item.scope {
-                item.legacy = profiles[index].legacy
                 item.archive = profiles[index].archive
                 profiles[index] = item
                 return item
             }
             item.id = UUID()
-            item.legacy = false
-            item.archive = nil
+            item.archive = ArchivePolicy()
             var n = 2
             while profiles.contains(where: { $0.title == item.title }) {
                 item.name = draft.title + " (\(n))"
@@ -1111,12 +1103,6 @@ struct Preferences: Codable, Equatable {
     mutating func removeProfile(_ id: UUID) {
         profiles.removeAll { $0.id == id }
         if selected == id { selected = nil }
-    }
-
-    mutating func finishMigration(_ id: UUID) -> Bool {
-        guard let i = profiles.firstIndex(where: { $0.id == id && $0.legacy }) else { return false }
-        profiles[i].legacy = false
-        return true
     }
 
     func write(to file: URL) throws {
@@ -1184,8 +1170,6 @@ struct WorkerMessage: Decodable {
     let outcome: OutcomeTarget?
     let archive: ArchiveInfo?
     let exported: Int?
-    let legacy: ServerProfile?
-    let migrated: UUID?
     let fatal, historyError, event, detail, key, diagnostic: String?
     let sampled, scanned: Bool?
 }

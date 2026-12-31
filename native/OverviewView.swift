@@ -8,7 +8,7 @@ struct OverviewView: View {
     private var gap: CGFloat { inset - 5 }
 
     var body: some View {
-        ScrollView {
+        StableScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 StatusBanner(store: store)
 
@@ -23,40 +23,50 @@ struct OverviewView: View {
                             if columns.count != 2 { storageLink(snap.disk) }
                         }
                         if columns.count == 2 { storageLink(snap.disk) }
-                        myTasks(snap)
                         gpuSection(cards)
+                        myTasks(snap)
                     }.opacity(store.isStale ? 0.65 : 1)
                 } else if store.isConnecting {
                     loadingPlaceholder
                 }
             }
             .frame(maxWidth: 1280)
-            .padding(20)
-            .frame(maxWidth: .infinity)
+            .padding(.vertical, 20)
         }
     }
 
     // MARK: - Host Strip
 
     private func hostSummaryStrip(_ snap: Snapshot) -> some View {
-        let zh = store.zh
-        let loadText = snap.loadAvg.map { String(format: "%.2f", $0) }.joined(separator: " / ")
-        let layout = width < 710 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(spacing: 12))
+        let title = Text(zh ? "资源概览" : "Resource Overview")
+            .font(.system(size: 23, weight: .regular, design: .serif))
+            .foregroundStyle(LFGN.ink)
+        let load = snap.loadAvg.map { String(format: "%.2f", $0) }.joined(separator: " / ")
+        let updated = reading(zh ? "更新于" : "Updated", Fmt.stamp(snap.timestamp))
+        let demand = reading(zh ? "负载" : "Load", load.isEmpty ? "—" : load)
+        let uptime = reading(zh ? "运行" : "Uptime", Fmt.duration(snap.uptimeS, zh: zh))
+        // Choose rows by window width, so a changing digit count cannot move the grid.
+        let layout = width < 740 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                                 : AnyLayout(HStackLayout(spacing: 16))
         return layout {
-            Text(zh ? "资源概览" : "Resource Overview")
-                .font(.system(size: 23, weight: .regular, design: .serif))
-                .foregroundStyle(LFGN.ink)
-
-            if width >= 710 { Spacer(minLength: 8) }
-
-            HStack(spacing: width < 540 ? 10 : 16) {
-                Text("\(zh ? "更新于" : "Updated") \(Fmt.stamp(snap.timestamp))")
-                Text("\(zh ? "负载" : "Load") \(loadText)")
-                Text("\(zh ? "运行" : "Uptime") \(Fmt.duration(snap.uptimeS, zh: zh))")
+            title
+            if width >= 740 { Spacer(minLength: 0) }
+            if width < 510 {
+                HStack(spacing: 16) { updated; uptime }
+                demand
+            } else {
+                HStack(spacing: 18) { updated; demand; uptime }
             }
-            .font(.system(size: 12).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.9)
-            .foregroundStyle(LFGN.secondary)
         }
+        .padding(.trailing, LFGN.sectionInset)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func reading(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 5) {
+            Text(label).foregroundStyle(LFGN.label)
+            Text(value).foregroundStyle(LFGN.secondary)
+        }.font(.system(size: 12).monospacedDigit()).lineLimit(1).fixedSize()
     }
 
     // MARK: - Resource cards
@@ -104,7 +114,7 @@ struct OverviewView: View {
         let unit = (zh ? "核已用" : (used == "1" ? "core used" : "cores used")) +
             (cpu.estimated == true ? (zh ? "（估算）" : " (est.)") : "")
         return resourceCard("CPU", value: used, unit: unit,
-                            total: Fmt.cpuUsage(Double(cpu.totalCores), zh: zh), usedPct: cpu.effectiveBusyPct) {
+                            total: Fmt.cpuUsage(Double(cpu.totalCores), zh: zh), usedPct: cpu.busyPct) {
             MicroStat(label: zh ? "我的" : "Mine", value: Fmt.cpuUsage(cpu.mineCores, zh: zh))
             Spacer()
             MicroStat(label: zh ? "I/O 等待" : "I/O wait", value: Fmt.pct(cpu.iowaitPct), alignment: .trailing)
@@ -112,7 +122,7 @@ struct OverviewView: View {
     }
 
     private func memoryCard(_ mem: MemoryMetrics) -> some View {
-        resourceCard(zh ? "内存" : "Memory", value: Fmt.gib(mem.effectiveUsedGb), unit: zh ? "已用" : "used",
+        resourceCard(zh ? "内存" : "Memory", value: Fmt.gib(mem.usedGb), unit: zh ? "已用" : "used",
                      total: Fmt.gib(mem.totalGb), usedPct: mem.usedPct) {
             MicroStat(label: zh ? "我的 RSS" : "My RSS", value: Fmt.gib(mem.mineGb))
                 .help(zh ? "各进程的 RSS 可能重复计算共享内存。" : "Process RSS may count shared pages more than once.")
@@ -145,9 +155,9 @@ struct OverviewView: View {
 
     @ViewBuilder private func gpuSection(_ cards: [GPUMetrics]) -> some View {
         if let issue = gpuIssue(store.snapshot?.gpuStatus, zh) {
-            NativeCard(padding: 14) { Text(issue).font(.system(size: 13)).foregroundStyle(LFGN.label) }
+            NativeCard(padding: inset) { Text(issue).font(.system(size: 13)).foregroundStyle(LFGN.label) }
         } else if cards.count > 4 {
-            NativeCard(padding: 14) {
+            NativeCard(padding: inset) {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(cards) { gpu in
                         if gpu.index != cards.first?.index { Divider() }
@@ -259,6 +269,7 @@ struct OverviewView: View {
     }
 
     // Both sections use the same trailing columns, including when readings change.
+    private let taskInset: CGFloat = 14
     private var progressWidth: CGFloat { width < 840 ? 165 : min(210, width * 0.20) }
     private var statusWidth: CGFloat { zh ? 112 : 138 }
 
@@ -314,7 +325,7 @@ struct OverviewView: View {
         .lineLimit(1).minimumScaleFactor(0.85)
         .font(.system(size: wf == nil ? 12 : 13).monospacedDigit())
         .foregroundStyle(wf == nil ? LFGN.label : LFGN.ink)
-        .padding(.horizontal, 14).padding(.vertical, wf == nil ? 8 : 10)
+        .padding(.horizontal, taskInset).padding(.vertical, wf == nil ? 8 : 10)
     }
 
     private func processPreview(_ p: LiveProcess?, title: String) -> some View {
@@ -343,7 +354,7 @@ struct OverviewView: View {
         .lineLimit(1).minimumScaleFactor(0.85)
         .font(.system(size: p == nil ? 12 : 13).monospacedDigit())
         .foregroundStyle(p == nil ? LFGN.label : LFGN.ink)
-        .padding(.horizontal, 14).padding(.vertical, p == nil ? 8 : 10)
+        .padding(.horizontal, taskInset).padding(.vertical, p == nil ? 8 : 10)
     }
 
     private func myTasks(_ snap: Snapshot) -> some View {
@@ -361,7 +372,9 @@ struct OverviewView: View {
                     Text(summary.isEmpty ? (zh ? "查看全部" : "View all") : summary)
                         .font(.system(size: 12).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.85)
                     Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
-                }.foregroundStyle(LFGN.label).contentShape(Rectangle())
+                }
+                .padding(.horizontal, LFGN.sectionInset)
+                .foregroundStyle(LFGN.label).contentShape(Rectangle())
             }.buttonStyle(.plain)
             Button { store.openCurrent() } label: {
                 Group {
@@ -375,7 +388,7 @@ struct OverviewView: View {
                                     Divider()
                                 }
                                 ForEach(workflows) { wf in
-                                    if wf.id != workflows.first?.id { Divider().padding(.horizontal, 14) }
+                                    if wf.id != workflows.first?.id { Divider().padding(.horizontal, taskInset) }
                                     workflowPreview(wf)
                                 }
                                 if !preview.isEmpty {
@@ -385,7 +398,7 @@ struct OverviewView: View {
                                         Divider()
                                     }
                                     ForEach(preview) { p in
-                                        if p.id != preview.first?.id { Divider().padding(.horizontal, 14) }
+                                        if p.id != preview.first?.id { Divider().padding(.horizontal, taskInset) }
                                         processPreview(p, title: title)
                                     }
                                 }
