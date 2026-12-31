@@ -629,6 +629,22 @@ private struct HistoryRow: Decodable {
 struct TrendValue {
     let mean, low, high: Double
 
+    // Leave headroom for spikes, without turning a few idle MiB into a full plot.
+    static func vramRange(peak: Double, capacity: Double?) -> ClosedRange<Double> {
+        let target = max(0.25, peak * 1.08)
+        let step = target <= 1 ? 0.25 : max(1, pow(2, floor(log2(target)) - 2))
+        let top = ceil(target / step) * step
+        guard let capacity, capacity > 0 else { return 0...top }
+        return 0...min(top, ceil(max(peak, capacity)))
+    }
+
+    // Keep the mean and both endpoints in the same unit, even across 1 GiB.
+    var vramReading: (amount: String, limits: String?) {
+        let factor = mean < 1 ? 1024.0 : 1.0
+        let limits = low == high ? nil : "[" + Fmt.trend(low * factor) + "–" + Fmt.trend(high * factor) + "]"
+        return (Fmt.vram(mean), limits)
+    }
+
     // Include both host usage and personal RSS peaks, even for archived bins.
     static func memoryRange(peak: Double) -> ClosedRange<Double> {
         let top = max(1, peak * 1.05)
@@ -700,6 +716,18 @@ struct HistoryResponse: Decodable, Identifiable {
     }
 
     func latest(_ key: String) -> Double? { (series[key]?.last ?? nil)?.mean }
+
+    // The worker splits bins where a metric becomes unavailable.
+    func coverage(_ key: String) -> (valid: Int, total: Int) {
+        guard let values = series[key] else { return (0, 0) }
+        var valid = 0, total = 0
+        for (point, value) in zip(points, values) {
+            let count = point.count ?? 1
+            total += count
+            if value != nil { valid += count }
+        }
+        return (valid, total)
+    }
 
     // Preserve the chosen slots. Missing devices can return on another date range.
     func comparison(preferred: [String], live: [GPUMetrics] = []) -> [String] {
@@ -923,6 +951,10 @@ enum Fmt {
     static func trend(_ value: Double) -> String {
         if value > 0 && value < 0.001 { return "<0.001" }
         return value > 0 && value < 0.1 ? String(format: "%.3f", value) : cores(value)
+    }
+
+    static func vram(_ gib: Double) -> String {
+        gib < 1 ? trend(gib * 1024) + " MiB" : trend(gib) + " GiB"
     }
 
     static func pct(_ value: Double?) -> String {

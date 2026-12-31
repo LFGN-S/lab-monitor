@@ -77,6 +77,16 @@ enum NativeChecks {
         precondition(TrendValue.diskRange(480, 480) == 479...481)
         precondition(TrendValue.memoryRange(peak: 457) == 0...500)
         precondition(TrendValue.memoryRange(peak: 0) == 0...1)
+        precondition(TrendValue.vramRange(peak: 15.0/1024, capacity: 48) == 0...0.25)
+        precondition(TrendValue.vramRange(peak: 19.5, capacity: 48) == 0...24)
+        precondition(TrendValue.vramRange(peak: 47.9, capacity: 47.99) == 0...48)
+        precondition(TrendValue.vramRange(peak: 49, capacity: 48).upperBound >= 49)
+        precondition(TrendValue.vramRange(peak: 0, capacity: nil).upperBound > 0)
+        let small = TrendValue(mean: 15.0/1024, low: 0, high: 20.0/1024).vramReading
+        precondition(small.amount == "15 MiB" && small.limits == "[0–20]")
+        let mixed = TrendValue(mean: 0.75, low: 0.5, high: 1.25).vramReading
+        precondition(mixed.amount == "768 MiB" && mixed.limits == "[512–1280]")
+        precondition(Fmt.vram(1) == "1 GiB" && Fmt.vram(0) == "0 MiB")
         let devices = try JSONDecoder().decode([GPUMetrics].self, from: Data("""
         [{"index":0,"name":"GPU","util_pct":0,"used_mib":32000,"total_mib":32000},
          {"index":1,"name":"GPU","used_mib":0,"total_mib":32000},
@@ -89,13 +99,16 @@ enum NativeChecks {
         let gpuPayload = #"""
         {"start":0,"end":62,"stats":{},"cards":{"b":1,"a":0,"c":2,"d":3},
          "points":[{"ts":1,"devices":{"a":{"gib":3}}},
-                   {"ts":61,"devices":{"a":{"gib":3,"mine_gib":0,"pct":91},"b":{"pct":60},
+                   {"ts":61,"count":5,"devices":{"a":{"gib":3,"mine_gib":0,"pct":91},"b":{"pct":60},
                                         "c":{"mine_gib":1,"pct":4},"d":{"pct":0}},
                     "bands":{"c_mine_gib":[0.25,1.75]}}]}
         """#
         let gpuPlot = try JSONDecoder().decode(HistoryResponse.self, from: Data(gpuPayload.utf8))
         precondition(gpuPlot.series["a_mine_gib"]?[0] == nil && gpuPlot.latest("a_mine_gib") == 0)
         precondition(gpuPlot.series["c_mine_gib"]?[1]?.high == 1.75)
+        precondition(gpuPlot.coverage("a_mine_gib") == (5,6))
+        precondition(gpuPlot.coverage("a_gib") == (6,6))
+        precondition(gpuPlot.coverage("b_mine_gib") == (0,6))
         precondition(gpuPlot.deviceIDs == ["a","b","c","d"])
         precondition(gpuPlot.comparison(preferred: []) == ["c","a"])
         precondition(gpuPlot.comparison(preferred: [], live: devices) == ["d","a"])

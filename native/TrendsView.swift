@@ -151,13 +151,17 @@ struct TrendRangePicker: View {
     }
 }
 
+private struct SensorSelection: Equatable {
+    let device, metric: String
+}
+
 struct TrendsView: View {
     let store: MonitorStore
     let width: CGFloat
     private let contentLimit: CGFloat = 1280
     private let columnGap: CGFloat = 14
     @State private var cursor = TrendCursor()
-    @State private var sensor: String?
+    @State private var sensor: SensorSelection?
     private var zh: Bool { store.zh }
 
     @ViewBuilder private var heading: some View {
@@ -193,10 +197,16 @@ struct TrendsView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 20).padding(.bottom, 14)
             GeometryReader { area in
-                StableScrollView {
-                    chartContent(height: area.size.height)
-                        .frame(maxWidth: contentLimit)
-                        .padding(.bottom, 20)
+                ScrollViewReader { scroll in
+                    StableScrollView {
+                        chartContent(height: area.size.height)
+                            .frame(maxWidth: contentLimit)
+                            .padding(.bottom, 20)
+                    }
+                    .onChange(of: sensor) { _, selection in
+                        // No anchor: reveal only the clipped part of the tapped device.
+                        if let selection { scroll.scrollTo(selection.device) }
+                    }
                 }
             }
         }
@@ -223,14 +233,18 @@ struct TrendsView: View {
     }
 
     // Only shrink the plots when both rows are visible. Expansion scrolls without resizing the host charts.
-    private func plotHeights(columns: Int, devices: Int, room: CGFloat) -> (host: CGFloat, gpu: CGFloat) {
+    private func plotHeights(columns: Int, devices: Int, room: CGFloat) -> (host: CGFloat, gpu: CGFloat, sensor: CGFloat) {
         let card = (min(width, contentLimit) - columnGap * CGFloat(columns - 1)) / CGFloat(columns)
         let ideal = (card - 2 * TrendCard.inset - TrendScale.axisWidth) / 1.62 + TrendScale.axisHeight
         var host = min(columns == 3 ? 248 : 205, ideal.rounded()) + TrendCard.overhead
         if columns == 3 && devices > 0 {
             host = max(258, min(host, floor((room - 36) / 1.87)))
         }
-        return (host - TrendCard.overhead, max(246, (host * 0.87).rounded()))
+        let gpu = max(246, (host * 0.87).rounded())
+        // Reuse the space freed by moving the time labels below the sensor.
+        let available = room - host - gpu - 36 + TrendScale.timeHeight - 8
+        let sensor = columns == 3 ? min(110, max(78, floor(available) - 2)) : 110
+        return (host - TrendCard.overhead, gpu, sensor)
     }
 
     @ViewBuilder private func charts(_ data: HistoryResponse, height: CGFloat) -> some View {
@@ -260,7 +274,7 @@ struct TrendsView: View {
         }
         if !group.isEmpty {
             GPUTrends(store: store, data: data, cursor: cursor, width: min(width, contentLimit),
-                      height: heights.gpu, gap: columnGap, group: group, sensor: $sensor)
+                      height: heights.gpu, sensorHeight: heights.sensor, gap: columnGap, group: group, sensor: $sensor)
         }
     }
 }
@@ -269,9 +283,9 @@ private struct GPUTrends: View {
     let store: MonitorStore
     let data: HistoryResponse
     let cursor: TrendCursor
-    let width, height, gap: CGFloat
+    let width, height, sensorHeight, gap: CGFloat
     let group: [String]
-    @Binding var sensor: String?
+    @Binding var sensor: SensorSelection?
 
     private var zh: Bool { store.zh }
     private var paired: Bool { group.count == 2 && width >= 880 }
@@ -296,10 +310,11 @@ private struct GPUTrends: View {
         let layout = paired ? AnyLayout(HStackLayout(alignment: .top, spacing: gap))
                             : AnyLayout(VStackLayout(spacing: gap))
         if ids.count > 2 { deviceList }
-        let limit = max(1, ceil(group.compactMap(capacity).max() ?? 0), ceil(max(peak("_gib"), peak("_mine_gib"))))
+        let range = TrendValue.vramRange(peak: max(peak("_gib"), peak("_mine_gib")),
+                                         capacity: group.compactMap(capacity).max())
         layout {
             ForEach(group, id: \.self) { id in
-                card(id, limit: limit)
+                card(id, range: range).id(id)
             }
         }
     }
@@ -348,7 +363,7 @@ private struct GPUTrends: View {
         } else { name }
     }
 
-    private func card(_ id: String, limit: Double) -> some View {
+    private func card(_ id: String, range: ClosedRange<Double>) -> some View {
         let usage = zh ? "利用率" : "Utilization"
         let vram = zh ? "显存" : "VRAM"
         let temp = zh ? "温度" : "Temperature"
@@ -359,7 +374,12 @@ private struct GPUTrends: View {
         let powerPresent = group.contains { data.stats[$0 + "_watts"] != nil }
         let sensors = tempPresent || powerPresent
         let plotRoom = height - 2 * TrendCard.inset - 19 - 8 - (sensors ? 42 : 0)
-        let plot = max(43, floor((plotRoom - 2 * 18 - 8 - 21) / 2))
+        let axis = TrendScale.timeHeight
+        let plot = sideBySide ? plotRoom - 18 - axis : max(43, floor((plotRoom - 2 * 18 - 8 - axis) / 2))
+        let expanded = sensor.flatMap { selection in
+            (selection.metric == "_temp" ? tempPresent : powerPresent) ? selection.metric : nil
+        }
+        let showTime = expanded == nil
         let layout = sideBySide ? AnyLayout(HStackLayout(alignment: .top, spacing: 20))
                                 : AnyLayout(VStackLayout(spacing: 8))
         let pct = TrendStyle(primary: id + "_pct", neutral: true, zh: zh)
@@ -369,13 +389,19 @@ private struct GPUTrends: View {
                 HStack(spacing: 10) {
                     identity(id)
                     Spacer(minLength: 4)
-                    if let model = live(id)?.shortName {
-                        Text(model.replacingOccurrences(of: " Generation", with: ""))
-                            .font(.system(size: 12)).foregroundStyle(LFGN.label).lineLimit(1).help(model)
-                    } else if let cap = capacity(id) { Text(Fmt.gib(cap)).foregroundStyle(LFGN.label) }
+                    HStack(spacing: 6) {
+                        let model = live(id)?.shortName
+                        if let model {
+                            Text(model.replacingOccurrences(of: " Generation", with: ""))
+                                .lineLimit(1).help(model)
+                        }
+                        if let cap = capacity(id), cap > 0 {
+                            Text((model == nil ? "" : "·  ") + Fmt.gib(cap)).fixedSize()
+                        }
+                    }.font(.system(size: 12)).foregroundStyle(LFGN.label)
                     TrendStats(data: data, zh: zh, rows: [
-                        (usage + " (%)", pct.primary), (vram + " · " + mine + " (GiB)", memory.primary),
-                        (vram + " · " + total + " (GiB)", id + "_gib"),
+                        (usage + " (%)", pct.primary), (vram + " · " + mine, memory.primary),
+                        (vram + " · " + total, id + "_gib"),
                         (temp + " (°C)", id + "_temp"), (power + " (W)", id + "_watts")
                     ])
                 }.frame(height: 19)
@@ -387,21 +413,21 @@ private struct GPUTrends: View {
                             TrendReading(data: data, cursor: cursor, key: pct.primary)
                         }.frame(height: 18)
                         TrendPlot(data: data, cursor: cursor,
-                                  scale: TrendScale(0...100, data: data, compact: true, timeAxis: sideBySide),
+                                  scale: TrendScale(0...100, data: data, compact: true, timeAxis: sideBySide && showTime),
                                   style: pct)
-                            .frame(height: sideBySide ? plot + 64 : plot)
+                            .frame(height: plot + (sideBySide && showTime ? axis : 0))
                     }
                     VStack(spacing: 0) {
                         HStack(spacing: 12) {
                             Text(vram).fixedSize()
                             Spacer(minLength: 0)
                             TrendReading(data: data, cursor: cursor, key: memory.primary, label: mine, color: LFGN.ink)
-                            TrendReading(data: data, cursor: cursor, key: id + "_gib", label: total,
-                                         color: LFGN.series, capacity: capacity(id))
+                            TrendReading(data: data, cursor: cursor, key: id + "_gib", label: total, color: LFGN.series)
                         }.frame(height: 18)
-                        TrendPlot(data: data, cursor: cursor, scale: TrendScale(0...limit, data: data, compact: true),
+                        TrendPlot(data: data, cursor: cursor,
+                                  scale: TrendScale(range, data: data, compact: true, timeAxis: showTime),
                                   style: memory)
-                            .frame(height: sideBySide ? plot + 64 : plot + 21)
+                            .frame(height: plot + (showTime ? axis : 0))
                     }
                 }.font(.system(size: 13, weight: .medium))
                 if sensors {
@@ -411,11 +437,11 @@ private struct GPUTrends: View {
                         if tempPresent && powerPresent { Divider().frame(height: 16) }
                         if powerPresent { sensorButton(id, "_watts", power, "bolt") }
                     }.frame(height: 25)
-                    if let sensor, sensor == "_temp" ? tempPresent : powerPresent {
+                    if let sensor = expanded {
                         let top = sensor == "_temp" ? max(100, ceil(peak(sensor))) : max(25, ceil(peak(sensor) / 25) * 25)
                         TrendPlot(data: data, cursor: cursor, scale: TrendScale(0...top, data: data, compact: true),
                                   style: TrendStyle(primary: id + sensor, neutral: true, zh: zh))
-                            .frame(height: 110)
+                            .frame(height: sensorHeight)
                     }
                 }
             }
@@ -426,7 +452,7 @@ private struct GPUTrends: View {
     private func sensorButton(_ id: String, _ key: String, _ title: String, _ symbol: String) -> some View {
         Button {
             cursor.clear()
-            sensor = sensor == key ? nil : key
+            sensor = sensor?.metric == key ? nil : SensorSelection(device: id, metric: key)
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: symbol).frame(width: 14)
@@ -435,12 +461,32 @@ private struct GPUTrends: View {
                 TrendReading(data: data, cursor: cursor, key: id + key)
             }
             .font(.system(size: 12)).padding(.horizontal, 5).frame(height: 25)
-            .background(sensor == key ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 5))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityValue(sensor == key ? (zh ? "已展开" : "Expanded") : (zh ? "已折叠" : "Collapsed"))
+        .buttonStyle(SensorButtonStyle(selected: sensor?.metric == key))
+        .accessibilityValue(sensor?.metric == key ? (zh ? "已展开" : "Expanded") : (zh ? "已折叠" : "Collapsed"))
         .help(zh ? "切换趋势图" : "Toggle trend")
+    }
+}
+
+private struct SensorButtonStyle: ButtonStyle {
+    let selected: Bool
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let button = configuration.label
+            .background(LFGN.ink.opacity(configuration.isPressed ? 0.10 : hovering ? 0.06 : 0),
+                        in: RoundedRectangle(cornerRadius: 5))
+            .background(selected ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+            .onHover { hovering = $0 }
+        if #available(macOS 15, *) {
+            button.pointerStyle(.link)
+        } else {
+            button.onChange(of: hovering) { _, inside in
+                (inside ? NSCursor.pointingHand : NSCursor.arrow).set()
+            }
+            .onDisappear { if hovering { NSCursor.arrow.set() } }
+        }
     }
 }
 
@@ -582,7 +628,7 @@ private struct TrendPlot: View {
 }
 
 private struct TrendScale: Equatable {
-    static let axisWidth: CGFloat = 44, axisHeight: CGFloat = 33
+    static let axisWidth: CGFloat = 44, axisHeight: CGFloat = 33, timeHeight: CGFloat = 21
     let low, high, start, end: Double
     let ticks: [Double]
     let left: CGFloat
@@ -597,7 +643,8 @@ private struct TrendScale: Equatable {
         self.timeAxis = timeAxis
         if compact {
             ticks = [low, high]
-            left = 34
+            // Keep utilization, VRAM (including its unit) and sensor plots aligned.
+            left = 52
             return
         }
         let step = (high - low) / intervals
@@ -611,7 +658,7 @@ private struct TrendScale: Equatable {
 
     func rect(_ size: CGSize) -> CGRect {
         let top: CGFloat = compact ? 7 : 9
-        let bottom: CGFloat = compact ? (timeAxis ? 28 : 7) : Self.axisHeight - top
+        let bottom: CGFloat = compact ? top + (timeAxis ? Self.timeHeight : 0) : Self.axisHeight - top
         return CGRect(x: left, y: top, width: max(1, size.width - left - 4),
                       height: max(1, size.height - top - bottom))
     }
@@ -659,7 +706,8 @@ private struct StaticCurves: View, Equatable {
             grid.move(to: CGPoint(x: r.minX,y: y))
             grid.addLine(to: CGPoint(x: r.maxX,y: y))
             ctx.stroke(grid, with: .color(LFGN.line), lineWidth: 0.6)
-            let label = Text(Fmt.cores(value)).font(.system(size: scale.compact ? 11 : 12).monospacedDigit()).foregroundColor(LFGN.label)
+            let tick = value > 0 && style.primary.hasSuffix("_mine_gib") ? Fmt.vram(value) : Fmt.cores(value)
+            let label = Text(tick).font(.system(size: scale.compact ? 11 : 12).monospacedDigit()).foregroundColor(LFGN.label)
             ctx.draw(label, at: CGPoint(x: r.minX-6, y: y), anchor: .trailing)
         }
         if scale.timeAxis {
@@ -829,15 +877,16 @@ private struct TrendReading: View {
     let key: String
     var label: String?
     var color: Color = LFGN.secondary
-    var capacity: Double?
 
     var body: some View {
         let index = cursor.readingIndex(data)
         let value = index.flatMap { data.series[key]?[$0] }
         let grouped = index.map { data.points[$0].count != nil } == true
-        let reading = format(value?.mean, grouped: grouped)
-        let range = value.flatMap { v in
-            grouped && v.low != v.high ? "[" + Fmt.trend(v.low) + "–" + Fmt.trend(v.high) + "]" : nil
+        let vram = key.hasSuffix("_gib") ? value?.vramReading : nil
+        let reading = vram?.amount ?? format(value?.mean, grouped: grouped)
+        let range = value.flatMap { v -> String? in
+            guard grouped, v.low != v.high else { return nil }
+            return vram?.limits ?? "[" + Fmt.trend(v.low) + "–" + Fmt.trend(v.high) + "]"
         }
         HStack(spacing: 5) {
             if let label {
@@ -861,19 +910,7 @@ private struct TrendReading: View {
 
     private func format(_ value: Double?, grouped: Bool) -> String {
         guard let value else { return "—" }
-        // Means and extrema share the axis unit even when a bin crosses 1 GiB.
-        if grouped && (key.hasSuffix("_gib") || key.hasSuffix("_gb")) {
-            return Fmt.trend(value) + " GiB"
-        }
-        if key.hasSuffix("_gib") {
-            let amount = Fmt.mib(value * 1024)
-            guard let capacity else { return amount }
-            let unit = Fmt.gib(capacity)
-            if amount.hasSuffix(" GiB") && unit.hasSuffix(" GiB") {
-                return String(amount.dropLast(4)) + " / " + unit
-            }
-            return amount + " / " + unit
-        }
+        if grouped && key.hasSuffix("_gb") { return Fmt.trend(value) + " GiB" }
         if key.hasSuffix("_pct") { return Fmt.pct(value) }
         if key.hasSuffix("_gb") { return Fmt.gib(value) }
         if key.hasSuffix("_temp") { return Fmt.cores(value) + " °C" }
@@ -928,7 +965,8 @@ private struct TrendStats: View {
         .help(zh ? "时段统计" : "Range statistics")
         .accessibilityLabel(zh ? "时段统计" : "Range statistics")
         .popover(isPresented: $open) {
-            TrendTable(data: data, rows: rows, zh: zh).padding(14).frame(width: 333)
+            TrendTable(data: data, rows: rows, zh: zh)
+                .padding(14).frame(width: rows.contains { $0.1.hasSuffix("_mine_gib") } ? 370 : 333)
         }
     }
 }
@@ -947,10 +985,20 @@ private struct TrendTable: View {
                 Text(zh ? "最高" : "Max").frame(minWidth: 34, alignment: .trailing)
             }.foregroundStyle(LFGN.label)
             ForEach(rows.indices, id: \.self) { i in
-                GridRow {
-                    Text(rows[i].0).frame(maxWidth: .infinity, alignment: .leading)
+                let (title, key) = rows[i]
+                GridRow(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                        if key.hasSuffix("_mine_gib") {
+                            let counts = data.coverage(key)
+                            if counts.valid < counts.total {
+                                Text("\(counts.valid) / \(counts.total)" + (zh ? " 次采样" : " samples"))
+                                    .font(.system(size: 11).monospacedDigit()).foregroundStyle(LFGN.label)
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
                     ForEach(0..<3, id: \.self) { j in
-                        Text(Self.stat(data.stats[rows[i].1], j))
+                        Text(Self.stat(data.stats[key], j, vram: key.hasSuffix("_gib")))
                     }
                 }
             }
@@ -961,8 +1009,8 @@ private struct TrendTable: View {
         .minimumScaleFactor(0.9)
     }
 
-    static func stat(_ values: [Double]?, _ index: Int) -> String {
+    private static func stat(_ values: [Double]?, _ index: Int, vram: Bool) -> String {
         guard let values, values.count == 3 else { return "—" }
-        return Fmt.trend(values[index])
+        return vram ? Fmt.vram(values[index]) : Fmt.trend(values[index])
     }
 }
