@@ -22,6 +22,13 @@ struct MonitorState: Decodable {
     let diskScan: DiskScan?
     let diskScanning: Bool?
 
+    var homeUsedGb: Double? {
+        guard let disk = snapshot?.disk, disk.homeVolume == true, let scan = diskScan,
+              let home, !home.isEmpty, scan.path == home, let size = scan.totalGb,
+              size >= 0, size <= disk.usedGb else { return nil }
+        return size
+    }
+
     enum CodingKeys: String, CodingKey {
         case ok, stale, received, home, errorKind, paused, retry, error, demo, snapshot, storageError, savedAt, revision
         case diskError = "disk_error"
@@ -61,6 +68,28 @@ struct Snapshot: Decodable {
         case timestamp, hostname, user, cpu, memory, disk, gpus, workflows, users, sampleID, otherCount, otherPreview
         case uptimeS = "uptime_s"
         case loadAvg = "load_avg"
+    }
+}
+
+// Personal RSS may double-count shared pages. Never enlarge host usage to fit it.
+struct UsageSplit {
+    let used: Double
+    let mine: Double?
+
+    init(usedPercent: Double, personal: Double?, total: Double) {
+        used = min(100, max(0, usedPercent))
+        if let personal, personal >= 0, total > 0, personal / total * 100 <= used + 0.05 {
+            mine = min(used, personal / total * 100)
+        } else {
+            mine = nil
+        }
+    }
+
+    func summary(_ label: String, zh: Bool) -> String {
+        func pct(_ x: Double) -> String { String(format: "%.2f%%", x) }
+        let free = (zh ? "空闲 " : "Free ") + pct(100 - used)
+        guard let mine else { return label + " — · " + (zh ? "已用 " : "Used ") + pct(used) + " · " + free }
+        return label + " " + pct(mine) + (zh ? " · 其他 " : " · Other ") + pct(used - mine) + " · " + free
     }
 }
 
@@ -106,6 +135,7 @@ struct MemoryMetrics: Decodable {
 }
 
 struct DiskMetrics: Decodable {
+    let homeVolume: Bool?
     let available: Bool?
     let issue: String?
     let threshold: Double?
@@ -119,7 +149,7 @@ struct DiskMetrics: Decodable {
     let changeAges: [String: Double]?
 
     enum CodingKeys: String, CodingKey {
-        case mount, alert, changes, changeAges, available, issue, threshold
+        case mount, alert, changes, changeAges, available, issue, threshold, homeVolume
         case totalGb = "total_gb"
         case usedGb = "used_gb"
         case freeGb = "free_gb"
@@ -545,6 +575,10 @@ struct DiskScan: Decodable {
     let scannedAt: Double
     let path: String?
     let entries: [DiskScanEntry]
+
+    var totalGb: Double? {
+        partial == true ? nil : entries.first { $0.name == "~ (total)" }?.gb
+    }
 
     enum CodingKeys: String, CodingKey {
         case path, entries, partial, lastComplete

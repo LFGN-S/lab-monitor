@@ -73,10 +73,10 @@ struct OverviewView: View {
 
     private func resourceCard<Stats: View>(
         _ title: String, value: String, unit: String, total: String,
-        usedPct: Double, usageLabel: String? = nil, warning: String? = nil,
+        split: UsageSplit, personalLabel: String, usageLabel: String? = nil, warning: String? = nil,
         @ViewBuilder stats: () -> Stats
     ) -> some View {
-        let usage = usageLabel ?? Fmt.pct(usedPct)
+        let usage = usageLabel ?? Fmt.pct(split.used)
         let details = stats()
         return NativeCard(padding: inset, fillHeight: true) {
             VStack(alignment: .leading, spacing: gap) {
@@ -94,7 +94,7 @@ struct OverviewView: View {
                     Text(unit).font(.system(size: 13)).foregroundStyle(LFGN.label)
                 }.lineLimit(1).minimumScaleFactor(0.85)
                 HStack(spacing: 10) {
-                    ResourceBar(percent: usedPct)
+                    CapacityBar(usage: split, personalLabel: personalLabel, zh: zh)
                     Text(usageLabel == nil ? usage : (zh ? "已用 \(usage)" : "\(usage) used"))
                         .font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.secondary)
                         .fixedSize().frame(minWidth: 75, alignment: .trailing)
@@ -114,7 +114,9 @@ struct OverviewView: View {
         let unit = (zh ? "核已用" : (used == "1" ? "core used" : "cores used")) +
             (cpu.estimated == true ? (zh ? "（估算）" : " (est.)") : "")
         return resourceCard("CPU", value: used, unit: unit,
-                            total: Fmt.cpuUsage(Double(cpu.totalCores), zh: zh), usedPct: cpu.busyPct) {
+                            total: Fmt.cpuUsage(Double(cpu.totalCores), zh: zh),
+                            split: UsageSplit(usedPercent: cpu.busyPct, personal: cpu.mineCores, total: Double(cpu.totalCores)),
+                            personalLabel: zh ? "我的" : "Mine") {
             MicroStat(label: zh ? "我的" : "Mine", value: Fmt.cpuUsage(cpu.mineCores, zh: zh))
             Spacer()
             MicroStat(label: zh ? "I/O 等待" : "I/O wait", value: Fmt.pct(cpu.iowaitPct), alignment: .trailing)
@@ -123,7 +125,9 @@ struct OverviewView: View {
 
     private func memoryCard(_ mem: MemoryMetrics) -> some View {
         resourceCard(zh ? "内存" : "Memory", value: Fmt.gib(mem.usedGb), unit: zh ? "已用" : "used",
-                     total: Fmt.gib(mem.totalGb), usedPct: mem.usedPct) {
+                     total: Fmt.gib(mem.totalGb),
+                     split: UsageSplit(usedPercent: mem.usedPct, personal: mem.mineGb, total: mem.totalGb),
+                     personalLabel: zh ? "我的 RSS（估算）" : "My RSS (est.)") {
             MicroStat(label: zh ? "我的 RSS" : "My RSS", value: Fmt.gib(mem.mineGb))
                 .help(zh ? "各进程的 RSS 可能重复计算共享内存。" : "Process RSS may count shared pages more than once.")
             Spacer()
@@ -141,7 +145,9 @@ struct OverviewView: View {
             } else {
                 resourceCard("\(zh ? "存储" : "Storage") (\(disk.mount))",
                              value: Fmt.gib(disk.freeGb), unit: zh ? "剩余" : "free",
-                             total: Fmt.gib(disk.totalGb), usedPct: disk.usedPct, usageLabel: disk.usageLabel,
+                             total: Fmt.gib(disk.totalGb),
+                             split: UsageSplit(usedPercent: disk.usedPct, personal: store.state?.homeUsedGb, total: disk.totalGb),
+                             personalLabel: zh ? "主目录（上次扫描）" : "Home (last scan)", usageLabel: disk.usageLabel,
                              warning: disk.alert ? disk.alertDescription(limit: store.diskThreshold, zh: zh) : nil) {
                     DiskChange(disk: disk, hours: 1, zh: zh, alignment: .leading)
                     Spacer()

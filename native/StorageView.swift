@@ -12,7 +12,7 @@ struct StorageView: View {
         let layout = sideBySide ? AnyLayout(HStackLayout(alignment: .top, spacing: 24))
                                 : AnyLayout(VStackLayout(alignment: .leading, spacing: 22))
         let entries = store.state?.diskScan?.entries ?? []
-        let total = store.state?.diskScan?.partial == true ? nil : entries.first(where: { $0.name == "~ (total)" })?.gb
+        let total = store.state?.diskScan?.totalGb
         let items = entries.filter { $0.name != "~ (total)" }
             .sorted { $0.gb == $1.gb ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : $0.gb > $1.gb }
         StableScrollView {
@@ -62,8 +62,9 @@ struct StorageView: View {
                             Label(disk.unavailable(zh), systemImage: "internaldrive").foregroundStyle(LFGN.danger)
                         } else {
                             volume(disk)
-                            ResourceBar(percent: disk.usedPct)
-                                .accessibilityLabel(disk.usageLabel)
+                            CapacityBar(usage: UsageSplit(usedPercent: disk.usedPct, personal: store.state?.homeUsedGb,
+                                                          total: disk.totalGb),
+                                        personalLabel: zh ? "主目录（上次扫描）" : "Home (last scan)", zh: zh)
                             HStack {
                                 Text(zh ? "已用 / 总容量" : "Used / Total").foregroundStyle(LFGN.label)
                                 Spacer(minLength: 2)

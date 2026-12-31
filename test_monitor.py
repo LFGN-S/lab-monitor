@@ -139,6 +139,13 @@ class TestLabMonitor(unittest.TestCase):
             self.assertGreater(disk["used_pct"], 98)
             self.assertEqual(disk["alert"], gib < 500)
 
+    def test_home_volume_requires_matching_probe_path_or_device(self):
+        meta = dict(home="/home/demo", path="/home")
+        self.assertFalse(server.parse_disk({}, meta, 0)["homeVolume"])
+        self.assertTrue(server.parse_disk({}, dict(meta, path="/home/demo"), 0)["homeVolume"])
+        self.assertTrue(server.parse_disk({}, dict(meta, home_volume="1"), 0)["homeVolume"])
+        self.assertFalse(server.parse_disk({}, {}, 0)["homeVolume"])
+
     def test_gpu_readings_and_missing_process_data(self):
         raw = SAMPLE_PROBE_T1 + """===GPU===
 0, GPU-A, RTX 5880, 0, 15, 49140, 45, 25.4, 285

@@ -28,6 +28,7 @@ enum LFGN {
     static let label       = dynamic(light: 0x60615C, dark: 0xBBBCB6)
     static let muted       = dynamic(light: 0x6B6B66, dark: 0xAFAEA7)
     static let line        = dynamic(light: 0xE1E1DD, dark: 0x3D3F41)
+    static let otherUsage  = dynamic(light: 0x92928F, dark: 0x88898A)
     static let controlLine = dynamic(light: 0x8C8C87, dark: 0x91938F)
     static let gold        = dynamic(light: 0xA8834E, dark: 0xD7AF74)
     static let series      = dynamic(light: 0xA07437, dark: 0xE1AF67)
@@ -144,6 +145,7 @@ struct ResourceBar: View {
     let percent: Double
     var color: Color = LFGN.ink
     var height: CGFloat = 6
+    var minePercent: Double?
 
     var body: some View {
         GeometryReader { geo in
@@ -151,13 +153,33 @@ struct ResourceBar: View {
             LFGN.line
                 .overlay(alignment: .leading) {
                     if fraction > 0 {
-                        color.frame(width: max(1, geo.size.width * fraction))
+                        color.frame(width: minePercent == nil ? max(1, geo.size.width * fraction) : geo.size.width * fraction)
+                            .overlay(alignment: .leading) {
+                                if let minePercent {
+                                    LFGN.ink.frame(width: geo.size.width * minePercent / 100)
+                                }
+                            }
                     }
                 }
                 .clipShape(Capsule())
         }
         .frame(height: height)
         .accessibilityHidden(true)
+    }
+}
+
+struct CapacityBar: View {
+    let usage: UsageSplit
+    let personalLabel: String
+    let zh: Bool
+
+    var body: some View {
+        let summary = usage.summary(personalLabel, zh: zh)
+        ResourceBar(percent: usage.used, color: usage.mine == nil ? LFGN.secondary : LFGN.otherUsage,
+                    height: 7, minePercent: usage.mine)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle()).help(summary)
+            .accessibilityElement(children: .ignore).accessibilityLabel(summary)
     }
 }
 

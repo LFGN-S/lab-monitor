@@ -336,17 +336,26 @@ enum NativeChecks {
         store.selectedSection = .trends
         precondition(store.plot?.id == cached && !store.loadingHistory)
         store.state = try JSONDecoder().decode(MonitorState.self, from: Data(#"""
-        {"demo":true,"ok":true,"stale":false,"snapshot":{
+        {"demo":true,"ok":true,"stale":false,"home":"/home/demo",
+         "disk_scan":{"path":"/home/demo","scanned_at":99,"entries":[{"name":"~ (total)","gb":256}]},
+         "snapshot":{
           "timestamp":100,"hostname":"example","user":"demo","load_avg":[],"uptime_s":100,
           "cpu":{"total_cores":8,"busy_pct":25,"mine_cores":0,"others_cores":2},
           "memory":{"total_gb":128,"mine_gb":0,"used_gb":32},
-          "disk":{"mount":"/home","total_gb":158600,"free_gb":113,"used_gb":158487,
+          "disk":{"mount":"/home","homeVolume":true,"total_gb":158600,"free_gb":113,"used_gb":158487,
                   "used_pct":99.93,"threshold":200,"alert":true},
           "workflows":[],"otherCount":0}}
         """#.utf8))
         let reading = store.snapshot!
         precondition(reading.cpu.busyPct == 25 && reading.memory.usedPct == 25)
         precondition(reading.disk.usageLabel == "99.93%")
+        precondition(store.state?.homeUsedGb == 256)
+        let split = UsageSplit(usedPercent: 75, personal: 4, total: 8)
+        precondition(split.mine == 50 && split.used == 75)
+        precondition(UsageSplit(usedPercent: 50, personal: 0, total: 8).mine == 0)
+        precondition(UsageSplit(usedPercent: 50, personal: nil, total: 8).mine == nil)
+        precondition(UsageSplit(usedPercent: 10, personal: 3, total: 8).mine == nil)
+        precondition(UsageSplit(usedPercent: 0, personal: 0, total: 0).mine == nil)
         precondition(reading.disk.alertDescription(limit: store.diskThreshold, zh: false) == "87 GiB below limit")
         store.dashboardVisible = false
         store.selectedSection = .overview

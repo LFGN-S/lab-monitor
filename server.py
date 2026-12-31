@@ -45,6 +45,10 @@ echo "probe=$$"
 echo "boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 echo "home=$HOME_DIR"
 echo "path=$MOUNT_POINT"
+if [ -n "$HOME_DIR" ] && [ "$HOME_DIR" != "$MOUNT_POINT" ] && command -v timeout >/dev/null; then
+  timeout -k 1 2 stat -Lc %d -- "$HOME_DIR" "$MOUNT_POINT" 2>/dev/null |
+    awk 'NR==1 {home=$1} NR==2 && $1==home {print "home_volume=1"}'
+fi
 echo "os=$(uname -sr)"
 echo "cpu_name=$(awk -F ': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)"
 echo "tools=$(for tool in timeout python3 du nvidia-smi; do command -v "$tool" >/dev/null && printf '%s ' "$tool"; done)"
@@ -164,7 +168,7 @@ set -o pipefail
 HOME_DIR=__HOME_DIR__
 runner=(nice -n 19)
 if command -v ionice >/dev/null 2>&1; then runner+=(ionice -c 3); fi
-"${runner[@]}" du -B1 -0 --max-depth=1 -- "$HOME_DIR" 2>/dev/null | sort -zrn | sed -zn '1,15p'
+"${runner[@]}" du -x -B1 -0 --max-depth=1 -- "$HOME_DIR" 2>/dev/null | sort -zrn | sed -zn '1,15p'
 codes=("${PIPESTATUS[@]}")
 if (( codes[1] || codes[2] || codes[0]>1 )); then exit 1; fi
 printf '===SCAN_END===%d\n' "${codes[0]}"
@@ -479,6 +483,8 @@ def parse_disk(sections, meta, threshold):
             }
 
     disk["available"] = disk["total_gb"] > 0
+    disk["homeVolume"] = (meta.get("home_volume") == "1" or
+                          bool(meta.get("home")) and meta["home"] == meta.get("path"))
     if not disk["available"] and "tools" in meta and "timeout" not in meta["tools"].split():
         disk["issue"] = "missingTimeout"
     disk["threshold"] = threshold
@@ -1093,7 +1099,7 @@ class LabMonitorService:
                 "used_gb": total_mem - free_mem, "swap_total": 16, "swap_used": 1.2,
             },
             "disk": {
-                "mount": "/home",
+                "mount": "/home", "homeVolume": True,
                 "total_gb": 167936.0,
                 "used_gb": 167566.0,
                 "free_gb": 370.0,
