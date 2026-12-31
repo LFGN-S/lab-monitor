@@ -45,6 +45,7 @@ final class TrendCursor {
 private struct TrendTimestamp: NSViewRepresentable {
     let cursor: TrendCursor
     let plot: HistoryResponse?
+    let rangeLabel: String?
     let zh: Bool
 
     func makeNSView(context: Context) -> TimestampView { TimestampView(frame: .zero) }
@@ -59,7 +60,18 @@ private struct TrendTimestamp: NSViewRepresentable {
         var index: Int?
         override var isFlipped: Bool { true }
         override func draw(_ dirtyRect: NSRect) {
-            guard let model, let data = model.plot, let i = index, data.points.indices.contains(i) else { return }
+            guard let model else { return }
+            // Share the timestamp's fixed space with the active date range.
+            guard let data = model.plot, let i = index, data.points.indices.contains(i) else {
+                if let range = model.rangeLabel {
+                    let caption = bounds.width < 170 ? range.replacingOccurrences(of: " – ", with: " –\n") : range
+                    let text = NSAttributedString(string: caption, attributes: [
+                        .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular),
+                        .foregroundColor: NSColor(LFGN.label)])
+                    text.draw(at: CGPoint(x: 0, y: (bounds.height - text.size().height) / 2))
+                }
+                return
+            }
             let point = data.points[i]
             var stamp = Fmt.stamp(point.ts)
             if let from = point.first, let to = point.last {
@@ -105,35 +117,22 @@ struct TrendRangePicker: View {
     @State private var dates = CalendarRange(first: Calendar.current.date(byAdding: .day, value: -6, to: Date())!, last: Date())
 
     private var calendarButton: some View {
-        Button {
-            if case let .dates(from, until) = selection {
-                dates = CalendarRange(first: from, last: until.addingTimeInterval(-1))
-            }
+        CalendarAction(title: zh ? "自定义日期范围" : "Custom dates", range: selection.calendarRange) {
+            if let current = selection.calendarRange { dates = current }
             showDates = true
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "calendar")
-                if case .dates(let from, let to) = selection {
-                    let last = to.addingTimeInterval(-1)
-                    Text(Fmt.archiveDay(from) + " – " + Fmt.archiveDay(last))
-                        .font(.system(size: 12).monospacedDigit())
-                }
-            }.frame(minHeight: 23)
         }
-        .modifier(ClickPointer())
-        .help(zh ? "自定义日期范围" : "Custom dates")
-        .accessibilityLabel(zh ? "自定义日期范围" : "Custom dates")
         .popover(isPresented: $showDates) {
             VStack(alignment: .leading, spacing: 14) {
                 Text(zh ? "自定义日期" : "Custom dates").font(.headline)
                 CalendarFields(dates: $dates, zh: zh)
                 HStack {
-                    Button(zh ? "取消" : "Cancel") { showDates = false }.keyboardShortcut(.cancelAction)
+                    Button(zh ? "取消" : "Cancel") { showDates = false }
+                        .modifier(ClickPointer()).keyboardShortcut(.cancelAction)
                     Spacer()
                     Button(zh ? "查看" : "Show") {
                         selection = .dates(dates.start, dates.end)
                         showDates = false
-                    }.keyboardShortcut(.defaultAction).disabled(!dates.valid)
+                    }.modifier(ClickPointer()).keyboardShortcut(.defaultAction).disabled(!dates.valid)
                 }
             }.padding(18).frame(width: 292)
                 .environment(\.locale, Locale(identifier: zh ? "zh_CN" : "en_US"))
@@ -144,11 +143,7 @@ struct TrendRangePicker: View {
         let periods = MonitorPicker(selection: $selection,
                                     options: HistoryRange.allCases.map { (.preset($0), $0.label(zh: zh)) },
                                     expanded: compact)
-        if compact, case .dates = selection {
-            VStack(alignment: .trailing, spacing: 8) { periods; calendarButton }
-        } else {
-            HStack(spacing: 10) { periods; calendarButton.fixedSize() }
-        }
+        HStack(spacing: 10) { periods; calendarButton }
     }
 }
 
@@ -182,7 +177,7 @@ struct TrendsView: View {
         let title = HStack(spacing: 14) {
             Text(zh ? "历史趋势" : "Resource Trends")
                 .font(.system(size: 23, design: .serif)).foregroundStyle(LFGN.ink).fixedSize()
-            TrendTimestamp(cursor: cursor, plot: store.plot, zh: zh)
+            TrendTimestamp(cursor: cursor, plot: store.plot, rangeLabel: store.trendWindow.calendarRange?.label, zh: zh)
                 .frame(minWidth: 116, maxWidth: .infinity, minHeight: 32, maxHeight: 32)
         }
         ViewThatFits(in: .horizontal) {
@@ -627,6 +622,7 @@ private struct TrendPlot: View {
                         .allowsHitTesting(false)
                 }
                 .contentShape(Rectangle())
+                .modifier(ClickPointer(chart: true))
                 .onContinuousHover { phase in
                     switch phase {
                     case .active(let p):

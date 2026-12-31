@@ -44,7 +44,11 @@ struct OverviewView: View {
         let load = snap.loadAvg.map { String(format: "%.2f", $0) }.joined(separator: " / ")
         let updated = reading(zh ? "更新于" : "Updated", Fmt.stamp(snap.timestamp))
         let demand = Button { store.openTrend(.load) } label: {
-            reading(zh ? "负载" : "Load", load.isEmpty ? "—" : load)
+            HStack(spacing: 5) {
+                Image(systemName: "chart.xyaxis.line").font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(LFGN.series).accessibilityHidden(true)
+                reading(zh ? "负载" : "Load", load.isEmpty ? "—" : load)
+            }
         }.buttonStyle(InteractiveStyle()).help(zh ? "查看负载趋势" : "Show load trends")
         let uptime = reading(zh ? "运行" : "Uptime", Fmt.duration(snap.uptimeS, zh: zh))
         // Choose rows by window width, so a changing digit count cannot move the grid.

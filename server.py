@@ -1578,7 +1578,7 @@ class LabMonitorService:
                         result = dict(lastCompleted=self.store.last_completed())
                     elif request["kind"] == "tasks":
                         result = dict(workflows=self.store.workflows(
-                            request["status"], request["page"], limit=5 if request.get("preview") else 20,
+                            request["status"], request["page"],
                             query=request.get("query",""),
                             start=request.get("start"), end=request.get("end"), targets=request.get("targets"),
                             runs=request.get("runs")))

@@ -733,6 +733,7 @@ GPU-a, 3020, 6000
                 if reply.get("requestID") == "page":
                     break
             self.assertEqual(reply["workflows"]["page"],0)
+            self.assertEqual(reply["workflows"]["limit"],20)
             worker.stdin.close()
             self.assertEqual(worker.wait(timeout=5), 0)
 

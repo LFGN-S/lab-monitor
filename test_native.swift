@@ -60,6 +60,12 @@ enum NativeChecks {
         let day = CalendarRange(first: from, last: from)
         precondition(day.valid && day.start == Calendar.current.startOfDay(for: from) &&
                      day.end == Calendar.current.date(byAdding: .day, value: 1, to: day.start))
+        let singleDay = TrendWindow.dates(day.start, day.end).calendarRange
+        precondition(singleDay?.label == Fmt.archiveDay(from) && singleDay?.end == day.end)
+        let twoDays = CalendarRange(first: day.start, last: day.end)
+        precondition(TrendWindow.dates(twoDays.start, twoDays.end).calendarRange?.label ==
+                     Fmt.archiveDay(day.start) + " – " + Fmt.archiveDay(day.end))
+        precondition(TrendWindow.preset(.days7).calendarRange == nil && TrendWindow.storageWeek.calendarRange == nil)
         let payload = #"""
         {"history":{"start":0,"end":4000,"cards":{"sample":0},"stats":{"sample_pct":[0,20,100]},
         "points":[{"ts":10,"interval":60,"load_1m":1.25,"devices":{"sample":{"pct":0,"temp":72,"watts":166}}},
@@ -284,6 +290,9 @@ enum NativeChecks {
         precondition(Worker.drain() && !worker.process.isRunning)
 
         // Exercise the real store with a live fake worker and a saved profile.
+        let firstPageRows = (1...20).map {
+            #"{"status":"completed","name":"recent-\#($0)","ended":\#(100 - $0)}"#
+        }.joined(separator: ",")
         let stream = """
         #!/bin/sh
         read -r request
@@ -297,11 +306,11 @@ enum NativeChecks {
               hours=$(printf '%s' "$command" | sed -n 's/.*"hours":\\([0-9]*\\).*/\\1/p')
               echo '{"requestID":"'"$id"'","history":{"start":0,"end":'"$((hours * 3600))"',"points":[],"cards":{},"stats":{}}}'
               ;;
-            *preview*)
-              echo '{"requestID":"'"$id"'","workflows":{"status":"all","rows":[{"status":"failed","name":"recent","ended":75}],"total":147,"page":0,"limit":5}}'
+            *failed*)
+              echo '{"requestID":"'"$id"'","workflows":{"status":"failed","rows":[],"total":0,"page":0,"limit":20}}'
               ;;
             *tasks*)
-              echo '{"requestID":"'"$id"'","workflows":{"status":"all","rows":[],"total":147,"page":0,"limit":20}}'
+              echo '{"requestID":"'"$id"'","workflows":{"status":"all","rows":[\(firstPageRows)],"total":147,"page":0,"limit":20}}'
               ;;
             *lastCompleted*)
               echo '{"requestID":"'"$id"'","lastCompleted":{"status":"completed","name":"prior","ended":42}}'
@@ -382,7 +391,7 @@ enum NativeChecks {
         {"demo":true,"ok":true,"stale":false,"home":"/home/demo",
          "disk_scan":{"path":"/home/demo","scanned_at":99,"entries":[{"name":"~ (total)","gb":256}]},
          "snapshot":{
-          "timestamp":100,"hostname":"example","user":"demo","load_avg":[],"uptime_s":100,
+          "timestamp":100,"sampleID":"sample-1","hostname":"example","user":"demo","load_avg":[],"uptime_s":100,
           "cpu":{"total_cores":8,"busy_pct":25,"mine_cores":0,"others_cores":2},
           "memory":{"total_gb":128,"mine_gb":0,"used_gb":32},
           "disk":{"mount":"/home","homeVolume":true,"total_gb":158600,"free_gb":113,"used_gb":158487,
@@ -415,9 +424,21 @@ enum NativeChecks {
             if !store.loadingHistory { break }
             try await Task.sleep(for: .milliseconds(10))
         }
-        precondition(store.recentWorkflows.first?.name == "recent" && store.workflowPage?.pageCount == 8)
+        precondition(store.recentWorkflows.map(\.name) == (1...5).map { "recent-\($0)" })
         store.finishReveal()
         precondition(store.workflowTarget == nil)
+        // View all must already have the full page before the next UI frame.
+        store.showResults()
+        precondition(!store.loadingHistory && store.workflowPage?.rows.count == 20 && store.workflowPage?.pageCount == 8)
+        store.tasks(status: "failed")
+        for _ in 0..<200 {
+            if !store.loadingHistory { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(store.workflowPage?.status == "failed" && store.recentWorkflows.count == 5)
+        store.openCurrent()
+        store.showResults()
+        precondition(store.workflowPage?.rows.last?.name == "recent-20" && !store.loadingHistory)
         store.openCurrent(b.id)
         store.selectedSection = .users
         precondition(store.workflowTarget == nil && store.currentTasks == nil)
@@ -437,6 +458,7 @@ enum NativeChecks {
         precondition(decoded.outcomes == [target,nextTarget])
         store.navigate(NoticeRoute(profile:profile.id,event:"ruleError",runs:["finished"]))
         precondition(store.notifiedRuns == ["finished"] && store.taskView == .history && store.workflowTarget == nil)
+        precondition(store.workflowPage == nil && store.loadingHistory)
         store.navigate(NoticeRoute(profile:profile.id,event:"failed",outcomes:[target]))
         precondition(store.taskView == .history && store.taskFilter == "failed" && store.outcomeTargets == [target])
         store.navigate(NoticeRoute(profile:other.id,event:"disk"))
@@ -446,7 +468,7 @@ enum NativeChecks {
         store.selectedSection = .overview
         precondition(store.workflowTarget == nil)
         store.historyWasPruned(profile.id)
-        precondition(store.plot == nil && store.workflowPage == nil)
+        precondition(store.plot == nil && store.workflowPage == nil && store.recentWorkflows.isEmpty)
         let history = data.appendingPathComponent("history")
         try FileManager.default.createDirectory(at: history, withIntermediateDirectories: false)
         let db = history.appendingPathComponent(profile.id.uuidString.lowercased() + ".db")

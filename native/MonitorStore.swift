@@ -220,7 +220,7 @@ final class MonitorStore {
         }
     }
     @ObservationIgnored private var plots: [TrendWindow: (key: PlotKey, data: HistoryResponse)] = [:]
-    private var pendingHistory: (id: UUID, key: PlotKey?)?
+    private var pendingHistory: (request: HistoryRequest, key: PlotKey?, sampleID: String?)?
     @ObservationIgnored private var pixels = 480
     private(set) var plot: HistoryResponse?
     private(set) var trendTarget: TrendTarget?
@@ -258,7 +258,11 @@ final class MonitorStore {
     }
     var loadingHistory: Bool { pendingHistory != nil }
     private(set) var workflowPage: WorkflowPage?
-    private(set) var recentWorkflows: [RecentWorkflow] = []
+    // Current shows five rows from the same page that View all opens.
+    private var firstWorkflowPage: (sampleID: String?, page: WorkflowPage)?
+    var recentWorkflows: [RecentWorkflow] {
+        firstWorkflowPage.map { Array($0.page.rows.prefix(5)) } ?? []
+    }
     private(set) var lastCompleted: RecentWorkflow?
     private(set) var taskFilter = "all"
     private(set) var historyQuery = ""
@@ -491,7 +495,7 @@ final class MonitorStore {
         plot = nil
         pendingHistory = nil
         workflowPage = nil
-        recentWorkflows = []
+        firstWorkflowPage = nil
         lastCompleted = nil
         workflowTarget = nil
         taskPageIndex = 0
@@ -578,7 +582,7 @@ final class MonitorStore {
                 processError = true
             }
         }
-        if let pending = pendingHistory, msg.requestID == pending.id {
+        if let pending = pendingHistory, msg.requestID == pending.request.id {
             pendingHistory = nil
             historyError = msg.historyError
             if selectedSection == .overview { lastCompleted = msg.lastCompleted }
@@ -587,12 +591,13 @@ final class MonitorStore {
                 plots[key.window] = (key, data)
                 plot = data
             }
-            if selectedSection == .workflows && taskView == .current {
-                recentWorkflows = msg.workflows?.rows ?? []
-            } else if let page = msg.workflows {
+            if pending.request.isFirstWorkflowPage {
+                firstWorkflowPage = msg.workflows.map { (pending.sampleID, $0) }
+            }
+            if taskView == .history, let page = msg.workflows {
                 workflowPage = page
                 taskPageIndex = page.page
-            } else if selectedSection == .workflows, msg.historyError != nil {
+            } else if selectedSection == .workflows, taskView == .history, msg.historyError != nil {
                 workflowPage = nil
             }
         }
@@ -666,7 +671,7 @@ final class MonitorStore {
         notifiedRuns = runs.isEmpty ? nil : runs
         taskFilter = status
         taskPageIndex = 0
-        workflowPage = nil
+        workflowPage = targets.isEmpty && runs.isEmpty && status == "all" ? firstWorkflowPage?.page : nil
         let repeatRequest = selectedSection == .workflows && taskView == .history
         taskView = .history
         selectedSection = .workflows
@@ -700,7 +705,7 @@ final class MonitorStore {
         plots = [:]
         plot = nil
         workflowPage = nil
-        recentWorkflows = []
+        firstWorkflowPage = nil
         lastCompleted = nil
         taskPageIndex = 0
         try? worker?.send("pruned")
@@ -736,7 +741,7 @@ final class MonitorStore {
                 request = window.request(pixels: key.pixels)
             }
         } else if dashboardVisible && selectedSection == .workflows && taskView == .current && snapshot != nil {
-            request = HistoryRequest(kind: "tasks", page: 0, status: "all", preview: true)
+            request = HistoryRequest(kind: "tasks", page: 0, status: "all")
         } else if dashboardVisible && selectedSection == .workflows && taskView == .history {
             request = HistoryRequest(kind: "tasks", page: taskPageIndex,
                                      start: taskDates?.start.timeIntervalSince1970,
@@ -746,6 +751,10 @@ final class MonitorStore {
             request = HistoryRequest(kind: "lastCompleted")
         }
         historyError = nil
+        if request?.isFirstWorkflowPage == true, let first = firstWorkflowPage {
+            if taskView == .history { workflowPage = first.page }
+            if let sampleID = snapshot?.sampleID, first.sampleID == sampleID { request = nil }
+        }
         guard let request else {
             if loadingHistory {
                 pendingHistory = nil
@@ -755,7 +764,7 @@ final class MonitorStore {
         }
         do {
             try worker.send(request)
-            pendingHistory = (request.id, plotKey)
+            pendingHistory = (request, plotKey, snapshot?.sampleID)
         } catch {
             pendingHistory = nil
             if selectedSection == .workflows && taskView == .history { workflowPage = nil }

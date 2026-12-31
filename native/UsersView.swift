@@ -157,24 +157,8 @@ struct UsersView: View {
     }
 
     private func sortHeader(_ title: String, col: UserSortColumn, alignment: Alignment) -> some View {
-        Button {
-            toggleSort(col)
-        } label: {
-            HStack(spacing: 4) {
-                if alignment == .trailing { Spacer(minLength: 0) }
-                Text(title)
-                    .font(.system(size: 12).weight(store.userSort == col ? .semibold : .medium))
-                    .lineLimit(1).minimumScaleFactor(0.9)
-                    .foregroundStyle(store.userSort == col ? LFGN.ink : LFGN.label)
-                if store.userSort == col {
-                    Image(systemName: store.userAscending ? "arrow.up" : "arrow.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(LFGN.series)
-                }
-                if alignment == .leading { Spacer(minLength: 0) }
-            }
-        }
-        .buttonStyle(InteractiveStyle())
+        SortHeading(title: title, ascending: store.userSort == col ? store.userAscending : nil,
+                    zh: store.zh, leading: alignment == .leading) { toggleSort(col) }
     }
 
     private func processHint(_ user: UserUsage, zh: Bool) -> String {

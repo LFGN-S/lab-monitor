@@ -38,6 +38,7 @@ struct MainContentView: View {
                                     (store.zh ? "在侧栏左下角选择要监控的服务器。" : "Choose a server at the bottom of the sidebar.")))
                         } actions: {
                             Button(store.zh ? "打开设置" : "Open Settings") { store.openSettings?(.servers) }
+                                .modifier(ClickPointer())
                         }
                     } else {
                         detailView(width: max(0, width - 2 * LFGN.contentInset)).id(store.session)

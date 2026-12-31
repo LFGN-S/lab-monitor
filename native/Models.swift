@@ -824,8 +824,12 @@ struct HistoryRequest: Encodable {
     var query: String?
     var targets: [OutcomeTarget]?
     var runs: [String]?
-    var preview: Bool?
     var diskOnly: Bool?
+
+    var isFirstWorkflowPage: Bool {
+        kind == "tasks" && page == 0 && status == "all" && (query ?? "").isEmpty &&
+            start == nil && end == nil && targets == nil && runs == nil
+    }
 }
 
 struct OutcomeTarget: Codable, Equatable {
@@ -892,6 +896,11 @@ enum TrendWindow: Hashable {
     case preset(HistoryRange)
     case dates(Date, Date) // Local calendar days, exclusive upper bound.
 
+    var calendarRange: CalendarRange? {
+        guard case let .dates(start, end) = self else { return nil }
+        return CalendarRange(first: start, last: end.addingTimeInterval(-1))
+    }
+
     func request(pixels: Int) -> HistoryRequest {
         switch self {
         case .storageWeek: return HistoryRequest(kind: "trends", hours: 168, pixels: pixels, diskOnly: true)
@@ -909,6 +918,10 @@ struct CalendarRange: Equatable {
     var start: Date { Calendar.current.startOfDay(for: first) }
     var end: Date { Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: last))! }
     var valid: Bool { start < end }
+    var label: String {
+        let from = Fmt.archiveDay(first), to = Fmt.archiveDay(last)
+        return from == to ? from : from + " – " + to
+    }
 }
 
 enum UserSortColumn {

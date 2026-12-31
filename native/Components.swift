@@ -132,23 +132,36 @@ struct InteractiveStyle: ButtonStyle {
                     .allowsHitTesting(false)
             }
         }
+        .contrast(enabled && hovered && !card ? 1.22 : 1)
         .opacity(enabled ? (!card && configuration.isPressed ? 0.7 : 1) : 0.45)
         .contentShape(Rectangle())
-        .onHover { if card { hovered = $0 } }
+        .onHover { hovered = $0 }
         .modifier(ClickPointer())
     }
 }
 
 struct ClickPointer: ViewModifier {
+    var chart = false
     @Environment(\.isEnabled) private var enabled
+    @State private var inside = false
 
     func body(content: Content) -> some View {
         if #available(macOS 15, *) {
-            content.pointerStyle(enabled ? .link : nil)
+            content.pointerStyle(enabled ? (chart ? .rectSelection : .link) : nil)
         } else {
-            content.onHover { inside in
-                if enabled { (inside ? NSCursor.pointingHand : NSCursor.arrow).set() }
-            }
+            let pointer = chart ? NSCursor.crosshair : NSCursor.pointingHand
+            content
+                .onHover { over in
+                    inside = over
+                    if enabled { (over ? pointer : NSCursor.arrow).set() }
+                }
+                .onChange(of: enabled) {
+                    if inside { (enabled ? pointer : NSCursor.arrow).set() }
+                }
+                .onDisappear {
+                    if inside && enabled { NSCursor.arrow.set() }
+                    inside = false
+                }
         }
     }
 }
@@ -378,6 +391,35 @@ struct MonitorSearchField: View {
     }
 }
 
+struct SortHeading: View {
+    let title: String
+    let ascending: Bool?
+    let zh: Bool
+    var leading = false
+    let action: () -> Void
+
+    var body: some View {
+        let direction = ascending.map { $0 ? (zh ? "升序" : "Ascending") : (zh ? "降序" : "Descending") }
+        let arrow = Image(systemName: ascending.map { $0 ? "arrow.up" : "arrow.down" } ?? "chevron.up.chevron.down")
+            .font(.system(size: ascending == nil ? 8 : 10, weight: .medium))
+            .frame(width: 10)
+            .foregroundStyle(ascending == nil ? LFGN.controlLine : LFGN.series)
+            .accessibilityHidden(true)
+        Button(action: action) {
+            HStack(spacing: 3) {
+                if !leading { arrow }
+                Text(title).font(.system(size: 12, weight: .medium))
+                    .lineLimit(1).minimumScaleFactor(0.9)
+                    .foregroundStyle(ascending == nil ? LFGN.label : LFGN.ink)
+                if leading { arrow }
+            }
+            .frame(maxWidth: .infinity, alignment: leading ? .leading : .trailing)
+        }
+        .buttonStyle(InteractiveStyle())
+        .accessibilityValue(direction ?? "")
+    }
+}
+
 struct DisclosureArrow: View {
     let open: Bool
 
@@ -526,10 +568,10 @@ struct StatusBanner: View {
                     let configuration = ["unknownHost", "changed", "identity", "keyPermissions", "key", "auth", "refused"]
                     if store.state?.paused == true || configuration.contains(store.state?.errorKind ?? "") {
                         Button(store.zh ? "服务器设置…" : "Server Settings…") { store.openSettings?(.servers) }
-                            .fixedSize()
+                            .fixedSize().modifier(ClickPointer())
                     } else {
                         Button(store.zh ? "立即重试" : "Retry now") { Task { await store.manualRefresh() } }
-                            .fixedSize().disabled(store.isConnecting || store.isRefreshing)
+                            .fixedSize().modifier(ClickPointer()).disabled(store.isConnecting || store.isRefreshing)
                     }
                 }
             }
@@ -636,6 +678,27 @@ struct MonitorPicker<Value: Hashable>: View {
         .overlay {
             if !inline { RoundedRectangle(cornerRadius: 8).strokeBorder(LFGN.line) }
         }
+    }
+}
+
+struct CalendarAction: View {
+    let title: String
+    let range: CalendarRange?
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            Image(systemName: range == nil ? "calendar" : "calendar.badge.checkmark")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(LFGN.series)
+                .frame(width: 36, height: 28)
+                .background(range == nil ? LFGN.surface : LFGN.selection, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(range == nil ? LFGN.line : LFGN.series))
+        }
+        .buttonStyle(InteractiveStyle())
+        .accessibilityLabel(title)
+        .accessibilityValue(range?.label ?? "")
+        .help(range?.label ?? title)
     }
 }
 

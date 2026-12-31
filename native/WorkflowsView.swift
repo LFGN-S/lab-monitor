@@ -87,7 +87,7 @@ struct WorkflowsView: View {
                     if store.processError {
                         Button(zh ? "进程信息不可用，重试" : "Processes unavailable. Retry") {
                             store.requestProcesses()
-                        }
+                        }.modifier(ClickPointer())
                     } else if store.currentTasks == nil {
                         if !store.isStale { ProgressView().controlSize(.small) }
                     } else if !others.isEmpty {
@@ -222,35 +222,20 @@ struct WorkflowsView: View {
                           options: [("all", zh ? "全部" : "All"), ("completed", zh ? "已完成" : "Completed"),
                                     ("failed", zh ? "失败" : "Failed"), ("interrupted", zh ? "已中断" : "Interrupted"),
                                     ("unknown", zh ? "未知" : "Unknown")], inline: true)
-            Button {
+            CalendarAction(title: zh ? "筛选日期" : "Filter dates", range: store.taskDates) {
                 dates = store.taskDates ?? CalendarRange(first: Date(), last: Date())
                 showDates = true
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "calendar")
-                    if let range = store.taskDates, width >= 600 {
-                        Text(Fmt.archiveDay(range.first) + " – " + Fmt.archiveDay(range.last))
-                            .font(.system(size: 12).monospacedDigit())
-                    }
-                }
-                .foregroundStyle(LFGN.series)
-                .padding(.horizontal, 10)
-                .frame(minWidth: 34, minHeight: 26)
-                .background(LFGN.series.opacity(store.taskDates == nil ? 0.07 : 0.14), in: RoundedRectangle(cornerRadius: 6))
             }
-            .buttonStyle(InteractiveStyle())
-            .fixedSize()
-            .accessibilityLabel(zh ? "筛选日期" : "Filter dates")
-            .help(zh ? "筛选日期" : "Filter dates")
             .popover(isPresented: $showDates) {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(zh ? "按发现结束的日期筛选" : "Filter by date the outcome was observed")
                     CalendarFields(dates: $dates, zh: zh)
                     HStack {
                         Button(zh ? "所有日期" : "All dates") { store.filterDates(nil); showDates = false }
+                            .modifier(ClickPointer())
                         Spacer()
                         Button(zh ? "应用" : "Apply") { store.filterDates(dates); showDates = false }
-                            .disabled(!dates.valid).keyboardShortcut(.defaultAction)
+                            .modifier(ClickPointer()).disabled(!dates.valid).keyboardShortcut(.defaultAction)
                     }
                 }.padding(16).frame(width: 330)
             }
@@ -259,7 +244,7 @@ struct WorkflowsView: View {
 
     private var historyToolbar: some View {
         let page = store.workflowPage
-        let wrap = width - LFGN.sectionInset < (store.taskDates != nil && width >= 600 ? 810 : 624)
+        let wrap = width - LFGN.sectionInset < 810
         return VStack(alignment: .trailing, spacing: 8) {
             if wrap { historyFilters }
             HStack(spacing: 10) {
@@ -269,10 +254,10 @@ struct WorkflowsView: View {
                         .help(zh ? "最后运行时间至首次发现结束时间" :
                               "Last seen running to first observed end.")
                 }
-                Spacer(minLength: 0)
-                if let range = store.taskDates, width < 600 {
-                    Text(Fmt.archiveDay(range.first) + " – " + Fmt.archiveDay(range.last)).monospacedDigit()
+                if let range = store.taskDates {
+                    Text(range.label).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
                 }
+                Spacer(minLength: 0)
                 if let page, page.pageCount > 1 {
                     Pagination(page: page.page, count: page.pageCount, busy: store.loadingHistory, zh: zh) {
                         store.tasks(status: page.status, page: $0)
@@ -283,7 +268,7 @@ struct WorkflowsView: View {
             }.font(.system(size: 12)).foregroundStyle(LFGN.label).frame(minHeight: 26)
             if store.outcomeTargets != nil || store.notifiedRuns != nil {
                 Button(zh ? "仅显示通知中的工作流  ×" : "Only outcomes from this notification  ×") { store.showResults() }
-                    .padding(.trailing, LFGN.sectionInset)
+                    .modifier(ClickPointer()).padding(.trailing, LFGN.sectionInset)
             }
         }
     }
@@ -618,7 +603,11 @@ private struct Pagination: View {
         HStack(spacing: 4) {
             Button { select(page - 1) } label: { Image(systemName: "chevron.left").frame(width: 24, height: 26) }
                 .disabled(page == 0).accessibilityLabel(zh ? "上一页" : "Previous page")
-            Text("\(page + 1) / \(count)").monospacedDigit()
+            let widest = max(999, count)
+            ZStack {
+                Text("\(widest) / \(widest)").hidden()
+                Text("\(page + 1) / \(count)")
+            }.monospacedDigit()
             Button { select(page + 1) } label: { Image(systemName: "chevron.right").frame(width: 24, height: 26) }
                 .disabled(page + 1 >= count).accessibilityLabel(zh ? "下一页" : "Next page")
         }.buttonStyle(InteractiveStyle()).fixedSize().disabled(busy)
@@ -696,19 +685,11 @@ private struct ProcessTable: View {
     }
 
     private func header(_ title: String, _ key: ProcessSort, _ size: CGFloat) -> some View {
-        Button {
+        SortHeading(title: title, ascending: sort == key ? ascending : nil, zh: zh) {
             ascending = sort == key && !ascending
             sort = key
             inspection.reorder(sort.sorted(rows, ascending: ascending).map(\.id))
-        } label: {
-            HStack(spacing: 3) {
-                Text(title)
-                if sort == key {
-                    Image(systemName: ascending ? "arrow.up" : "arrow.down").font(.system(size: 10))
-                }
-            }.foregroundStyle(sort == key ? LFGN.ink : LFGN.label)
-                .frame(width: size, alignment: .trailing).contentShape(Rectangle())
-        }.buttonStyle(InteractiveStyle())
+        }.frame(width: size)
     }
 
     private func process(_ p: LiveProcess, gpu: Bool, readingWidth: CGFloat) -> some View {

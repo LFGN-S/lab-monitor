@@ -130,20 +130,20 @@ struct SettingsView: View {
                 Picker(zh ? "启动页面" : "Default page", selection: preference(\.landing)) {
                     Text(zh ? "上次打开的页面" : "Last opened").tag("last")
                     ForEach(SidebarSection.allCases) { Text($0.title(zh: zh)).tag($0.rawValue) }
-                }.fixedSize()
+                }.frame(width: 160).modifier(ClickPointer())
             }
             Divider()
             row(zh ? "登录时自动启动" : "Launch at login") {
                 if loginStatus == .requiresApproval {
                     Button(zh ? "前往系统设置批准…" : "Approve in System Settings…") {
                         SMAppService.openSystemSettingsLoginItems()
-                    }
+                    }.modifier(ClickPointer())
                 }
                 Toggle(zh ? "登录时自动启动" : "Launch at login", isOn: Binding(
                     get: { loginStatus == .enabled },
                     set: setLaunchAtLogin
                 ))
-                .toggleStyle(.switch)
+                .toggleStyle(.switch).modifier(ClickPointer())
                 .disabled(store.demoMode)
             }
             .onAppear(perform: refreshLoginStatus)
@@ -162,7 +162,7 @@ struct SettingsView: View {
             }
             Divider()
             row(zh ? "在菜单栏中显示" : "Show in menu bar") {
-                Toggle(zh ? "在菜单栏中显示" : "Show in menu bar", isOn: preference(\.menu)).toggleStyle(.switch)
+                Toggle(zh ? "在菜单栏中显示" : "Show in menu bar", isOn: preference(\.menu)).toggleStyle(.switch).modifier(ClickPointer())
             }
             Divider()
             row(zh ? "菜单栏显示 CPU 占用" : "Include CPU usage") {
@@ -170,7 +170,7 @@ struct SettingsView: View {
                     var next = store.preferences
                     next.compactMenu = value
                     store.save(next)
-                })).toggleStyle(.switch).disabled(!store.preferences.menu)
+                })).toggleStyle(.switch).modifier(ClickPointer()).disabled(!store.preferences.menu)
             }
         }
     }
@@ -208,16 +208,16 @@ struct SettingsView: View {
                 MonitorPicker(selection: $timing.scan, options: [(0,zh ? "手动" : "Manual"),(3600,"1h"),(7200,"2h"),
                     (21600,"6h"),(43200,"12h"),(86400,"24h")])
             }
-            if timing != store.preferences.monitoring {
-                HStack {
-                    Spacer()
-                    Button(zh ? "应用" : "Apply") {
-                        var next = store.preferences
-                        next.monitoring = timing
-                        store.save(next)
-                    }.buttonStyle(.borderedProminent)
-                }
+        }
+        .overlay(alignment: .topTrailing) {
+            Button(zh ? "应用" : "Apply") {
+                var next = store.preferences
+                next.monitoring = timing
+                store.save(next)
             }
+            .controlSize(.small).buttonStyle(.borderedProminent)
+            .modifier(ClickPointer())
+            .disabled(timing == store.preferences.monitoring)
         }
         group(zh ? "历史记录" : "History") {
             HStack(spacing: 12) {
@@ -231,12 +231,12 @@ struct SettingsView: View {
                     Spacer()
                 }
                 Button(zh ? "管理历史…" : "Manage History…") { showArchive = true }
-                    .disabled(store.demoMode || store.preferences.profiles.isEmpty)
+                    .modifier(ClickPointer()).disabled(store.demoMode || store.preferences.profiles.isEmpty)
             }
         }
         group(zh ? "通知" : "Notifications") {
             row(zh ? "macOS 通知" : "macOS notifications") {
-                Toggle(zh ? "macOS 通知" : "macOS notifications", isOn: preference(\.notify)).toggleStyle(.switch)
+                Toggle(zh ? "macOS 通知" : "macOS notifications", isOn: preference(\.notify)).toggleStyle(.switch).modifier(ClickPointer())
             }
             Divider()
             LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 12) {
@@ -246,7 +246,7 @@ struct SettingsView: View {
                             var next = store.preferences
                             if enabled { next.events.insert(event) } else { next.events.remove(event) }
                             store.save(next)
-                        }))
+                        })).modifier(ClickPointer())
                 }
             }.disabled(!store.preferences.notify)
             row(zh ? "重复通知间隔" : "Repeat cooldown") {
@@ -289,8 +289,10 @@ struct SettingsView: View {
             }
             Divider().padding(.horizontal, 16)
             HStack {
-                Button { edit(ServerProfile()) } label: { Image(systemName: "plus") }.help(zh ? "添加服务器" : "Add Server")
-                Button { remove() } label: { Image(systemName: "minus") }.disabled(saved == nil)
+                Button { edit(ServerProfile()) } label: { Image(systemName: "plus") }
+                    .modifier(ClickPointer()).help(zh ? "添加服务器" : "Add Server")
+                Button { remove() } label: { Image(systemName: "minus") }
+                    .modifier(ClickPointer()).disabled(saved == nil)
                     .help(zh ? "移除配置" : "Remove profile")
                 Spacer()
             }.padding(.horizontal, 20).padding(.vertical, 4).disabled(store.demoMode)
@@ -336,13 +338,6 @@ struct SettingsView: View {
                         row(zh ? "主目录" : "Home directory") { TextField(zh ? "自动" : "Automatic", text: $draft.home) }
                         row(zh ? "磁盘路径" : "Storage path") { TextField(zh ? "主目录所在磁盘" : "Home volume", text: $draft.mount) }
                         row(zh ? "低空间提醒" : "Low disk alert") {
-                            Picker("", selection: Binding(get: { useCustomThreshold }, set: { custom in
-                                useCustomThreshold = custom
-                                draft.threshold = custom ? (Int(customThreshold) ?? -1) : 0
-                            })) {
-                                Text(zh ? "自动" : "Automatic").tag(false)
-                                Text(zh ? "自定义" : "Custom").tag(true)
-                            }.frame(width: 132)
                             if useCustomThreshold {
                                 TextField("", text: Binding(get: { customThreshold }, set: { text in
                                     customThreshold = text
@@ -352,6 +347,13 @@ struct SettingsView: View {
                                     .accessibilityLabel(zh ? "剩余空间阈值" : "Free space threshold")
                                 Text("GiB").foregroundStyle(LFGN.label)
                             }
+                            Picker("", selection: Binding(get: { useCustomThreshold }, set: { custom in
+                                useCustomThreshold = custom
+                                draft.threshold = custom ? (Int(customThreshold) ?? -1) : 0
+                            })) {
+                                Text(zh ? "自动" : "Automatic").tag(false)
+                                Text(zh ? "自定义" : "Custom").tag(true)
+                            }.frame(width: 132).modifier(ClickPointer())
                         }
                         if !validThreshold {
                             Text(zh ? "请输入大于 0 的整数（GiB）。" : "Enter a whole number of GiB greater than zero.")
@@ -368,19 +370,19 @@ struct SettingsView: View {
                 result
                 HStack {
                     Button(zh ? "测试连接" : "Test Connection") { store.test(draft) }
-                        .disabled(!ready || store.testing)
+                        .modifier(ClickPointer()).disabled(!ready || store.testing)
                     if store.testing { ProgressView().controlSize(.small) }
                     Spacer()
                     if saved != nil && draft == saved && draft.id != store.profile?.id && !conflict {
-                        Button(zh ? "切换到此服务器" : "Use Server") { store.select(draft.id) }
+                        Button(zh ? "切换到此服务器" : "Use Server") { store.select(draft.id) }.modifier(ClickPointer())
                     }
                     if conflict {
                         Button(zh ? "另存为新服务器" : "Save as New Server") { persist(asNew: true) }
-                            .buttonStyle(.borderedProminent).disabled(!ready || store.testing)
+                            .buttonStyle(.borderedProminent).modifier(ClickPointer()).disabled(!ready || store.testing)
                     } else {
                         Button(newScope ? (zh ? "另存为新服务器" : "Save as New Server") : (zh ? "保存" : "Save")) {
                             persist()
-                        }.buttonStyle(.borderedProminent).disabled(!ready || store.testing || saved == draft)
+                        }.buttonStyle(.borderedProminent).modifier(ClickPointer()).disabled(!ready || store.testing || saved == draft)
                     }
                 }
             }.padding(.vertical, 16).padding(.horizontal, LFGN.contentInset).background(LFGN.surface)
@@ -395,7 +397,7 @@ struct SettingsView: View {
                 if !aliases.isEmpty {
                     Menu("SSH Config") {
                         ForEach(aliases, id: \.self) { host in Button(host) { draft.host = host } }
-                    }.fixedSize()
+                    }.fixedSize().modifier(ClickPointer())
                 }
             }
             row(zh ? "登录用户" : "Login user") {
@@ -415,7 +417,7 @@ struct SettingsView: View {
                         panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
                         panel.showsHiddenFiles = true
                         if panel.runModal() == .OK, let url = panel.url { draft.key = url.path }
-                    }
+                    }.modifier(ClickPointer())
                 }
             }
         }
@@ -449,7 +451,7 @@ struct SettingsView: View {
                 Button(zh ? "复制终端命令" : "Copy Terminal Command") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(cmd, forType: .string)
-                }
+                }.modifier(ClickPointer())
             }
         } else if let snap = store.testState?.snapshot {
             Label("\(snap.user)@\(snap.hostname) · \(snap.cpu.totalCores) CPU · \(Fmt.gib(snap.memory.totalGb))",
@@ -555,7 +557,7 @@ struct ArchivePanel: View {
                 if store.preferences.profiles.count > 1 {
                     Picker(zh ? "服务器" : "Server", selection: $profileID) {
                         ForEach(store.preferences.profiles) { Text($0.title).tag($0.id) }
-                    }.labelsHidden().frame(maxWidth: 200).disabled(client.busy || saved != policy)
+                    }.labelsHidden().frame(width: 200).modifier(ClickPointer()).disabled(client.busy || saved != policy)
                 } else if let profile {
                     Text(profile.title).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(LFGN.secondary).help(profile.title)
@@ -583,14 +585,14 @@ struct ArchivePanel: View {
                         Text(note).foregroundStyle(LFGN.online)
                     }
                     Spacer()
-                    Button(zh ? "完成" : "Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button(zh ? "完成" : "Done") { dismiss() }.modifier(ClickPointer()).keyboardShortcut(.cancelAction)
                 } else {
-                    Button(zh ? "取消" : "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button(zh ? "取消" : "Cancel") { dismiss() }.modifier(ClickPointer()).keyboardShortcut(.cancelAction)
                     Spacer()
                     if let profile {
                         Button((zh ? "应用" : "Apply") + (draft.choice == .all ? "" : "…")) {
                             apply(profile)
-                        }.buttonStyle(.borderedProminent)
+                        }.buttonStyle(.borderedProminent).modifier(ClickPointer())
                     }
                 }
             }.padding(.horizontal, LFGN.contentInset).disabled(client.busy)
@@ -664,7 +666,7 @@ struct ArchivePanel: View {
                     ])
                     Spacer()
                     Button(zh ? "导出 CSV…" : "Export CSV…") { export(profile) }
-                        .disabled(!dates.valid || client.info?.first == nil)
+                        .modifier(ClickPointer()).disabled(!dates.valid || client.info?.first == nil)
                 }
                 CalendarFields(dates: $dates, zh: zh)
             }
@@ -726,7 +728,7 @@ struct ArchivePanel: View {
                                 if confirm(title, detail, zh ? "回收空间" : "Reclaim Space") {
                                     client.perform(ArchiveOperation(kind:"reclaim"), profile:server, store:store)
                                 }
-                            }
+                            }.modifier(ClickPointer())
                         }
                     }
                     if let n = info.conflicts, n > 0 {
