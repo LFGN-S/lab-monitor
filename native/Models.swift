@@ -277,6 +277,7 @@ struct GPUMetrics: Decodable, Identifiable {
     let name: String
     let utilPct: Double?
     let usedMib: Double?
+    let mineMib: Double?
     let totalMib: Double?
     let tempC: Double?
     let watts: Double?
@@ -293,15 +294,11 @@ struct GPUMetrics: Decodable, Identifiable {
         name.replacingOccurrences(of: "NVIDIA ", with: "")
     }
 
-    var vramPct: Double? {
-        guard let usedMib, let totalMib, totalMib > 0 else { return nil }
-        return min(100, (usedMib / totalMib) * 100.0)
-    }
-
     enum CodingKeys: String, CodingKey {
         case index, name, owners, watts, uuid
         case utilPct = "util_pct"
         case usedMib = "used_mib"
+        case mineMib = "mine_mib"
         case totalMib = "total_mib"
         case tempC = "temp_c"
         case limitW = "limit_w"
@@ -604,7 +601,11 @@ private struct HistoryRow: Decodable {
     let diskFreeGb: Double?
     let load1m: Double?
     struct GPU: Decodable {
-        let pct, gib, temp, watts: Double?
+        let pct, gib, mineGib, temp, watts: Double?
+        enum CodingKeys: String, CodingKey {
+            case pct, gib, temp, watts
+            case mineGib = "mine_gib"
+        }
     }
     let devices: [String: GPU]?
     let interval: Int?
@@ -687,10 +688,35 @@ struct HistoryResponse: Decodable, Identifiable {
         for uid in cards.keys {
             column(uid + "_pct", { $0.devices?[uid]?.pct })
             column(uid + "_gib", { $0.devices?[uid]?.gib })
+            column(uid + "_mine_gib", { $0.devices?[uid]?.mineGib })
             column(uid + "_temp", { $0.devices?[uid]?.temp })
             column(uid + "_watts", { $0.devices?[uid]?.watts })
         }
         series = columns
+    }
+
+    var deviceIDs: [String] {
+        cards.keys.sorted { (cards[$0]!, $0) < (cards[$1]!, $1) }
+    }
+
+    func latest(_ key: String) -> Double? { (series[key]?.last ?? nil)?.mean }
+
+    // Preserve the chosen slots. Missing devices can return on another date range.
+    func comparison(preferred: [String], live: [GPUMetrics] = []) -> [String] {
+        let ids = deviceIDs
+        if ids.count <= 2 && preferred.isEmpty { return ids }
+        func priority(_ id: String) -> (Int, Double, Int, String) {
+            let device = live.first { $0.uuid == id }
+            let mine = device == nil ? latest(id + "_mine_gib") : device?.mineMib
+            let load = (device == nil ? latest(id + "_pct") : device?.utilPct) ?? 0
+            let active = load > 0 || device?.owners?.isEmpty == false
+            return ((mine ?? 0) > 0 ? 0 : (active ? 1 : 2), -load, cards[id]!, id)
+        }
+        var remaining = ids.filter { !preferred.contains($0) }.sorted { priority($0) < priority($1) }
+        return (0..<2).compactMap { i in
+            if preferred.indices.contains(i), cards[preferred[i]] != nil { return preferred[i] }
+            return remaining.isEmpty ? nil : remaining.removeFirst()
+        }
     }
 
     func index(at time: Double) -> Int? {
@@ -892,6 +918,11 @@ enum Fmt {
             return String(format: "%.0f", rounded)
         }
         return String(format: "%.1f", rounded)
+    }
+
+    static func trend(_ value: Double) -> String {
+        if value > 0 && value < 0.001 { return "<0.001" }
+        return value > 0 && value < 0.1 ? String(format: "%.3f", value) : cores(value)
     }
 
     static func pct(_ value: Double?) -> String {

@@ -162,20 +162,12 @@ struct OverviewView: View {
     @ViewBuilder private func gpuSection(_ cards: [GPUMetrics]) -> some View {
         if let issue = gpuIssue(store.snapshot?.gpuStatus, zh) {
             NativeCard(padding: inset) { Text(issue).font(.system(size: 13)).foregroundStyle(LFGN.label) }
-        } else if cards.count > 4 {
-            NativeCard(padding: inset) {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(cards) { gpu in
-                        if gpu.index != cards.first?.index { Divider() }
-                        HStack(spacing: 12) {
-                            Text("GPU \(gpu.index)").fontWeight(.semibold)
-                            Text(Fmt.pct(gpu.utilPct)).frame(width: 55, alignment: .trailing)
-                            Text(memoryReading(gpu))
-                            Spacer(minLength: 0)
-                            if width >= 700 { Text(sensors(gpu)).foregroundStyle(LFGN.label) }
-                        }.font(.system(size: 13).monospacedDigit())
-                        ownership(gpu)
-                    }
+        } else if cards.count > 2 {
+            GPUQuickStats.grid(count: cards.count, width: width, zh: zh) { tile in
+                ForEach(cards) { gpu in
+                    GPUQuickStats(title: "GPU \(gpu.index)", utilization: gpu.utilPct, used: gpu.usedMib,
+                                  total: gpu.totalMib, mine: gpu.mineMib, temperature: gpu.tempC,
+                                  tile: tile, selected: false, zh: zh)
                 }
             }
         } else if !cards.isEmpty {
@@ -205,19 +197,23 @@ struct OverviewView: View {
                     Spacer(minLength: 0)
                     Text(sensors(gpu)).foregroundStyle(LFGN.label).fixedSize()
                 }
-                gauge(zh ? "利用率" : "Utilization", Fmt.pct(gpu.utilPct), gpu.utilPct, LFGN.ink)
-                gauge(zh ? "显存" : "VRAM", memoryReading(gpu), gpu.vramPct, LFGN.label)
+                gauge(zh ? "利用率" : "Utilization", Fmt.pct(gpu.utilPct)) {
+                    ResourceBar(percent: gpu.utilPct ?? 0, color: LFGN.secondary, height: 5)
+                        .opacity(gpu.utilPct == nil ? 0 : 1)
+                }
+                gauge(zh ? "显存" : "VRAM", memoryReading(gpu)) {
+                    VRAMBar(used: gpu.usedMib, total: gpu.totalMib, mine: gpu.mineMib, zh: zh)
+                }
                 Divider()
                 ownership(gpu)
             }.font(.system(size: 12).monospacedDigit()).foregroundStyle(LFGN.ink)
         }
     }
 
-    private func gauge(_ title: String, _ reading: String, _ pct: Double?, _ color: Color) -> some View {
+    private func gauge<Bar: View>(_ title: String, _ reading: String, @ViewBuilder bar: () -> Bar) -> some View {
         HStack(spacing: 9) {
             Text(title).foregroundStyle(LFGN.label).frame(width: zh ? 38 : 59, alignment: .leading)
-            ResourceBar(percent: pct ?? 0, color: color, height: 5)
-                .opacity(pct == nil ? 0 : 1)
+            bar().frame(height: 5)
             Text(reading).fontWeight(.medium).lineLimit(1).minimumScaleFactor(0.85)
                 .frame(width: 116, alignment: .trailing)
         }

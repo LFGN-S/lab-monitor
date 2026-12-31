@@ -384,10 +384,16 @@ def gpu_usage(rows):
     return {"gpuSlots": sorted(slots), "gpuMiB": mib if slots else None}
 
 
-def attach_devices(cards, procs):
+def attach_devices(cards, procs, me):
     for row in procs.values():
         row["devices"] = {}
     for card in cards:
+        # Derive the live owners and the historical reading from the same PID set.
+        owners = gpu_owners(card["processes"], me)
+        card["owners"] = owners
+        card["mine_mib"] = None
+        if owners is not None and all(owner["user"] for owner in owners):
+            card["mine_mib"] = next((o["mib"] for o in owners if o["user"] == me), 0)
         for item in card["processes"] or ():
             if row := procs.get(item["pid"]):
                 row["devices"][card["uuid"]] = dict(index=card["index"], mib=item["used_mib"])
@@ -728,7 +734,7 @@ def parse_probe_output(
     disk = parse_disk(sections, meta, threshold)
     procs, curr_ticks = parse_processes(sections, meta, me, now_s, uptime_s, total_cores, prev_ticks, interval_s)
     cards = parse_gpus(sections, procs)
-    attach_devices(cards, procs)
+    attach_devices(cards, procs, me)
     # Tick deltas and lifetime averages (new PIDs) can together exceed host
     # activity. Apply one factor to all CPU amounts, never scaling them up.
     # Keep the stall check on measured activity, independent of attribution.
@@ -919,7 +925,7 @@ class LabMonitorService:
         runs = {w["pid"]: w["runID"] for w in snap["workflows"] if "runID" in w}
         me = snap["user"]
         for card in snap["gpus"]:
-            card["owners"] = gpu_owners(card.pop("processes", None), me)
+            card.pop("processes", None)
 
         # Group the whole inventory before choosing a short dashboard preview.
         # Only the current Tasks view requests personal commands over the pipe.
@@ -1040,7 +1046,8 @@ class LabMonitorService:
                 {
                     "timestamp": ts,
                     "gpus": [{"index": j, "uuid": "GPU-" + chr(97+j), "util_pct": round(45+40*math.sin(i/6+j*2)),
-                              "used_mib": 1024*(10+6*j+4*math.cos(i/8+j)),
+                              "used_mib": 1024*(10+6*j+4*math.cos(i/8+j)), "total_mib": 49140,
+                              "mine_mib": 1024*(3+2*math.cos(i/6)) if j == 0 and 4 < i < 100 else 0,
                               "temp_c": 55+12*math.sin(i/6+j*2), "watts": 160+60*math.sin(i/6+j*2)} for j in (0,1)],
                     "cpu": {"total_cores": 96, "mine_cores": round(mine, 2), "others_cores": round(others, 2)},
                     "memory": {"total_gb": 512.0, "mine_gb": round(mem_mine, 1), "used_gb": round(mem_mine + mem_others, 1)},
@@ -1213,7 +1220,7 @@ class LabMonitorService:
         for p in rows:
             p.setdefault("user", me)
             p.update(stamp="demo", stat="R")
-        attach_devices(snap["gpus"], {p["pid"]: p for p in rows})
+        attach_devices(snap["gpus"], {p["pid"]: p for p in rows}, me)
         rows.append(dict(pid=28777, user=me, short_cmd="bash wait.sh", args="bash wait.sh",
                          cores=0, rss_gb=0.004, etimes=2700, stamp="demo", stat="S", devices={}))
         snap["users"] = user_summaries(rows, me)

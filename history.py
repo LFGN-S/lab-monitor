@@ -29,7 +29,7 @@ INDEXES = (HOUR, FINE)
 ARCHIVE_STEPS = {"compact5": 300, "compact15": 900}
 BASE = ("total_cores", "mine_cores", "others_cores", "total_used_cores", "mem_total_gb",
         "mem_mine_gb", "mem_used_gb", "disk_free_gb", "load_1m")
-GPU = ("pct", "gib", "capacity", "temp", "watts")
+GPU = ("pct", "gib", "capacity", "temp", "watts", "mine_gib")
 PLOT = ("mine_cores", "total_used_cores", "mem_mine_gb", "mem_used_gb", "disk_free_gb", "load_1m")
 
 
@@ -95,7 +95,7 @@ def raw_records(db, start, end):
     samples = db.execute("""SELECT ts,interval_s,total_cores,mine_cores,others_cores,
         mem_total_gb,mem_mine_gb,mem_used_gb,disk_free_gb,load_1m,disk_valid
         FROM samples WHERE ts>=? AND ts<? ORDER BY ts""", (start, end))
-    devices = iter(db.execute("""SELECT ts,uuid,card,util,mib,total,temp,watts
+    devices = iter(db.execute("""SELECT ts,uuid,card,util,mib,total,temp,watts,mine_mib
         FROM devices WHERE ts>=? AND ts<? ORDER BY ts,uuid""", (start, end)))
     device = next(devices, None)
     for ts, interval, cores, mine, others, mem, rss, used, disk, load, valid in samples:
@@ -105,11 +105,11 @@ def raw_records(db, start, end):
         cards = {}
         while device is not None and device[0] <= ts:
             if device[0] == ts:
-                _, uid, index, util, mib, total, temp, watts = device
+                _, uid, index, *readings = device
                 cards[uid] = index
-                for field, val in zip(GPU, (util, mib, total, temp, watts)):
+                for field, val in zip(GPU, readings, strict=True):
                     if val is not None:
-                        if field in ("gib", "capacity"):
+                        if field in ("gib", "mine_gib", "capacity"):
                             val /= 1024
                         metrics[uid + "_" + field] = [val, val, val, 1]
             device = next(devices, None)
@@ -291,7 +291,7 @@ def chart_data(blocks, start, end, step, *, disk_only=False):
         pt.setdefault("disk_free_gb", None)
         for uid in (() if disk_only else b.cards):
             metrics = {}
-            for suffix in ("pct", "gib", "temp", "watts"):
+            for suffix in ("pct", "gib", "mine_gib", "temp", "watts"):
                 stats = b.metrics.get(uid + "_" + suffix)
                 metrics[suffix] = stats[1]/stats[3] if stats else None
             pt["devices"][uid] = metrics
@@ -335,7 +335,7 @@ class HistoryStore:
                     mem_mine_gb REAL NOT NULL, mem_used_gb REAL NOT NULL, disk_free_gb REAL,
                     load_1m REAL NOT NULL, interval_s INTEGER NOT NULL, disk_valid INTEGER NOT NULL)""")
                 conn.execute("""CREATE TABLE devices (
-                    ts REAL, uuid TEXT, card INTEGER, util REAL, mib REAL, total REAL, temp REAL, watts REAL,
+                    ts REAL, uuid TEXT, card INTEGER, util REAL, mib REAL, total REAL, temp REAL, watts REAL, mine_mib REAL,
                     PRIMARY KEY(ts, uuid))""")
                 conn.execute("CREATE TABLE kv_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 conn.execute("""CREATE TABLE history_blocks (
@@ -350,8 +350,8 @@ class HistoryStore:
                 conn.execute("CREATE TABLE clock_conflicts (ts REAL NOT NULL,payload BLOB NOT NULL)")
                 conn.execute("CREATE INDEX workflow_status ON workflow_results(status,ended)")
                 conn.execute("CREATE INDEX workflow_errors ON workflow_results(ended) WHERE error_summary IS NOT NULL")
-                conn.execute("PRAGMA user_version=4")
-            elif version != 4:
+                conn.execute("PRAGMA user_version=5")
+            elif version != 5:
                 raise sqlite3.DatabaseError("Unsupported history schema")
             latest = conn.execute("SELECT MAX(ts) FROM samples").fetchone()[0]
             self._latest_ts = latest or 0
@@ -396,9 +396,10 @@ class HistoryStore:
                     )
                     conn.execute("DELETE FROM devices WHERE ts=?", (snap["timestamp"],))
                     for g in snap.get("gpus", []):
-                        conn.execute("INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        conn.execute("INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             (snap["timestamp"], g["uuid"], g["index"],
-                             g.get("util_pct"), g.get("used_mib"), g.get("total_mib"), g.get("temp_c"), g.get("watts")))
+                             g.get("util_pct"), g.get("used_mib"), g.get("total_mib"), g.get("temp_c"), g.get("watts"),
+                             g.get("mine_mib")))
                     if finished:
                         add_results(conn, finished)
                     if runs_key:
@@ -639,7 +640,7 @@ def export_resources(db, writer, start, end):
         header.extend(key.replace("_gb","_gib") + suffix for suffix in suffixes)
     for card in slots:
         header.append(f"gpu_{card}_uuid")
-        for key in ("util_pct", "used_gib", "total_gib", "temp_c", "watts"):
+        for key in ("util_pct", "used_gib", "total_gib", "temp_c", "watts", "mine_gib"):
             header.extend(f"gpu_{card}_{key}" + suffix for suffix in suffixes)
     writer.writerow(header)
 

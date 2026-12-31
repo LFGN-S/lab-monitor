@@ -183,6 +183,82 @@ struct CapacityBar: View {
     }
 }
 
+// Usage is device-wide. Only reported compute VRAM has an owner.
+struct GPUQuickStats: View {
+    let title: String
+    let utilization, used, total, mine, temperature: Double?
+    let tile, selected, zh: Bool
+
+    static func grid<Rows: View>(count: Int, width: CGFloat, zh: Bool,
+                                 @ViewBuilder rows: @escaping (Bool) -> Rows) -> some View {
+        let columns = count <= 4 && width >= CGFloat(count) * 216 ? count : 1
+        let tile = columns > 1 || width < 630
+        return NativeCard(padding: 4) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: columns), spacing: 2) {
+                if !tile {
+                    HStack(spacing: 16) {
+                        Text("GPU").frame(width: 88, alignment: .leading)
+                        Text(zh ? "利用率" : "Utilization").frame(maxWidth: .infinity, alignment: .leading)
+                        Text(zh ? "显存" : "VRAM").frame(maxWidth: .infinity, alignment: .leading)
+                        Text(zh ? "温度" : "Temp").frame(width: 60, alignment: .trailing)
+                    }
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(LFGN.label)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                }
+                rows(tile)
+            }
+        }
+    }
+
+    var body: some View {
+        let load = HStack(spacing: 8) {
+            ResourceBar(percent: utilization ?? 0, color: LFGN.secondary, height: 5)
+                .opacity(utilization == nil ? 0 : 1)
+            Text(Fmt.pct(utilization)).frame(width: 45, alignment: .trailing)
+        }
+        let memory = HStack(spacing: 8) {
+            VRAMBar(used: used, total: total, mine: mine, zh: zh)
+            Text(Fmt.mib(used) + " / " + Fmt.mib(total))
+                .frame(width: tile ? nil : 126, alignment: .trailing)
+        }
+        let name = Text(title).fontWeight(.semibold).foregroundStyle(selected ? LFGN.ink : LFGN.secondary)
+        let temp = Text(temperature.map { Fmt.cores($0) + " °C" } ?? "—").foregroundStyle(LFGN.label)
+        Group {
+            if tile {
+                VStack(spacing: 6) {
+                    HStack { name; Spacer(); temp }
+                    load
+                    memory
+                }
+            } else {
+                HStack(spacing: 16) {
+                    name.frame(width: 88, alignment: .leading)
+                    load.frame(minWidth: 0, maxWidth: .infinity)
+                    memory.frame(minWidth: 0, maxWidth: .infinity)
+                    temp.frame(width: 60, alignment: .trailing)
+                }
+            }
+        }
+        .font(.system(size: 12).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.85)
+        .padding(.horizontal, 12).padding(.vertical, tile ? 11 : 7)
+        .background(selected ? LFGN.selection.opacity(0.45) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+    }
+}
+
+struct VRAMBar: View {
+    let used, total, mine: Double?
+    let zh: Bool
+
+    var body: some View {
+        if let used, let total, total > 0 {
+            CapacityBar(usage: UsageSplit(usedPercent: 100 * used / total, personal: mine, total: total),
+                        personalLabel: zh ? "我的计算显存" : "My compute VRAM", zh: zh)
+        } else {
+            Color.clear.frame(height: 15)
+        }
+    }
+}
+
 // Focus the reading area before its buttons. Keeping keyboard focus in the
 // presentation lets Escape close just the innermost popover.
 struct InspectorFocus: ViewModifier {

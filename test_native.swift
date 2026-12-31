@@ -80,10 +80,29 @@ enum NativeChecks {
         let devices = try JSONDecoder().decode([GPUMetrics].self, from: Data("""
         [{"index":0,"name":"GPU","util_pct":0,"used_mib":32000,"total_mib":32000},
          {"index":1,"name":"GPU","used_mib":0,"total_mib":32000},
-         {"index":2,"name":"GPU","used_mib":0}]
+         {"index":2,"uuid":"c","name":"GPU","used_mib":0},
+         {"index":3,"uuid":"d","name":"GPU","util_pct":0,"used_mib":2048,"mine_mib":2048}]
         """.utf8))
-        precondition(devices[0].utilPct == 0 && devices[0].vramPct == 100)
-        precondition(devices[1].vramPct == 0 && devices[2].vramPct == nil)
+        precondition(devices[0].utilPct == 0 && devices[0].usedMib == devices[0].totalMib)
+        precondition(devices[1].usedMib == 0 && devices[2].totalMib == nil)
+        precondition(Fmt.trend(15.0 / 1024) == "0.015" && Fmt.trend(0) == "0")
+        let gpuPayload = #"""
+        {"start":0,"end":62,"stats":{},"cards":{"b":1,"a":0,"c":2,"d":3},
+         "points":[{"ts":1,"devices":{"a":{"gib":3}}},
+                   {"ts":61,"devices":{"a":{"gib":3,"mine_gib":0,"pct":91},"b":{"pct":60},
+                                        "c":{"mine_gib":1,"pct":4},"d":{"pct":0}},
+                    "bands":{"c_mine_gib":[0.25,1.75]}}]}
+        """#
+        let gpuPlot = try JSONDecoder().decode(HistoryResponse.self, from: Data(gpuPayload.utf8))
+        precondition(gpuPlot.series["a_mine_gib"]?[0] == nil && gpuPlot.latest("a_mine_gib") == 0)
+        precondition(gpuPlot.series["c_mine_gib"]?[1]?.high == 1.75)
+        precondition(gpuPlot.deviceIDs == ["a","b","c","d"])
+        precondition(gpuPlot.comparison(preferred: []) == ["c","a"])
+        precondition(gpuPlot.comparison(preferred: [], live: devices) == ["d","a"])
+        precondition(gpuPlot.comparison(preferred: ["d","b"]) == ["d","b"])
+        precondition(gpuPlot.comparison(preferred: ["gone","b"]) == ["c","b"])
+        precondition(gpuPlot.comparison(preferred: ["a","gone"]) == ["a","c"])
+        precondition(plot.comparison(preferred: ["d","b"]) == ["sample"])
         let processes = try JSONDecoder().decode(WorkerMessage.self, from: Data(#"""
         {"processes":[
           {"pid":9,"stamp":"a:1","args":"index job","short_cmd":"index","workflow":"100-start-a",

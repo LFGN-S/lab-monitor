@@ -155,8 +155,14 @@ class TestLabMonitor(unittest.TestCase):
             return server.parse_probe_output(sample, "demo", {}, None)[0]["gpus"]
         self.assertEqual(cards(SAMPLE_PROBE_T1), [])
         self.assertIsNone(cards(raw)[0]["processes"])
+        self.assertIsNone(cards(raw)[0]["mine_mib"])
+        mine, other = cards(raw + "===GPU_APPS===\nGPU-A, 1001, 3\nGPU-A, 1001, 3\nGPU-B, 2000, 1024\n")
+        self.assertEqual((mine["mine_mib"], other["mine_mib"]), (3, 0))
+        self.assertIsNone(cards(raw + "===GPU_APPS===\nGPU-A, 1001, [N/A]\n")[0]["mine_mib"])
         idle, busy = cards(raw + "===GPU_APPS===\nGPU-B, 1001, 8000\nGPU-B, 3999, [N/A]\n")
         self.assertEqual(idle["processes"], [])
+        self.assertEqual(idle["mine_mib"], 0)
+        self.assertIsNone(busy["mine_mib"])
         self.assertEqual(idle["util_pct"], 0)
         self.assertIsNone(busy["watts"])
         self.assertEqual(busy["processes"][0]["user"], "demo")
@@ -316,6 +322,33 @@ Finished jobid: 13 (Rule: compute)
             self.assertEqual(hist["stats"]["card0_gib"][0], 2)
             self.assertIn(None, [p["devices"].get("card0", {}).get("pct") for p in hist["points"]])
             self.assertIn(99, [p["devices"].get("card0", {}).get("pct") for p in hist["points"]])
+
+    def test_personal_vram_across_gaps_compaction_and_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = history.HistoryStore(root/"gpu.db", 60, 1, "compact5")
+            snap = server.parse_probe_output(SAMPLE_PROBE_T1, "demo", {}, None)[0]
+            start = int(time.time() // 3600) * 3600 - 48 * 3600
+            for i, mine in enumerate([None, 0, 2048, None, 1024]):
+                snap.update(timestamp=start+60*i, gpus=[dict(index=0, uuid="A", used_mib=4096, mine_mib=mine)])
+                store.insert(snap)
+            store.export(root/"raw.csv", "resources", start, start+300)
+            with (root/"raw.csv").open() as f:
+                self.assertEqual([r["gpu_0_mine_gib"] for r in csv.DictReader(f)], ["", "0.0", "2.0", "", "1.0"])
+            snap.update(timestamp=time.time(), gpus=[dict(index=0, uuid="B", used_mib=4096, mine_mib=512)])
+            store.insert(snap)
+            result = store.trends(72, 60)
+            self.assertEqual(result["stats"]["A_mine_gib"], [0,1,2])
+            self.assertEqual(result["stats"]["B_mine_gib"], [0.5]*3)
+            self.assertEqual(result["stats"]["A_gib"], [4]*3)
+            points = [p for p in result["points"] if "A" in p["devices"]]
+            self.assertEqual([p["devices"]["A"]["mine_gib"] for p in points], [None,1,None,1])
+            self.assertEqual(points[1]["bands"]["A_mine_gib"], [0,2])
+            store.export(root/"bins.csv", "resources", start, start+300)
+            with (root/"bins.csv").open() as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([r["gpu_0_mine_gib_valid"] for r in rows], ["","2","","1"])
+            self.assertEqual(rows[1]["gpu_0_mine_gib_max"], "2.0")
 
     def test_history_and_workflow_outcomes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -510,6 +543,9 @@ GPU-y, 4100, 4200
             svc._record(snap)
             svc._publish(snap,rows,1)
             first, second = snap["gpus"]
+            with sqlite3.connect(svc.store.db_path) as db:
+                self.assertEqual(db.execute("SELECT mine_mib FROM devices ORDER BY card").fetchall(), [(4224,), (None,)])
+            db.close()
             self.assertEqual(first["owners"], [dict(user="demo", mib=4224), dict(user="user3", mib=2000)])
             self.assertEqual(second["owners"], [dict(user="demo", mib=800), dict(user="user3", mib=4200), dict(user=None, mib=None)])
             self.assertNotIn("processes", first)
@@ -929,13 +965,13 @@ server.main()"""
             db = Path(tmp)/"fresh.db"
             self.assertEqual(server.HistoryStore(db).count(), 0)
             with sqlite3.connect(db) as conn:
-                self.assertEqual(conn.execute("pragma user_version").fetchone(), (4,))
-                conn.execute("PRAGMA user_version=5")
+                self.assertEqual(conn.execute("pragma user_version").fetchone(), (5,))
+                conn.execute("PRAGMA user_version=6")
             conn.close()
             with self.assertRaises(sqlite3.DatabaseError):
                 server.HistoryStore(db)
             with sqlite3.connect(db) as conn:
-                self.assertEqual(conn.execute("pragma user_version").fetchone(), (5,))
+                self.assertEqual(conn.execute("pragma user_version").fetchone(), (6,))
             conn.close()
 
     def test_nested_workflows_and_cycle(self):

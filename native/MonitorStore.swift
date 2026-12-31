@@ -219,6 +219,23 @@ final class MonitorStore {
     private var pendingHistory: (id: UUID, key: PlotKey?)?
     @ObservationIgnored private var pixels = 480
     private(set) var plot: HistoryResponse?
+    private(set) var gpuPair: [String] = []
+    private var gpuKey: String? { profile.map { "lm.gpuPair." + $0.id.uuidString } }
+
+    private func chooseGPUs(_ data: HistoryResponse?) {
+        guard gpuPair.isEmpty, let data, data.cards.count > 2, let devices = snapshot?.gpus else { return }
+        gpuPair = data.comparison(preferred: [], live: devices)
+    }
+
+    func compareGPU(_ id: String, at slot: Int) {
+        guard let plot, plot.cards[id] != nil else { return }
+        var pair = plot.comparison(preferred: gpuPair)
+        guard pair.indices.contains(slot) else { return }
+        if let i = pair.firstIndex(of: id) { pair.swapAt(i, slot) }
+        else { pair[slot] = id }
+        gpuPair = pair
+        if !demoMode, let key = gpuKey { UserDefaults.standard.set(pair, forKey: key) }
+    }
     var loadingHistory: Bool { pendingHistory != nil }
     private(set) var workflowPage: WorkflowPage?
     private(set) var recentWorkflows: [RecentWorkflow] = []
@@ -402,6 +419,7 @@ final class MonitorStore {
         var next = preferences
         next.removeProfile(id)
         guard save(next) else { return false }
+        UserDefaults.standard.removeObject(forKey: "lm.gpuPair." + id.uuidString)
         if deleteHistory {
             let db = folder.appendingPathComponent("history/\(id.uuidString.lowercased()).db")
             var removed = Worker.drain(profileID: id)
@@ -430,6 +448,9 @@ final class MonitorStore {
         worker?.close()
         worker = nil
         state = nil
+        gpuPair = []
+        if !demoMode, let key = gpuKey, let pair = UserDefaults.standard.stringArray(forKey: key),
+           pair.count == 2, pair[0] != pair[1] { gpuPair = pair }
         staleByClock = false
         searchTask?.cancel()
         processRequest = nil
@@ -512,6 +533,7 @@ final class MonitorStore {
         }
         if let data = msg.state {
             state = data
+            if selectedSection == .trends { chooseGPUs(plot) }
             checkFreshness()
             isConnecting = false
             if msg.sampled == true { isRefreshing = false }
@@ -539,6 +561,7 @@ final class MonitorStore {
             historyError = msg.historyError
             if selectedSection == .overview { lastCompleted = msg.lastCompleted }
             if let data = msg.history, let key = pending.key {
+                chooseGPUs(data)
                 plots[key.window] = (key, data)
                 plot = data
             }
