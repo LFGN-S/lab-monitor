@@ -77,6 +77,7 @@ struct MainContentView: View {
                         Label(store.zh ? "刷新" : "Refresh", systemImage: "arrow.clockwise")
                     }
                 }
+                .modifier(ClickPointer())
                 .disabled(store.isRefreshing || store.profile == nil || store.isConnecting)
                 .help(store.zh ? "立即采样刷新 (⌘R)" : "Refresh telemetry now (⌘R)")
             }
@@ -132,7 +133,7 @@ struct MainContentView: View {
                             .background(selected ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InteractiveStyle())
                     .focused($focusedSection, equals: section)
                     .focusEffectDisabled()
                     .accessibilityAddTraits(selected ? .isSelected : [])
@@ -215,7 +216,7 @@ struct MainContentView: View {
                     Label(store.profile?.title ?? (zh ? "服务器" : "Servers"), systemImage: "server.rack")
                         .lineLimit(1)
                 }
-                .menuStyle(.borderlessButton).menuIndicator(.visible).focusEffectDisabled()
+                .menuStyle(.borderlessButton).modifier(ClickPointer()).menuIndicator(.visible).focusEffectDisabled()
                 .font(.system(size: 14, weight: .semibold))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text(store.snapshot.map { "\($0.user)@\($0.hostname)" } ?? store.profile?.host ?? "—")
@@ -224,7 +225,7 @@ struct MainContentView: View {
             Button { store.openSettings?(.general) } label: {
                 Image(systemName: "gearshape").font(.system(size: 16))
                     .foregroundStyle(LFGN.secondary).frame(width: 28, height: 28)
-            }.buttonStyle(.plain).help(zh ? "设置 (⌘,)" : "Settings (⌘,)")
+            }.buttonStyle(InteractiveStyle()).help(zh ? "设置 (⌘,)" : "Settings (⌘,)")
                 .accessibilityLabel(zh ? "设置" : "Settings")
         }.padding(.horizontal, 18).padding(.vertical, 16)
     }

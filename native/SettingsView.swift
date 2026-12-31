@@ -283,7 +283,7 @@ struct SettingsView: View {
                             }.padding(10).frame(minHeight: 41)
                                 .background(draft.id == server.id ? LFGN.selection : .clear, in: RoundedRectangle(cornerRadius: 7))
                                 .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(InteractiveStyle())
                     }
                 }
             }
@@ -682,7 +682,7 @@ struct ArchivePanel: View {
                     .background((canDelete ? LFGN.danger : LFGN.controlLine).opacity(0.09),
                                 in: RoundedRectangle(cornerRadius: 6))
             }
-            .buttonStyle(.plain).disabled(!canDelete)
+            .buttonStyle(InteractiveStyle()).disabled(!canDelete)
         }
     }
 

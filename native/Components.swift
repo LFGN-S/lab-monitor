@@ -97,6 +97,62 @@ struct NativeCard<Content: View>: View {
     }
 }
 
+// Only cards get a tinted hover surface. Text links keep their original background.
+struct InteractiveStyle: ButtonStyle {
+    let card: Bool
+    let disclosure: Bool
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovered = false
+
+    init(card: Bool = false, disclosure: Bool = false) {
+        self.card = card
+        self.disclosure = disclosure
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        let active = card && enabled && (hovered || configuration.isPressed)
+        Group {
+            if disclosure {
+                HStack(spacing: 12) {
+                    configuration.label.foregroundStyle(LFGN.ink)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(active ? LFGN.series : LFGN.controlLine)
+                        .accessibilityHidden(true)
+                }.padding(14)
+            } else {
+                configuration.label
+            }
+        }
+        .overlay {
+            if active {
+                let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+                shape.fill(LFGN.series.opacity(configuration.isPressed ? 0.13 : 0.065))
+                    .overlay { shape.strokeBorder(LFGN.series.opacity(0.55), lineWidth: 1) }
+                    .allowsHitTesting(false)
+            }
+        }
+        .opacity(enabled ? (!card && configuration.isPressed ? 0.7 : 1) : 0.45)
+        .contentShape(Rectangle())
+        .onHover { if card { hovered = $0 } }
+        .modifier(ClickPointer())
+    }
+}
+
+struct ClickPointer: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content.pointerStyle(enabled ? .link : nil)
+        } else {
+            content.onHover { inside in
+                if enabled { (inside ? NSCursor.pointingHand : NSCursor.arrow).set() }
+            }
+        }
+    }
+}
+
 // MARK: - Quiet Status Indicator (Dot + Text, no loud pill fill)
 
 struct StatusIndicator: View {
@@ -314,7 +370,7 @@ struct MonitorSearchField: View {
                 }.accessibilityLabel(zh ? "清除搜索" : "Clear search")
             }
         }
-        .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(LFGN.label)
+        .buttonStyle(InteractiveStyle()).font(.system(size: 13)).foregroundStyle(LFGN.label)
         .padding(.horizontal, 7).frame(minWidth: 132, idealWidth: 170, maxWidth: 170, minHeight: 28)
         .background(LFGN.surface, in: RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6)
@@ -352,7 +408,7 @@ struct WorkflowHeading: View {
             .foregroundStyle(LFGN.warning)
             .padding(.horizontal, 8).frame(height: 24)
             .background(LFGN.warning.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
-        }.buttonStyle(.plain).fixedSize().help(hint).accessibilityHint(hint)
+        }.buttonStyle(InteractiveStyle()).fixedSize().help(hint).accessibilityHint(hint)
     }
 
     var body: some View {
@@ -558,7 +614,7 @@ struct MonitorPicker<Value: Hashable>: View {
                     .background(active ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveStyle())
                 .focused($focusedOption, equals: option.0)
                 .focusEffectDisabled()
                 .overlay {

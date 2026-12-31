@@ -120,6 +120,7 @@ struct TrendRangePicker: View {
                 }
             }.frame(minHeight: 23)
         }
+        .modifier(ClickPointer())
         .help(zh ? "自定义日期范围" : "Custom dates")
         .accessibilityLabel(zh ? "自定义日期范围" : "Custom dates")
         .popover(isPresented: $showDates) {
@@ -151,8 +152,15 @@ struct TrendRangePicker: View {
     }
 }
 
-private struct SensorSelection: Equatable {
-    let device, metric: String
+private extension View {
+    func trendAnchor(_ target: TrendTarget, highlight: TrendTarget?) -> some View {
+        overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(LFGN.series, lineWidth: 1)
+                .opacity(highlight == target ? 0.60 : 0)
+                .allowsHitTesting(false)
+        }.id(target)
+    }
 }
 
 struct TrendsView: View {
@@ -161,7 +169,13 @@ struct TrendsView: View {
     private let contentLimit: CGFloat = 1280
     private let columnGap: CGFloat = 14
     @State private var cursor = TrendCursor()
-    @State private var sensor: SensorSelection?
+    @State private var sensor: String?
+    @State private var highlight: TrendTarget?
+    @State private var didReveal = false
+
+    private var destination: TrendTarget? {
+        store.plot?.points.isEmpty == false ? store.trendTarget : nil
+    }
     private var zh: Bool { store.zh }
 
     @ViewBuilder private var heading: some View {
@@ -203,9 +217,13 @@ struct TrendsView: View {
                             .frame(maxWidth: contentLimit)
                             .padding(.bottom, 20)
                     }
-                    .onChange(of: sensor) { _, selection in
-                        // No anchor: reveal only the clipped part of the tapped device.
-                        if let selection { scroll.scrollTo(selection.device) }
+                    .task(id: destination) {
+                        guard let target = destination, !didReveal else { highlight = nil; return }
+                        didReveal = true
+                        highlight = target
+                        scroll.scrollTo(target, anchor: .center)
+                        do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
+                        withAnimation(.easeOut(duration: 0.22)) { highlight = nil }
                     }
                 }
             }
@@ -232,8 +250,8 @@ struct TrendsView: View {
         }
     }
 
-    // Only shrink the plots when both rows are visible. Expansion scrolls without resizing the host charts.
-    private func plotHeights(columns: Int, devices: Int, room: CGFloat) -> (host: CGFloat, gpu: CGFloat, sensor: CGFloat) {
+    // Decide the layout before a click. Short or stacked cards share a fixed plot area.
+    private func plotHeights(columns: Int, devices: Int, room: CGFloat) -> (host: CGFloat, gpu: CGFloat, sensor: CGFloat?) {
         let card = (min(width, contentLimit) - columnGap * CGFloat(columns - 1)) / CGFloat(columns)
         let ideal = (card - 2 * TrendCard.inset - TrendScale.axisWidth) / 1.62 + TrendScale.axisHeight
         var host = min(columns == 3 ? 248 : 205, ideal.rounded()) + TrendCard.overhead
@@ -241,31 +259,33 @@ struct TrendsView: View {
             host = max(258, min(host, floor((room - 36) / 1.87)))
         }
         let gpu = max(246, (host * 0.87).rounded())
-        // Reuse the space freed by moving the time labels below the sensor.
-        let available = room - host - gpu - 36 + TrendScale.timeHeight - 8
-        let sensor = columns == 3 ? min(110, max(78, floor(available) - 2)) : 110
-        return (host - TrendCard.overhead, gpu, sensor)
+        let available = floor(room - host - gpu - 36 - 8) - 2
+        let below = columns == 3 && devices <= 2 && available >= 72
+        return (host - TrendCard.overhead, below ? gpu : max(300, gpu), below ? min(110, available) : nil)
     }
 
     @ViewBuilder private func charts(_ data: HistoryResponse, height: CGFloat) -> some View {
         let columns = monitorColumns(width).count
         let row = columns == 1 ? AnyLayout(VStackLayout(spacing: columnGap)) :
                                  AnyLayout(HStackLayout(alignment: .top, spacing: columnGap))
-        let group = data.comparison(preferred: store.gpuPair)
+        let group = store.displayedGPUs(data)
         let hasLoad = data.stats["load_1m"] != nil
-        let heights = plotHeights(columns: columns, devices: group.count, room: height)
+        let heights = plotHeights(columns: columns, devices: data.cards.count, room: height)
 
         let load = TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "系统负载（1 分钟）" : "System load (1 min)",
                              primary: "load_1m", primaryLabel: zh ? "负载" : "Load", plotHeight: heights.host)
+            .trendAnchor(.load, highlight: highlight)
         row {
             TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "CPU（核）" : "CPU (cores)",
                       primary: "mine_cores", primaryLabel: zh ? "我的" : "Mine",
                       secondary: "total_used_cores", secondaryLabel: zh ? "总占用" : "Total",
                       capacity: data.capacities["total_cores"] ?? Double(store.snapshot?.cpu.totalCores ?? 0),
                       plotHeight: heights.host)
+                .trendAnchor(.cpu, highlight: highlight)
             TrendCard(data: data, cursor: cursor, zh: zh, title: zh ? "内存（GiB）" : "Memory (GiB)",
                       primary: "mem_mine_gb", primaryLabel: zh ? "我的 RSS" : "My RSS",
                       secondary: "mem_used_gb", secondaryLabel: zh ? "总占用" : "Total", plotHeight: heights.host)
+                .trendAnchor(.memory, highlight: highlight)
             if hasLoad && columns != 2 { load }
         }
         if hasLoad && columns == 2 { load }
@@ -274,7 +294,8 @@ struct TrendsView: View {
         }
         if !group.isEmpty {
             GPUTrends(store: store, data: data, cursor: cursor, width: min(width, contentLimit),
-                      height: heights.gpu, sensorHeight: heights.sensor, gap: columnGap, group: group, sensor: $sensor)
+                      height: heights.gpu, gap: columnGap, sensorHeight: heights.sensor,
+                      group: group, highlight: highlight, sensor: $sensor)
         }
     }
 }
@@ -283,9 +304,11 @@ private struct GPUTrends: View {
     let store: MonitorStore
     let data: HistoryResponse
     let cursor: TrendCursor
-    let width, height, sensorHeight, gap: CGFloat
+    let width, height, gap: CGFloat
+    let sensorHeight: CGFloat?
     let group: [String]
-    @Binding var sensor: SensorSelection?
+    let highlight: TrendTarget?
+    @Binding var sensor: String?
 
     private var zh: Bool { store.zh }
     private var paired: Bool { group.count == 2 && width >= 880 }
@@ -314,7 +337,7 @@ private struct GPUTrends: View {
                                          capacity: group.compactMap(capacity).max())
         layout {
             ForEach(group, id: \.self) { id in
-                card(id, range: range).id(id)
+                card(id, range: range).trendAnchor(.gpu(id), highlight: highlight)
             }
         }
     }
@@ -333,7 +356,7 @@ private struct GPUTrends: View {
                                   selected: selected, zh: zh)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveStyle(card: tile))
                 .help(selected ? (zh ? "交换对比位置" : "Swap comparison slots") :
                         (zh ? "加入对比" : "Compare with first device"))
                 .contextMenu {
@@ -359,7 +382,7 @@ private struct GPUTrends: View {
                     Button(label(other)) { select(other, at: slot) }.disabled(other == id)
                 }
             } label: { name }
-            .menuStyle(.borderlessButton).fixedSize()
+            .menuStyle(.borderlessButton).fixedSize().modifier(ClickPointer())
         } else { name }
     }
 
@@ -373,13 +396,16 @@ private struct GPUTrends: View {
         let tempPresent = group.contains { data.stats[$0 + "_temp"] != nil }
         let powerPresent = group.contains { data.stats[$0 + "_watts"] != nil }
         let sensors = tempPresent || powerPresent
-        let plotRoom = height - 2 * TrendCard.inset - 19 - 8 - (sensors ? 42 : 0)
+        let expanded = sensor.flatMap { key in (key == "_temp" ? tempPresent : powerPresent) ? key : nil }
         let axis = TrendScale.timeHeight
-        let plot = sideBySide ? plotRoom - 18 - axis : max(43, floor((plotRoom - 2 * 18 - 8 - axis) / 2))
-        let expanded = sensor.flatMap { selection in
-            (selection.metric == "_temp" ? tempPresent : powerPresent) ? selection.metric : nil
-        }
         let showTime = expanded == nil
+        // The toolbar stays at the same coordinates. In a tight window, put
+        // the extra plot above it and split the existing space between plots.
+        let inline = sensorHeight == nil && !showTime
+        let room = height - 2 * TrendCard.inset - 19 - 8 - (sensors ? 42 : 0) - axis
+        let mainRows: CGFloat = sideBySide ? 1 : 2
+        let rows = mainRows + (inline ? 1 : 0)
+        let plot = (room - mainRows * 18 - (rows - 1) * 8) / rows
         let layout = sideBySide ? AnyLayout(HStackLayout(alignment: .top, spacing: 20))
                                 : AnyLayout(VStackLayout(spacing: 8))
         let pct = TrendStyle(primary: id + "_pct", neutral: true, zh: zh)
@@ -415,7 +441,7 @@ private struct GPUTrends: View {
                         TrendPlot(data: data, cursor: cursor,
                                   scale: TrendScale(0...100, data: data, compact: true, timeAxis: sideBySide && showTime),
                                   style: pct)
-                            .frame(height: plot + (sideBySide && showTime ? axis : 0))
+                            .frame(height: plot + (sideBySide && !inline ? axis : 0))
                     }
                     VStack(spacing: 0) {
                         HStack(spacing: 12) {
@@ -427,21 +453,21 @@ private struct GPUTrends: View {
                         TrendPlot(data: data, cursor: cursor,
                                   scale: TrendScale(range, data: data, compact: true, timeAxis: showTime),
                                   style: memory)
-                            .frame(height: plot + (showTime ? axis : 0))
+                            .frame(height: plot + (inline ? 0 : axis))
                     }
                 }.font(.system(size: 13, weight: .medium))
                 if sensors {
+                    if let expanded, inline {
+                        sensorPlot(id, expanded, height: plot + axis)
+                    }
                     Divider()
                     HStack(spacing: 14) {
                         if tempPresent { sensorButton(id, "_temp", temp, "thermometer.medium") }
                         if tempPresent && powerPresent { Divider().frame(height: 16) }
                         if powerPresent { sensorButton(id, "_watts", power, "bolt") }
                     }.frame(height: 25)
-                    if let sensor = expanded {
-                        let top = sensor == "_temp" ? max(100, ceil(peak(sensor))) : max(25, ceil(peak(sensor) / 25) * 25)
-                        TrendPlot(data: data, cursor: cursor, scale: TrendScale(0...top, data: data, compact: true),
-                                  style: TrendStyle(primary: id + sensor, neutral: true, zh: zh))
-                            .frame(height: sensorHeight)
+                    if let expanded, let sensorHeight {
+                        sensorPlot(id, expanded, height: sensorHeight)
                     }
                 }
             }
@@ -449,44 +475,32 @@ private struct GPUTrends: View {
         }
     }
 
+    private func sensorPlot(_ id: String, _ key: String, height: CGFloat) -> some View {
+        let top = key == "_temp" ? max(100, ceil(peak(key))) : max(25, ceil(peak(key) / 25) * 25)
+        return TrendPlot(data: data, cursor: cursor, scale: TrendScale(0...top, data: data, compact: true),
+                         style: TrendStyle(primary: id + key, neutral: true, zh: zh))
+            .frame(height: height)
+    }
+
     private func sensorButton(_ id: String, _ key: String, _ title: String, _ symbol: String) -> some View {
         Button {
             cursor.clear()
-            sensor = sensor?.metric == key ? nil : SensorSelection(device: id, metric: key)
+            sensor = sensor == key ? nil : key
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: symbol).frame(width: 14)
-                Text(title).foregroundStyle(LFGN.label).fixedSize()
+                    .foregroundStyle(sensor == key ? LFGN.series : LFGN.ink)
+                Text(title).foregroundStyle(sensor == key ? LFGN.series : LFGN.label).fixedSize()
                 Spacer(minLength: 2)
                 TrendReading(data: data, cursor: cursor, key: id + key)
             }
-            .font(.system(size: 12)).padding(.horizontal, 5).frame(height: 25)
+            .font(.system(size: 12)).padding(.horizontal, 5)
+            .frame(minWidth: 0, maxWidth: .infinity).frame(height: 25)
             .contentShape(Rectangle())
         }
-        .buttonStyle(SensorButtonStyle(selected: sensor?.metric == key))
-        .accessibilityValue(sensor?.metric == key ? (zh ? "已展开" : "Expanded") : (zh ? "已折叠" : "Collapsed"))
+        .buttonStyle(InteractiveStyle())
+        .accessibilityValue(sensor == key ? (zh ? "已展开" : "Expanded") : (zh ? "已折叠" : "Collapsed"))
         .help(zh ? "切换趋势图" : "Toggle trend")
-    }
-}
-
-private struct SensorButtonStyle: ButtonStyle {
-    let selected: Bool
-    @State private var hovering = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        let button = configuration.label
-            .background(LFGN.ink.opacity(configuration.isPressed ? 0.10 : hovering ? 0.06 : 0),
-                        in: RoundedRectangle(cornerRadius: 5))
-            .background(selected ? LFGN.selection : Color.clear, in: RoundedRectangle(cornerRadius: 5))
-            .onHover { hovering = $0 }
-        if #available(macOS 15, *) {
-            button.pointerStyle(.link)
-        } else {
-            button.onChange(of: hovering) { _, inside in
-                (inside ? NSCursor.pointingHand : NSCursor.arrow).set()
-            }
-            .onDisappear { if hovering { NSCursor.arrow.set() } }
-        }
     }
 }
 
@@ -706,7 +720,11 @@ private struct StaticCurves: View, Equatable {
             grid.move(to: CGPoint(x: r.minX,y: y))
             grid.addLine(to: CGPoint(x: r.maxX,y: y))
             ctx.stroke(grid, with: .color(LFGN.line), lineWidth: 0.6)
-            let tick = value > 0 && style.primary.hasSuffix("_mine_gib") ? Fmt.vram(value) : Fmt.cores(value)
+            let tick: String
+            if value > 0 && style.primary.hasSuffix("_mine_gib") { tick = Fmt.vram(value) }
+            else if value > 0 && style.primary.hasSuffix("_temp") { tick = Fmt.cores(value) + " °C" }
+            else if value > 0 && style.primary.hasSuffix("_watts") { tick = Fmt.cores(value) + " W" }
+            else { tick = Fmt.cores(value) }
             let label = Text(tick).font(.system(size: scale.compact ? 11 : 12).monospacedDigit()).foregroundColor(LFGN.label)
             ctx.draw(label, at: CGPoint(x: r.minX-6, y: y), anchor: .trailing)
         }
@@ -961,7 +979,7 @@ private struct TrendStats: View {
             Image(systemName: "chart.bar.xaxis").font(.system(size: 13))
                 .frame(width: 24, height: 20).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).foregroundStyle(LFGN.label)
+        .buttonStyle(InteractiveStyle()).foregroundStyle(LFGN.label)
         .help(zh ? "时段统计" : "Range statistics")
         .accessibilityLabel(zh ? "时段统计" : "Range statistics")
         .popover(isPresented: $open) {

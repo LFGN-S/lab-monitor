@@ -97,7 +97,7 @@ struct UsersView: View {
                                     let expanded = inspection.expanded.contains(user.id)
                                     Button { inspection.toggle(user.id, in: ids) } label: {
                                         userRow(user, snap: snap, zh: zh).contentShape(Rectangle())
-                                    }.buttonStyle(.plain)
+                                    }.buttonStyle(InteractiveStyle())
                                         .disabled(user.programs?.isEmpty != false)
                                         .help(processHint(user, zh: zh))
                                         .accessibilityValue(expanded ? (zh ? "已展开" : "Expanded") : (zh ? "已收起" : "Collapsed"))
@@ -174,7 +174,7 @@ struct UsersView: View {
                 if alignment == .leading { Spacer(minLength: 0) }
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(InteractiveStyle())
     }
 
     private func processHint(_ user: UserUsage, zh: Bool) -> String {

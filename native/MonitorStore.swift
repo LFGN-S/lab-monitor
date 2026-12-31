@@ -179,6 +179,10 @@ final class Worker {
     }
 }
 
+enum TrendTarget: Hashable {
+    case cpu, memory, load, gpu(String)
+}
+
 @MainActor
 @Observable
 final class MonitorStore {
@@ -219,6 +223,7 @@ final class MonitorStore {
     private var pendingHistory: (id: UUID, key: PlotKey?)?
     @ObservationIgnored private var pixels = 480
     private(set) var plot: HistoryResponse?
+    private(set) var trendTarget: TrendTarget?
     private(set) var gpuPair: [String] = []
     private var gpuKey: String? { profile.map { "lm.gpuPair." + $0.id.uuidString } }
 
@@ -227,10 +232,25 @@ final class MonitorStore {
         gpuPair = data.comparison(preferred: [], live: devices)
     }
 
+    func openTrend(_ target: TrendTarget?) {
+        trendTarget = target
+        selectedSection = .trends
+    }
+
+    // Visiting a GPU from Overview must not overwrite a saved comparison.
+    func displayedGPUs(_ data: HistoryResponse) -> [String] {
+        var pair = data.comparison(preferred: gpuPair)
+        if case let .gpu(id) = trendTarget, data.cards[id] != nil, !pair.contains(id), pair.count == 2 {
+            pair[1] = id
+        }
+        return pair
+    }
+
     func compareGPU(_ id: String, at slot: Int) {
         guard let plot, plot.cards[id] != nil else { return }
-        var pair = plot.comparison(preferred: gpuPair)
+        var pair = displayedGPUs(plot)
         guard pair.indices.contains(slot) else { return }
+        trendTarget = nil
         if let i = pair.firstIndex(of: id) { pair.swapAt(i, slot) }
         else { pair[slot] = id }
         gpuPair = pair
@@ -269,6 +289,7 @@ final class MonitorStore {
         didSet {
             guard oldValue != selectedSection else { return }
             if selectedSection != .workflows { workflowTarget = nil }
+            if selectedSection != .trends { trendTarget = nil }
             if !demoMode { UserDefaults.standard.set(selectedSection.rawValue, forKey: "lm.section") }
             updatePage()
         }
@@ -448,6 +469,7 @@ final class MonitorStore {
         worker?.close()
         worker = nil
         state = nil
+        trendTarget = nil
         gpuPair = []
         if !demoMode, let key = gpuKey, let pair = UserDefaults.standard.stringArray(forKey: key),
            pair.count == 2, pair[0] != pair[1] { gpuPair = pair }

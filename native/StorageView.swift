@@ -160,7 +160,7 @@ struct StorageView: View {
                 }
             }.font(.system(size: 13)).fixedSize()
         }
-        .buttonStyle(.bordered).controlSize(.regular)
+        .buttonStyle(.bordered).controlSize(.regular).modifier(ClickPointer())
         .disabled(scanning || store.state?.ok != true || store.isStale)
     }
 
@@ -190,21 +190,19 @@ struct StorageView: View {
 
     private func directoryRow(_ entry: DiskScanEntry, total: Double?) -> some View {
         let percent = total.flatMap { $0 > 0 ? entry.gb / $0 * 100 : nil }
-        let leading = (percent ?? 0) > 50
         let share = percent.map { $0 < 0.1 ? "<0.1%" : Fmt.pct($0) } ?? "—"
         // Older scans rounded to hundredths of a GiB before caching.
         let size = entry.gb == 0 ? "<0.01 GiB" : (entry.gb < 1.0/1024 ? "<1 MiB" : Fmt.mib(entry.gb * 1024))
         return HStack(spacing: 12) {
-            Image(systemName: leading ? "folder.fill" : "folder")
-                .foregroundStyle(leading ? LFGN.series : LFGN.controlLine).frame(width: 16)
+            Image(systemName: "folder")
+                .foregroundStyle(LFGN.controlLine).frame(width: 16)
             Text(entry.name).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                 .help(entry.name).frame(maxWidth: .infinity, alignment: .leading)
             Text(size).monospacedDigit().frame(width: 82, alignment: .trailing)
-            Text(share).monospacedDigit().foregroundStyle(leading ? LFGN.series : LFGN.secondary)
+            Text(share).monospacedDigit().foregroundStyle(LFGN.secondary)
                 .frame(width: shareWidth, alignment: .trailing)
         }
-        .font(.system(size: 13, weight: leading ? .semibold : .regular))
+        .font(.system(size: 13))
         .foregroundStyle(LFGN.ink).padding(.horizontal, 16).frame(height: 35)
-        .background(leading ? LFGN.gold.opacity(0.09) : Color.clear)
     }
 }

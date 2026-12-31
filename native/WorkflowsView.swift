@@ -41,19 +41,21 @@ struct WorkflowsView: View {
     }
 
     private var heading: some View {
-        HStack(spacing: width < 500 ? 5 : 10) {
+        HStack(spacing: width < 540 ? 5 : 10) {
             Text(zh ? "任务" : "Tasks")
                 .font(.system(size: 23, design: .serif)).foregroundStyle(LFGN.ink).fixedSize()
             Spacer(minLength: 0)
-            MonitorPicker(selection: $store.taskView, options: TaskView.allCases.map {
-                ($0, width < 500 && !zh && $0 == .history ? "History" : $0.label(zh))
-            })
+            // Keep the optional scope before the two controls shared by both tabs.
             if current, let tasks = store.currentTasks, showAllProcesses || tasks.other.contains(where: { !$0.active }) {
                 processScope(tasks.other.count)
             }
+            MonitorPicker(selection: $store.taskView, options: TaskView.allCases.map {
+                ($0, width < 500 && !zh && $0 == .history ? "History" : $0.label(zh))
+            })
             MonitorSearchField(current ? (zh ? "程序、工作流或 PID" : "Task or PID")
                                        : (zh ? "工作流名称" : "Workflow name"),
                                text: searchText, zh: zh)
+                .frame(width: width < 540 ? 132 : 170)
                 .id(store.taskView)
         }
     }
@@ -122,7 +124,7 @@ struct WorkflowsView: View {
                                     .font(.system(size: 12))
                                     .padding(.trailing, LFGN.sectionInset)
                                     .contentShape(Rectangle())
-                                }.buttonStyle(.plain).foregroundStyle(LFGN.label)
+                                }.buttonStyle(InteractiveStyle()).foregroundStyle(LFGN.label)
                             }.padding(.top, 8)
                             workflowTable(store.recentWorkflows)
                         }
@@ -152,7 +154,10 @@ struct WorkflowsView: View {
             HStack(spacing: 5) {
                 Image(systemName: "list.bullet").fontWeight(.medium)
                 if width >= 610 { Text(zh ? "进程" : "Processes") }
-                if width >= 500 { Text(String(count)).monospacedDigit() }
+                if width >= 500 {
+                    Text(String(count)).monospacedDigit().minimumScaleFactor(0.7)
+                        .frame(width: 26, alignment: .trailing)
+                }
             }
             .font(.system(size: 12)).lineLimit(1)
             .foregroundStyle(showAllProcesses ? LFGN.ink : LFGN.secondary)
@@ -161,7 +166,7 @@ struct WorkflowsView: View {
             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(LFGN.line))
             .contentShape(Rectangle())
         }
-        .fixedSize().buttonStyle(.plain)
+        .fixedSize().buttonStyle(InteractiveStyle())
         .disabled(!query.isEmpty)
         .help(action).accessibilityLabel("\(action) (\(count))")
         .accessibilityAddTraits(showAllProcesses ? .isSelected : [])
@@ -200,7 +205,7 @@ struct WorkflowsView: View {
                         }.font(.system(size: 12).monospacedDigit())
                     }
                 }
-                .buttonStyle(WorkflowLinkStyle())
+                .buttonStyle(InteractiveStyle(card: true, disclosure: true))
                 .accessibilityHint(zh ? "查看工作流详情" : "Show workflow details")
                 if !query.isEmpty && !wf.matches(query) {
                     ProcessTable(rows: members.filter { $0.matches(query) }, width: width, zh: zh)
@@ -233,7 +238,7 @@ struct WorkflowsView: View {
                 .frame(minWidth: 34, minHeight: 26)
                 .background(LFGN.series.opacity(store.taskDates == nil ? 0.07 : 0.14), in: RoundedRectangle(cornerRadius: 6))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(InteractiveStyle())
             .fixedSize()
             .accessibilityLabel(zh ? "筛选日期" : "Filter dates")
             .help(zh ? "筛选日期" : "Filter dates")
@@ -363,25 +368,6 @@ struct WorkflowsView: View {
     }
 }
 
-private struct WorkflowLinkStyle: ButtonStyle {
-    @State private var hovered = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 12) {
-            configuration.label.foregroundStyle(LFGN.ink)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(hovered ? LFGN.series : LFGN.controlLine)
-                .accessibilityHidden(true)
-        }
-        .padding(14)
-        .background(LFGN.series.opacity(configuration.isPressed ? 0.10 : hovered ? 0.05 : 0),
-                    in: RoundedRectangle(cornerRadius: 8))
-        .contentShape(Rectangle())
-        .onHover { hovered = $0 }
-    }
-}
-
 private struct WorkflowProgress: View {
     let wf: WorkflowInfo
     let zh: Bool
@@ -470,7 +456,7 @@ struct WorkflowInspector: View {
                                 .background(LFGN.series.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain).keyboardShortcut(.cancelAction)
+                        .buttonStyle(InteractiveStyle()).keyboardShortcut(.cancelAction)
                         .focused($doneFocused).focusEffectDisabled()
                         .overlay {
                             if doneFocused {
@@ -577,7 +563,7 @@ private struct RuleDetails: View {
                                 DisclosureArrow(open: expanded)
                             }.frame(height: 16).contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(InteractiveStyle())
                         .accessibilityValue(expanded ? (zh ? "已展开" : "Expanded") : (zh ? "已折叠" : "Collapsed"))
                         if expanded {
                             ForEach(names, id: \.self) { name in
@@ -614,7 +600,7 @@ private struct CopyCommand: View {
                 .foregroundStyle(copied == nil ? LFGN.controlLine : LFGN.online)
                 .frame(width: 18, height: 16)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(InteractiveStyle())
         .accessibilityLabel(title).help(title)
         .task(id: copied) {
             guard copied != nil else { return }
@@ -635,7 +621,7 @@ private struct Pagination: View {
             Text("\(page + 1) / \(count)").monospacedDigit()
             Button { select(page + 1) } label: { Image(systemName: "chevron.right").frame(width: 24, height: 26) }
                 .disabled(page + 1 >= count).accessibilityLabel(zh ? "下一页" : "Next page")
-        }.buttonStyle(.borderless).fixedSize().disabled(busy)
+        }.buttonStyle(InteractiveStyle()).fixedSize().disabled(busy)
     }
 }
 
@@ -664,7 +650,7 @@ private struct ProcessTable: View {
                         inspection.refresh([])
                         inspection.toggle(row.id, in: ids)
                     } label: { process(row, gpu: gpu, readingWidth: readingWidth) }
-                        .buttonStyle(.plain)
+                        .buttonStyle(InteractiveStyle())
                         .accessibilityHint(zh ? "查看完整命令" : "Show full command")
                         .popover(isPresented: Binding(get: { inspection.expanded.contains(row.id) }, set: { open in
                             if !open && inspection.expanded.contains(row.id) { inspection.refresh([]) }
@@ -722,7 +708,7 @@ private struct ProcessTable: View {
                 }
             }.foregroundStyle(sort == key ? LFGN.ink : LFGN.label)
                 .frame(width: size, alignment: .trailing).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }.buttonStyle(InteractiveStyle())
     }
 
     private func process(_ p: LiveProcess, gpu: Bool, readingWidth: CGFloat) -> some View {

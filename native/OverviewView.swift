@@ -18,8 +18,8 @@ struct OverviewView: View {
                     let cards = snap.gpus ?? []
                     VStack(alignment: .leading, spacing: 15) {
                         LazyVGrid(columns: columns, spacing: 14) {
-                            cpuCard(snap.cpu)
-                            memoryCard(snap.memory)
+                            trendLink(.cpu, name: "CPU") { cpuCard(snap.cpu) }
+                            trendLink(.memory, name: zh ? "内存" : "Memory") { memoryCard(snap.memory) }
                             if columns.count != 2 { storageLink(snap.disk) }
                         }
                         if columns.count == 2 { storageLink(snap.disk) }
@@ -43,7 +43,9 @@ struct OverviewView: View {
             .foregroundStyle(LFGN.ink)
         let load = snap.loadAvg.map { String(format: "%.2f", $0) }.joined(separator: " / ")
         let updated = reading(zh ? "更新于" : "Updated", Fmt.stamp(snap.timestamp))
-        let demand = reading(zh ? "负载" : "Load", load.isEmpty ? "—" : load)
+        let demand = Button { store.openTrend(.load) } label: {
+            reading(zh ? "负载" : "Load", load.isEmpty ? "—" : load)
+        }.buttonStyle(InteractiveStyle()).help(zh ? "查看负载趋势" : "Show load trends")
         let uptime = reading(zh ? "运行" : "Uptime", Fmt.duration(snap.uptimeS, zh: zh))
         // Choose rows by window width, so a changing digit count cannot move the grid.
         let layout = width < 740 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
@@ -70,6 +72,14 @@ struct OverviewView: View {
     }
 
     // MARK: - Resource cards
+
+    private func trendLink<Content: View>(_ target: TrendTarget?, name: String, card: Bool = true,
+                                           @ViewBuilder content: () -> Content) -> some View {
+        let hint = zh ? "查看\(name)趋势" : "Show \(name) trends"
+        return Button { store.openTrend(target) } label: { content() }
+            .buttonStyle(InteractiveStyle(card: card))
+            .accessibilityHint(hint).help(hint)
+    }
 
     private func resourceCard<Stats: View>(
         _ title: String, value: String, unit: String, total: String,
@@ -154,25 +164,31 @@ struct OverviewView: View {
                     DiskChange(disk: disk, hours: 24, zh: zh)
                 }.contentShape(Rectangle())
             }
-        }.buttonStyle(.plain).help(zh ? "查看存储分析" : "Show storage")
+        }.buttonStyle(InteractiveStyle(card: true)).help(zh ? "查看存储分析" : "Show storage")
     }
 
     // MARK: - GPU devices
 
     @ViewBuilder private func gpuSection(_ cards: [GPUMetrics]) -> some View {
         if let issue = gpuIssue(store.snapshot?.gpuStatus, zh) {
-            NativeCard(padding: inset) { Text(issue).font(.system(size: 13)).foregroundStyle(LFGN.label) }
+            trendLink(nil, name: "GPU") {
+                NativeCard(padding: inset) { Text(issue).font(.system(size: 13)).foregroundStyle(LFGN.label) }
+            }
         } else if cards.count > 2 {
             GPUQuickStats.grid(count: cards.count, width: width, zh: zh) { tile in
                 ForEach(cards) { gpu in
-                    GPUQuickStats(title: "GPU \(gpu.index)", utilization: gpu.utilPct, used: gpu.usedMib,
-                                  total: gpu.totalMib, mine: gpu.mineMib, temperature: gpu.tempC,
-                                  tile: tile, selected: false, zh: zh)
+                    trendLink(gpu.uuid.map(TrendTarget.gpu), name: "GPU \(gpu.index)", card: tile) {
+                        GPUQuickStats(title: "GPU \(gpu.index)", utilization: gpu.utilPct, used: gpu.usedMib,
+                                      total: gpu.totalMib, mine: gpu.mineMib, temperature: gpu.tempC,
+                                      tile: tile, selected: false, zh: zh)
+                    }
                 }
             }
         } else if !cards.isEmpty {
             LazyVGrid(columns: monitorColumns(width, limit: width < 720 ? 1 : min(2, cards.count)), spacing: 14) {
-                ForEach(cards) { gpu in gpuCard(gpu) }
+                ForEach(cards) { gpu in
+                    trendLink(gpu.uuid.map(TrendTarget.gpu), name: "GPU \(gpu.index)") { gpuCard(gpu) }
+                }
             }
         }
     }
@@ -363,21 +379,12 @@ struct OverviewView: View {
         let workflows = snap.prioritizedWorkflows
         let preview = snap.otherPreview ?? []
         let other = snap.otherCount ?? 0
-        let summary = WorkflowSummary(workflows).counts(zh, independent: other)
         let title = (zh ? "独立进程" : "Processes") + (other > preview.count ? "  \(preview.count) / \(other)" : "")
         return VStack(alignment: .leading, spacing: 9) {
-            Button { store.openCurrent() } label: {
-                HStack {
-                    Text(zh ? "我的任务" : "My tasks").font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(LFGN.ink)
-                    Spacer()
-                    Text(summary.isEmpty ? (zh ? "查看全部" : "View all") : summary)
-                        .font(.system(size: 12).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.85)
-                    Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
-                }
-                .padding(.horizontal, LFGN.sectionInset)
-                .foregroundStyle(LFGN.label).contentShape(Rectangle())
-            }.buttonStyle(.plain)
+            Text(zh ? "我的任务" : "My tasks")
+                .font(.system(size: 15, weight: .semibold)).foregroundStyle(LFGN.ink)
+                .padding(.leading, LFGN.sectionInset)
+                .accessibilityAddTraits(.isHeader)
             Button { store.openCurrent() } label: {
                 Group {
                     if snap.hasNoActiveTasks {
@@ -408,7 +415,8 @@ struct OverviewView: View {
                         }
                     }
                 }.contentShape(Rectangle())
-            }.buttonStyle(.plain)
+            }.buttonStyle(InteractiveStyle(card: true))
+                .accessibilityHint(zh ? "查看当前任务" : "Show current tasks")
         }
     }
 

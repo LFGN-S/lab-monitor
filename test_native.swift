@@ -116,6 +116,17 @@ enum NativeChecks {
         precondition(gpuPlot.comparison(preferred: ["gone","b"]) == ["c","b"])
         precondition(gpuPlot.comparison(preferred: ["a","gone"]) == ["a","c"])
         precondition(plot.comparison(preferred: ["d","b"]) == ["sample"])
+        let links = MonitorStore(demoMode: true, dataDirectory: data.appendingPathComponent("links"))
+        for target in [TrendTarget.cpu, .memory, .load, .gpu("b")] {
+            links.openTrend(target)
+            precondition(links.selectedSection == .trends && links.trendTarget == target)
+            let expected = target == .gpu("b") ? ["c","b"] : ["c","a"]
+            precondition(links.displayedGPUs(gpuPlot) == expected && links.gpuPair.isEmpty)
+            links.selectedSection = .overview
+            precondition(links.trendTarget == nil && links.displayedGPUs(gpuPlot) == ["c","a"])
+        }
+        links.openTrend(.gpu("gone"))
+        precondition(links.displayedGPUs(plot) == ["sample"])
         let processes = try JSONDecoder().decode(WorkerMessage.self, from: Data(#"""
         {"processes":[
           {"pid":9,"stamp":"a:1","args":"index job","short_cmd":"index","workflow":"100-start-a",
