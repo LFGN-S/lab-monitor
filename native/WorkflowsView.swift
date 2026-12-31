@@ -406,7 +406,6 @@ struct WorkflowInspector: View {
     let workflow: WorkflowInfo
     let dismiss: () -> Void
     private var zh: Bool { store.zh }
-    @FocusState private var doneFocused: Bool
 
     var body: some View {
         GeometryReader { area in
@@ -442,13 +441,6 @@ struct WorkflowInspector: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(InteractiveStyle()).keyboardShortcut(.cancelAction)
-                        .focused($doneFocused).focusEffectDisabled()
-                        .overlay {
-                            if doneFocused {
-                                RoundedRectangle(cornerRadius: 6).strokeBorder(LFGN.series, lineWidth: 1.5)
-                                    .allowsHitTesting(false)
-                            }
-                        }
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, LFGN.contentInset)

@@ -11,10 +11,10 @@ mkdir -p "$(dirname "$app")"
 target="$tmp/Lab Monitor.app/Contents"
 mkdir -p "$tmp/Logo.iconset"
 deployment="$(uname -m)-apple-macosx$(plutil -extract LSMinimumSystemVersion raw native/Info.plist)"
-"${PYTHON:-python3}" -B test_monitor.py
+"${PYTHON:-python3}" -B -m unittest discover -s tests
 mkdir "$tmp/tests"
 swiftc -target "$deployment" -parse-as-library -module-cache-path "$tmp/modules" native/Models.swift native/MonitorStore.swift \
-    test_native.swift -o "$tmp/tests/test-native"
+    tests/test_native.swift -o "$tmp/tests/test-native"
 "$tmp/tests/test-native"
 swiftc -O -target "$deployment" -parse-as-library -module-cache-path "$tmp/modules" native/*.swift -o "$tmp/launch"
 cat > "$tmp/logo.svg" <<'SVG'

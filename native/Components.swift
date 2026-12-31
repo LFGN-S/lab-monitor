@@ -97,17 +97,23 @@ struct NativeCard<Content: View>: View {
     }
 }
 
-// Only cards get a tinted hover surface. Text links keep their original background.
-struct InteractiveStyle: ButtonStyle {
+// Focus belongs to the button, not to the label drawn by ButtonStyle.
+struct InteractiveStyle: PrimitiveButtonStyle {
+    var card = false
+    var disclosure = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button(configuration)
+            .buttonStyle(ActionAppearance(card: card, disclosure: disclosure))
+            .modifier(ClickPointer())
+    }
+}
+
+private struct ActionAppearance: ButtonStyle {
     let card: Bool
     let disclosure: Bool
     @Environment(\.isEnabled) private var enabled
     @State private var hovered = false
-
-    init(card: Bool = false, disclosure: Bool = false) {
-        self.card = card
-        self.disclosure = disclosure
-    }
 
     func makeBody(configuration: Configuration) -> some View {
         let active = card && enabled && (hovered || configuration.isPressed)
@@ -136,16 +142,38 @@ struct InteractiveStyle: ButtonStyle {
         .opacity(enabled ? (!card && configuration.isPressed ? 0.7 : 1) : 0.45)
         .contentShape(Rectangle())
         .onHover { hovered = $0 }
-        .modifier(ClickPointer())
     }
+}
+
+@MainActor @Observable final class KeyboardNavigation {
+    static let shared = KeyboardNavigation()
+    var active = false
 }
 
 struct ClickPointer: ViewModifier {
     var chart = false
     @Environment(\.isEnabled) private var enabled
     @State private var inside = false
+    @FocusState private var focused: Bool
 
     func body(content: Content) -> some View {
+        if chart {
+            pointer(content)
+        } else {
+            pointer(content)
+                .focused($focused)
+                .focusEffectDisabled()
+                .overlay {
+                    if enabled && focused && KeyboardNavigation.shared.active {
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(LFGN.series, lineWidth: 1.25)
+                            .allowsHitTesting(false)
+                    }
+                }
+        }
+    }
+
+    @ViewBuilder private func pointer(_ content: Content) -> some View {
         if #available(macOS 15, *) {
             content.pointerStyle(enabled ? (chart ? .rectSelection : .link) : nil)
         } else {
@@ -632,15 +660,12 @@ struct MonitorPicker<Value: Hashable>: View {
     let options: [(Value, String)]
     var expanded = false
     var inline = false
-    @FocusState private var focusedOption: Value?
-    @State private var keyboardFocus = false
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(options, id: \.0) { option in
                 let active = selection == option.0
                 Button {
-                    if NSApp.currentEvent?.type != .keyDown { focusedOption = nil }
                     selection = option.0
                 } label: {
                     ZStack {
@@ -657,20 +682,8 @@ struct MonitorPicker<Value: Hashable>: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(InteractiveStyle())
-                .focused($focusedOption, equals: option.0)
-                .focusEffectDisabled()
-                .overlay {
-                    if keyboardFocus && focusedOption == option.0 {
-                        RoundedRectangle(cornerRadius: 6).strokeBorder(LFGN.series, lineWidth: 1.5)
-                            .allowsHitTesting(false)
-                    }
-                }
                 .accessibilityAddTraits(active ? .isSelected : [])
             }
-        }
-        .onChange(of: focusedOption) {
-            let event = NSApp.currentEvent
-            keyboardFocus = focusedOption != nil && event?.type == .keyDown && event?.modifierFlags.contains(.command) == false
         }
         .fixedSize(horizontal: !expanded, vertical: true)
         .padding(inline ? 0 : 3)

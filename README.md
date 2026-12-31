@@ -1,4 +1,4 @@
-# Lab Monitor 4.1.3
+# Lab Monitor 4.1.4
 
 Lab Monitor is a read-only macOS dashboard for researchers who share a Linux server. Check whether your work is progressing, see how much capacity is left and investigate a change without leaving the dashboard. The menu bar keeps the latest status in view between checks.
 
@@ -66,7 +66,7 @@ Only clickable cards get a hover background. Selection persists after the pointe
 
 ### Preserve focus and context
 
-- Keep focus visible when navigating by Tab. Opening the workflow inspector puts focus on the reading area. Give icon buttons a name and expose selected or expanded states to assistive technologies.
+- Keep keyboard focus visible and distinct from selection. A pointer click or Escape clears the toolbar cue. Opening the workflow inspector puts focus on the reading area. Give icon buttons a name and expose selected or expanded states to assistive technologies.
 - Escape closes the innermost presentation. A click on the dimmed workflow backdrop closes the inspector without activating the row underneath.
 - A destination outline fades within about half a second. Use a tooltip for secondary detail and keep routine instructions off the dashboard.
 
@@ -163,6 +163,7 @@ The native SwiftUI dashboard runs a bundled Python worker over private pipes. No
 | `server.py` | Uses system OpenSSH to sample the host, validate identity, correlate process trees and GPU reports, classify workflows, and serve personal process details from memory. |
 | `history.py` | Maintains each profile's SQLite database, time-series indexes, local result queries, retention and CSV export. |
 | `native/*View.swift` and `native/Components.swift` | Render the five destinations, settings and shared controls. A view change requests different local data without starting another SSH session. |
+| [`tests/`](tests/) | Python and Swift tests run by `build.sh`. |
 
 ### Reading a sample
 

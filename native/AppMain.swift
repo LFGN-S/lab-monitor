@@ -8,7 +8,6 @@ import SwiftUI
 struct MainContentView: View {
     @Bindable var store: MonitorStore
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @FocusState private var focusedSection: SidebarSection?
     @State private var workflowInspection = RowInspection()
 
     // Resolve the selected run against the latest sample, never a reused PID.
@@ -123,7 +122,6 @@ struct MainContentView: View {
                 ForEach(SidebarSection.allCases) { section in
                     let selected = section == store.selectedSection
                     Button {
-                        focusedSection = nil
                         store.selectedSection = section
                     } label: {
                         sidebarRow(section, zh: zh)
@@ -135,8 +133,6 @@ struct MainContentView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(InteractiveStyle())
-                    .focused($focusedSection, equals: section)
-                    .focusEffectDisabled()
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
@@ -147,13 +143,12 @@ struct MainContentView: View {
             sidebarFooter(zh: zh)
         }
         .background(LFGN.sidebar)
-        .onChange(of: store.selectedSection) { focusedSection = nil }
     }
 
     private func sidebarRow(_ section: SidebarSection, zh: Bool) -> some View {
         HStack(spacing: 0) {
             Image(systemName: section.symbol)
-                .foregroundStyle(section == store.selectedSection || focusedSection == section ? LFGN.series : LFGN.label)
+                .foregroundStyle(section == store.selectedSection ? LFGN.series : LFGN.label)
                 .frame(width: 20)
                 .padding(.trailing, 10)
             Text(section.title(zh: zh))
@@ -217,7 +212,7 @@ struct MainContentView: View {
                     Label(store.profile?.title ?? (zh ? "服务器" : "Servers"), systemImage: "server.rack")
                         .lineLimit(1)
                 }
-                .menuStyle(.borderlessButton).modifier(ClickPointer()).menuIndicator(.visible).focusEffectDisabled()
+                .menuStyle(.borderlessButton).modifier(ClickPointer()).menuIndicator(.visible)
                 .font(.system(size: 14, weight: .semibold))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text(store.snapshot.map { "\($0.user)@\($0.hostname)" } ?? store.profile?.host ?? "—")
@@ -354,6 +349,54 @@ final class MenuReadingsView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
+// AppKit can focus either a toolbar item's host or a SwiftUI child of that host.
+// Leave the responder chain and native text editing in the dashboard alone.
+private final class DashboardWindow: NSWindow {
+    private let toolbarFocus = CALayer()
+
+    private func toolbarView(for responder: NSResponder?) -> NSView? {
+        guard let view = responder as? NSView, !(view is NSText) else { return nil }
+        return toolbar?.visibleItems?.lazy.compactMap(\.view).first { view.isDescendant(of: $0) }
+    }
+
+    @discardableResult
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        let item = toolbarView(for: responder)
+        if let item {
+            item.focusRingType = .none
+            (responder as? NSView)?.focusRingType = .none
+        }
+        guard super.makeFirstResponder(responder) else { return false }
+        toolbarFocus.removeFromSuperlayer()
+        if let item, firstResponder === responder, let event = NSApp.currentEvent,
+           event.type == .keyDown, !event.modifierFlags.contains(.command) {
+            let y = item.isFlipped ? item.bounds.maxY - 5 : item.bounds.minY + 3
+            toolbarFocus.frame = CGRect(x: item.bounds.midX - 7, y: y, width: 14, height: 2)
+            toolbarFocus.cornerRadius = 1
+            toolbarFocus.backgroundColor = NSColor(LFGN.series).cgColor
+            item.layer?.addSublayer(toolbarFocus)
+        }
+        return true
+    }
+
+    @discardableResult
+    func leaveToolbar() -> Bool {
+        toolbarView(for: firstResponder) != nil && makeFirstResponder(nil)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.charactersIgnoringModifiers == "\u{1b}", leaveToolbar() {
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    override func resignKey() {
+        leaveToolbar()
+        super.resignKey()
+    }
+}
+
 // MARK: - AppKit Delegate & Service Lifecycle
 
 @MainActor
@@ -380,6 +423,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private let switchItem = NSMenuItem()
     private let quitItem = NSMenuItem(title: "Quit Lab Monitor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     private var menuDirty = true
+    private var focusMonitor: Any?
 
     func showWindow() {
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
@@ -406,6 +450,22 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             let reason = event.paramDescriptor(forKeyword: keyAEPropData)
             menuOnly = reason?.enumCodeValue == keyAELaunchedAsLogInItem ||
                 event.paramDescriptor(forKeyword: keyAELaunchedAsLogInItem)?.booleanValue == true
+        }
+        // Track navigation inside this app, including sheets and popovers. Never
+        // take focus from an editor or consume a click while hiding a cue.
+        focusMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { event in
+            if event.type == .keyDown {
+                if !event.modifierFlags.contains(.command), let key = event.specialKey,
+                   [.tab, .backTab, .leftArrow, .rightArrow, .upArrow, .downArrow].contains(key) {
+                    KeyboardNavigation.shared.active = true
+                }
+            } else {
+                KeyboardNavigation.shared.active = false
+                (event.window as? DashboardWindow)?.leaveToolbar()
+            }
+            return event
         }
         setupStatusBar()
         store.dashboardVisible = !menuOnly
@@ -549,7 +609,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func makeWindow() -> NSWindow {
         let hosting = NSHostingController(rootView: MainContentView(store: store))
         let initialSize = NSSize(width: 1260, height: 780)
-        let win = NSWindow(
+        let win = DashboardWindow(
             contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -835,6 +895,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let focusMonitor { NSEvent.removeMonitor(focusMonitor) }
         recovery?.cancel()
         pathMonitor.cancel()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
