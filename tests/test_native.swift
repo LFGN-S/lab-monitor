@@ -1,11 +1,75 @@
-import Foundation
+import AppKit
+import SwiftUI
 
 // Compiled in a disposable directory by build.sh. No dashboard, SSH or user data.
 @main
 @MainActor
 enum NativeChecks {
+    private static func checkWindowFocus() {
+        _ = NSApplication.shared
+        let window = MonitorWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 200),
+                                   styleMask: .titled, backing: .buffered, defer: false)
+        final class TestButton: NSButton { override var acceptsFirstResponder: Bool { true } }
+        let button = TestButton(title: "Test", target: nil, action: nil)
+        button.frame = NSRect(x: 10, y: 10, width: 80, height: 24)
+        window.contentView!.addSubview(button)
+        let field = NSTextField(frame: NSRect(x: 10, y: 60, width: 140, height: 24))
+        window.contentView!.addSubview(field)
+        precondition(window.makeFirstResponder(button))
+        let blank = window.contentView!.convert(NSPoint(x: 225, y: 145), to: nil)
+        window.finishPointerAction(previous: button, point: blank)
+        precondition(window.firstResponder === window)
+        precondition(window.makeFirstResponder(field))
+        let editor = window.firstResponder as! NSTextView
+        window.finishPointerAction(previous: button, point: blank)
+        precondition(window.firstResponder === editor)
+        window.finishPointerAction(previous: editor, point: field.convert(NSPoint(x: 25, y: 11), to: nil))
+        precondition(window.firstResponder === editor)
+        window.finishPointerAction(previous: editor, point: blank)
+        precondition(window.firstResponder === window)
+
+        @MainActor final class ToolbarItems: NSObject, NSToolbarDelegate {
+            let item = NSToolbarItem(itemIdentifier: .init("Test"))
+            func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [item.itemIdentifier] }
+            func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [item.itemIdentifier] }
+            func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
+                         willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? { item }
+        }
+        let items = ToolbarItems()
+        let toolbar = NSToolbar(identifier: "NativeChecks")
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 80, height: 24))
+        let inner = TestButton(title: "Refresh", target: nil, action: nil)
+        host.addSubview(inner)
+        items.item.view = host
+        toolbar.delegate = items
+        window.toolbar = toolbar
+        precondition(window.makeFirstResponder(inner) && window.firstResponder === inner)
+        precondition(host.focusRingType == .none && inner.focusRingType == .none)
+        precondition(window.leaveToolbar() && window.firstResponder === window)
+        precondition(window.makeFirstResponder(inner))
+        window.finishPointerAction(previous: nil, point: blank)
+        precondition(window.firstResponder === window)
+    }
+
+    private static func checkCalendarLayout() {
+        let today = Date(), yesterday = today.addingTimeInterval(-86_400)
+        for zh in [false, true] {
+            let title = zh ? "自定义日期" : "Custom dates"
+            func size(_ day: Date) -> NSSize {
+                let range = CalendarRange(first: today, last: day)
+                let fields = CalendarFields(dates: .constant(range), zh: zh, heading: title)
+                let view = NSHostingView(rootView: fields.frame(width: 300))
+                return view.fittingSize
+            }
+            let initial = size(today)
+            precondition(initial.height > 0 && initial == size(yesterday))
+        }
+    }
+
     static func main() async throws {
         signal(SIGPIPE, SIG_IGN)
+        checkWindowFocus()
+        checkCalendarLayout()
         let folder = Bundle.main.executableURL!.deletingLastPathComponent()
         let service = folder.appendingPathComponent("monitor-service")
         let data = folder.appendingPathComponent(UUID().uuidString)

@@ -9,8 +9,6 @@ struct WorkflowsView: View {
     @State private var visibleWorkflow: WorkflowInfo.ID?
     @State private var showAllProcesses = false
     @State private var liveQuery = ""
-    @State private var dates = CalendarRange(first: Date(), last: Date())
-    @State private var showDates = false
     private let resultInset: CGFloat = 16
     private var zh: Bool { store.zh }
     private var current: Bool { store.taskView == .current }
@@ -222,22 +220,8 @@ struct WorkflowsView: View {
                           options: [("all", zh ? "全部" : "All"), ("completed", zh ? "已完成" : "Completed"),
                                     ("failed", zh ? "失败" : "Failed"), ("interrupted", zh ? "已中断" : "Interrupted"),
                                     ("unknown", zh ? "未知" : "Unknown")], inline: true)
-            CalendarAction(title: zh ? "筛选日期" : "Filter dates", range: store.taskDates) {
-                dates = store.taskDates ?? CalendarRange(first: Date(), last: Date())
-                showDates = true
-            }
-            .popover(isPresented: $showDates) {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(zh ? "按发现结束的日期筛选" : "Filter by date the outcome was observed")
-                    CalendarFields(dates: $dates, zh: zh)
-                    HStack {
-                        Button(zh ? "所有日期" : "All dates") { store.filterDates(nil); showDates = false }
-                            .modifier(ClickPointer())
-                        Spacer()
-                        Button(zh ? "应用" : "Apply") { store.filterDates(dates); showDates = false }
-                            .modifier(ClickPointer()).disabled(!dates.valid).keyboardShortcut(.defaultAction)
-                    }
-                }.padding(16).frame(width: 330)
+            CalendarAction(range: store.taskDates, zh: zh, clear: { store.filterDates(nil) }) {
+                store.filterDates($0)
             }
         }
     }
@@ -627,33 +611,13 @@ private struct ProcessTable: View {
             Section {
                 ForEach(inspection.rows(sorted)) { row in
                     Divider()
-                    Button {
-                        inspection.refresh([])
-                        inspection.toggle(row.id, in: ids)
-                    } label: { process(row, gpu: gpu, readingWidth: readingWidth) }
-                        .buttonStyle(InteractiveStyle())
-                        .accessibilityHint(zh ? "查看完整命令" : "Show full command")
-                        .popover(isPresented: Binding(get: { inspection.expanded.contains(row.id) }, set: { open in
-                            if !open && inspection.expanded.contains(row.id) { inspection.refresh([]) }
-                        })) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack {
-                                    Text("PID \(String(row.pid))").fontWeight(.medium)
-                                    Text(row.stat ?? "—").foregroundStyle(LFGN.label)
-                                        .help(zh ? "进程状态" : "Process state")
-                                    Spacer()
-                                    if let args = row.args, !args.isEmpty { CopyCommand(command: args, zh: zh) }
-                                }
-                                .padding(.horizontal, LFGN.contentInset)
-                                StableScrollView(fitHeight: true) {
-                                    Text(row.args.flatMap { $0.isEmpty ? nil : $0 } ?? row.shortCmd)
-                                        .font(.system(size: 12, design: .monospaced))
-                                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }.frame(maxHeight: 180).fixedSize(horizontal: false, vertical: true)
-                                    .modifier(InspectorFocus())
-                            }.padding(.vertical, 14).frame(width: min(500, width - 24))
-                        }
+                    PopoverButton(isPresented: commandSelection(row.id, in: ids),
+                                  width: min(500, width - 24), horizontalInset: 0) {
+                        process(row, gpu: gpu, readingWidth: readingWidth)
+                    } panel: {
+                        commandDetails(row)
+                    }
+                    .accessibilityHint(zh ? "查看完整命令" : "Show full command")
                 }
             } header: {
                 HStack(spacing: 9) {
@@ -673,6 +637,37 @@ private struct ProcessTable: View {
         .onChange(of: ids) { inspection.refresh(ids) }
         .onChange(of: gpu) {
             if !gpu && sort == .vram { sort = .cores; ascending = false }
+        }
+    }
+
+    private func commandSelection(_ id: String, in ids: [String]) -> Binding<Bool> {
+        Binding(get: { inspection.expanded.contains(id) }, set: { open in
+            guard open != inspection.expanded.contains(id) else { return }
+            inspection.refresh([])
+            if open { inspection.toggle(id, in: ids) }
+        })
+    }
+
+    private func commandDetails(_ row: LiveProcess) -> some View {
+        let command = Text(row.args.flatMap { $0.isEmpty ? nil : $0 } ?? row.shortCmd)
+            .font(.system(size: 12, design: .monospaced))
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("PID \(String(row.pid))").fontWeight(.medium)
+                Text(row.stat ?? "—").foregroundStyle(LFGN.label)
+                    .help(zh ? "进程状态" : "Process state")
+                Spacer()
+                if let args = row.args, !args.isEmpty { CopyCommand(command: args, zh: zh) }
+            }
+            .padding(.horizontal, LFGN.contentInset)
+            ViewThatFits(in: .vertical) {
+                command.padding(.horizontal, LFGN.contentInset)
+                StableScrollView { command }.frame(height: 180)
+            }
+            .frame(maxHeight: 180, alignment: .top)
         }
     }
 

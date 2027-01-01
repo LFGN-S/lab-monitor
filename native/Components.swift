@@ -6,6 +6,7 @@ import AppKit
 enum LFGN {
     static let contentInset: CGFloat = 26
     static let sectionInset: CGFloat = 8
+    static let popoverInset: CGFloat = 16
 
     private static func dynamic(light: UInt32, dark: UInt32) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
@@ -22,6 +23,7 @@ enum LFGN {
     static let selection = dynamic(light: 0xE5E0D6, dark: 0x40392F)
     static let paper       = dynamic(light: 0xF7F7F5, dark: 0x191A1B)
     static let surface     = dynamic(light: 0xFFFFFF, dark: 0x232425)
+    static let popover     = dynamic(light: 0xF1F1EF, dark: 0x303133)
     static let surfaceSub  = dynamic(light: 0xFBFBF9, dark: 0x202122)
     static let ink         = dynamic(light: 0x161616, dark: 0xF4F2EB)
     static let secondary   = dynamic(light: 0x434440, dark: 0xD6D3CC)
@@ -145,6 +147,95 @@ private struct ActionAppearance: ButtonStyle {
     }
 }
 
+// AppKit can focus either a toolbar item's host or a SwiftUI child of that host.
+// Leave the responder chain and native text editing in the dashboard alone.
+final class MonitorWindow: NSWindow {
+    private let toolbarFocus = CALayer()
+    private var firstActivation = true
+
+    private func toolbarView(for responder: NSResponder?) -> NSView? {
+        guard let view = responder as? NSView, !(view is NSText) else { return nil }
+        guard let toolbar else { return nil }
+        for item in toolbar.items {
+            guard let host = item.view else { continue }
+            if view.isDescendant(of: host) { return host }
+            if host.superview === view, view !== contentView { return host }
+        }
+        return nil
+    }
+
+    @discardableResult
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        let item = toolbarView(for: responder)
+        if let item {
+            item.focusRingType = .none
+            (responder as? NSView)?.focusRingType = .none
+        }
+        guard super.makeFirstResponder(responder) else { return false }
+        toolbarFocus.removeFromSuperlayer()
+        if let item, firstResponder === responder, let event = NSApp.currentEvent,
+           event.type == .keyDown, !event.modifierFlags.contains(.command) {
+            item.wantsLayer = true
+            let y = item.isFlipped ? item.bounds.maxY - 5 : item.bounds.minY + 3
+            toolbarFocus.frame = CGRect(x: item.bounds.midX - 7, y: y, width: 14, height: 2)
+            toolbarFocus.cornerRadius = 1
+            toolbarFocus.backgroundColor = NSColor(LFGN.series).cgColor
+            item.layer?.addSublayer(toolbarFocus)
+        }
+        return true
+    }
+
+    @discardableResult
+    func leaveToolbar() -> Bool {
+        toolbarView(for: firstResponder) != nil && makeFirstResponder(nil)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.charactersIgnoringModifiers == "\u{1b}", leaveToolbar() {
+            return
+        }
+        let pointer = [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type)
+        let previous = pointer ? firstResponder : nil
+        super.sendEvent(event)
+        guard pointer, isKeyWindow, !KeyboardNavigation.shared.active else { return }
+        finishPointerAction(previous: previous, point: event.locationInWindow)
+    }
+
+    // The click may have started a new edit or opened an inspector. Only
+    // release an existing target when the click actually landed outside it.
+    func finishPointerAction(previous: NSResponder?, point: NSPoint) {
+        if leaveToolbar() { return }
+        if firstResponder is NSButton { makeFirstResponder(nil); return }
+        guard let view = firstResponder as? NSView, view === previous,
+              !view.bounds.contains(view.convert(point, from: nil)) else { return }
+        if let editor = view as? NSTextView {
+            guard editor.isFieldEditor, !editor.hasMarkedText() else { return }
+            if let owner = editor.delegate as? NSView,
+               owner.bounds.contains(owner.convert(point, from: nil)) { return }
+        } else if view is NSTextInputClient || view is NSDatePicker {
+            return
+        }
+        makeFirstResponder(nil)
+    }
+
+    override func becomeKey() {
+        super.becomeKey()
+        let initial = firstActivation
+        firstActivation = false
+        guard !KeyboardNavigation.shared.active else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, isKeyWindow, !KeyboardNavigation.shared.active,
+                  !(firstResponder is NSTextInputClient), !(firstResponder is NSDatePicker) else { return }
+            if !leaveToolbar(), initial || firstResponder is NSButton { makeFirstResponder(nil) }
+        }
+    }
+
+    override func resignKey() {
+        leaveToolbar()
+        super.resignKey()
+    }
+}
+
 @MainActor @Observable final class KeyboardNavigation {
     static let shared = KeyboardNavigation()
     var active = false
@@ -152,12 +243,13 @@ private struct ActionAppearance: ButtonStyle {
 
 struct ClickPointer: ViewModifier {
     var chart = false
+    var toolbar = false
     @Environment(\.isEnabled) private var enabled
     @State private var inside = false
     @FocusState private var focused: Bool
 
     func body(content: Content) -> some View {
-        if chart {
+        if chart || toolbar {
             pointer(content)
         } else {
             pointer(content)
@@ -365,11 +457,154 @@ struct InspectorFocus: ViewModifier {
         content
             .focusable()
             .focused($reading)
-            .focusEffectDisabled(reading)
+            .focusEffectDisabled()
             .onAppear { reading = true }
             .background {
                 Color.clear.contentShape(Rectangle()).onTapGesture { reading = true }
             }
+    }
+}
+
+// MARK: - Anchored popovers
+
+struct PopoverButton<Label: View, Panel: View>: View {
+    @Binding var isPresented: Bool
+    let width: CGFloat
+    var horizontalInset: CGFloat = LFGN.popoverInset
+    var prepare: () -> Void = {}
+    @ViewBuilder var label: () -> Label
+    @ViewBuilder var panel: () -> Panel
+    @State private var openingFrame = CGRect.null
+
+    var body: some View {
+        Button {
+            if !isPresented { prepare() }
+            isPresented.toggle()
+        } label: { label() }
+        .buttonStyle(InteractiveStyle())
+        .background {
+            // In a process list only the open row needs an AppKit anchor.
+            if isPresented {
+                // AppKit follows small shifts during scroll settling. Dismiss
+                // when the button leaves its original hit area.
+                GeometryReader { geometry in
+                    let frame = geometry.frame(in: .global)
+                    PopoverAnchor(isPresented: $isPresented, content: panel()
+                        .padding(.vertical, LFGN.popoverInset)
+                        .padding(.horizontal, horizontalInset)
+                        .frame(width: width)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background(LFGN.popover.ignoresSafeArea())
+                        .tint(LFGN.series)
+                        .modifier(InspectorFocus()))
+                        .allowsHitTesting(false)
+                        .onAppear { openingFrame = frame }
+                        .onChange(of: frame) {
+                            if !openingFrame.intersects(frame) { isPresented = false }
+                        }
+                }
+            }
+        }
+    }
+}
+
+// One popover is active across the dashboard and its inspectors. A change
+// of key window alone must not dismiss it before Escape reaches the app.
+@MainActor final class MonitorPopover: NSObject, NSPopoverDelegate {
+    static let shared = MonitorPopover()
+    private let popover = NSPopover()
+    private weak var anchor: NSView?
+    private var presented: Binding<Bool>?
+
+    private override init() {
+        super.init()
+        popover.animates = false
+        popover.behavior = .applicationDefined
+        popover.delegate = self
+    }
+
+    fileprivate func show(_ host: NSViewController, at view: NSView, presented: Binding<Bool>) {
+        guard let window = view.window, presented.wrappedValue else { return }
+        close()
+        self.presented = presented
+        anchor = view
+        popover.contentViewController = host
+        // AppKit uses the initial size to choose the arrow position.
+        let size = host.view.fittingSize
+        host.preferredContentSize = size
+        popover.contentSize = size
+        let roomAbove = window.frame.height - view.convert(view.bounds, to: nil).maxY
+        let edge: NSRectEdge = roomAbove >= size.height + 12 ? .maxY : .minY
+        popover.show(relativeTo: view.bounds, of: view, preferredEdge: edge)
+        if !popover.isShown { reset() }
+    }
+
+    func close() {
+        if popover.isShown { popover.close() }
+    }
+
+    fileprivate func detach(_ view: NSView) {
+        guard anchor === view else { return }
+        presented = nil  // SwiftUI has already removed the anchor.
+        close()
+    }
+
+    func popoverDidClose(_ notification: Notification) { reset() }
+
+    private func reset() {
+        let binding = presented
+        anchor = nil
+        presented = nil
+        popover.contentViewController = nil
+        binding?.wrappedValue = false
+    }
+
+    // The keyboard can stay in the parent window. Consume Escape once,
+    // but let editors finish text composition first.
+    func route(_ event: NSEvent) -> NSEvent? {
+        guard popover.isShown, let anchor else { return event }
+        let inside = event.window === popover.contentViewController?.view.window
+        switch event.type {
+        case .keyDown:
+            if inside || event.window === anchor.window,
+               event.charactersIgnoringModifiers == "\u{1b}",
+               (event.window?.firstResponder as? NSTextView)?.hasMarkedText() != true {
+                close()
+                return nil
+            }
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            if !inside {
+                let sameButton = event.window === anchor.window &&
+                    anchor.bounds.contains(anchor.convert(event.locationInWindow, from: nil))
+                if !sameButton || event.type != .leftMouseDown { close() }
+            }
+        default: break
+        }
+        return event
+    }
+}
+
+private struct PopoverAnchor<Panel: View>: NSViewRepresentable {
+    @Binding var isPresented: Bool
+    let content: Panel
+
+    func makeCoordinator() -> NSHostingController<Panel> { NSHostingController(rootView: content) }
+
+    func makeNSView(context: Context) -> NSView {
+        let anchor = NSView()
+        // Wait for SwiftUI to place the anchor in the scaled dashboard.
+        DispatchQueue.main.async { [weak anchor, weak host = context.coordinator, binding = $isPresented] in
+            if let anchor, let host { MonitorPopover.shared.show(host, at: anchor, presented: binding) }
+        }
+        return anchor
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        context.coordinator.rootView = content
+    }
+
+    static func dismantleNSView(_ view: NSView, coordinator: NSHostingController<Panel>) {
+        MonitorPopover.shared.detach(view)
     }
 }
 
@@ -695,20 +930,51 @@ struct MonitorPicker<Value: Hashable>: View {
 }
 
 struct CalendarAction: View {
-    let title: String
     let range: CalendarRange?
-    let open: () -> Void
+    let zh: Bool
+    var clear: (() -> Void)? = nil
+    let apply: (CalendarRange) -> Void
+    @State private var showDates = false
+    @State private var dates = CalendarRange(first: Date(), last: Date())
+
+    private var filtering: Bool { clear != nil }
+    private var title: String {
+        filtering ? (zh ? "筛选日期" : "Filter dates") : (zh ? "自定义日期范围" : "Custom dates")
+    }
+
+    private func prepare() {
+        let today = Date()
+        let first = filtering ? today : Calendar.current.date(byAdding: .day, value: -6, to: today) ?? today
+        dates = range ?? CalendarRange(first: first, last: today)
+    }
 
     var body: some View {
-        Button(action: open) {
+        PopoverButton(isPresented: $showDates, width: 332, prepare: prepare) {
             Image(systemName: range == nil ? "calendar" : "calendar.badge.checkmark")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(LFGN.series)
                 .frame(width: 36, height: 28)
                 .background(range == nil ? LFGN.surface : LFGN.selection, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(range == nil ? LFGN.line : LFGN.series))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(LFGN.line))
+        } panel: {
+            VStack(alignment: .leading, spacing: 14) {
+                CalendarFields(dates: $dates, zh: zh, heading: filtering
+                    ? (zh ? "按发现结束的日期筛选" : "Filter by date the outcome was observed")
+                    : (zh ? "自定义日期" : "Custom dates"))
+                HStack {
+                    Button(filtering ? (zh ? "所有日期" : "All dates") : (zh ? "取消" : "Cancel")) {
+                        clear?()
+                        showDates = false
+                    }.modifier(ClickPointer())
+                    Spacer()
+                    Button(filtering ? (zh ? "应用" : "Apply") : (zh ? "查看" : "Show")) {
+                        apply(dates)
+                        showDates = false
+                    }.modifier(ClickPointer()).disabled(!dates.valid).keyboardShortcut(.defaultAction)
+                }
+            }
+            .environment(\.locale, Locale(identifier: zh ? "zh_CN" : "en_US"))
         }
-        .buttonStyle(InteractiveStyle())
         .accessibilityLabel(title)
         .accessibilityValue(range?.label ?? "")
         .help(range?.label ?? title)
@@ -732,18 +998,26 @@ struct CalendarDayField: View {
 struct CalendarFields: View {
     @Binding var dates: CalendarRange
     let zh: Bool
+    var heading: String?
 
     var body: some View {
+        let error = zh ? "结束日期早于开始日期。" : "End date is before start date."
         let start = CalendarDayField(label: zh ? "从" : "From", date: $dates.first)
         let end = CalendarDayField(label: zh ? "至" : "Through", date: $dates.last)
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
+            // Validation must never move the fields or the action buttons.
+            if let heading {
+                Text(dates.valid ? heading : error)
+                    .font(.headline).lineLimit(1).minimumScaleFactor(0.85)
+                    .foregroundStyle(dates.valid ? LFGN.ink : LFGN.danger)
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 18) { start; end }.fixedSize()
-                VStack(alignment: .leading, spacing: 10) { start; end }
+                VStack(alignment: .trailing, spacing: 10) { start; end }
             }
-            if !dates.valid {
-                Text(zh ? "结束日期早于开始日期。" : "End date is before start date.")
-                    .foregroundStyle(LFGN.danger).fixedSize(horizontal: false, vertical: true)
+            if heading == nil {
+                Text(error).foregroundStyle(LFGN.danger).fixedSize(horizontal: false, vertical: true)
+                    .opacity(dates.valid ? 0 : 1).accessibilityHidden(dates.valid)
             }
         }
     }

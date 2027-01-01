@@ -113,29 +113,10 @@ struct TrendRangePicker: View {
     @Binding var selection: TrendWindow
     let zh: Bool
     var compact = false
-    @State private var showDates = false
-    @State private var dates = CalendarRange(first: Calendar.current.date(byAdding: .day, value: -6, to: Date())!, last: Date())
 
     private var calendarButton: some View {
-        CalendarAction(title: zh ? "自定义日期范围" : "Custom dates", range: selection.calendarRange) {
-            if let current = selection.calendarRange { dates = current }
-            showDates = true
-        }
-        .popover(isPresented: $showDates) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(zh ? "自定义日期" : "Custom dates").font(.headline)
-                CalendarFields(dates: $dates, zh: zh)
-                HStack {
-                    Button(zh ? "取消" : "Cancel") { showDates = false }
-                        .modifier(ClickPointer()).keyboardShortcut(.cancelAction)
-                    Spacer()
-                    Button(zh ? "查看" : "Show") {
-                        selection = .dates(dates.start, dates.end)
-                        showDates = false
-                    }.modifier(ClickPointer()).keyboardShortcut(.defaultAction).disabled(!dates.valid)
-                }
-            }.padding(18).frame(width: 292)
-                .environment(\.locale, Locale(identifier: zh ? "zh_CN" : "en_US"))
+        CalendarAction(range: selection.calendarRange, zh: zh) { range in
+            selection = .dates(range.start, range.end)
         }
     }
 
@@ -971,17 +952,16 @@ private struct TrendStats: View {
     @State private var open = false
 
     var body: some View {
-        Button { open.toggle() } label: {
+        let width: CGFloat = rows.contains { $0.1.hasSuffix("_mine_gib") } ? 370 : 333
+        PopoverButton(isPresented: $open, width: width) {
             Image(systemName: "chart.bar.xaxis").font(.system(size: 13))
                 .frame(width: 24, height: 20).contentShape(Rectangle())
+        } panel: {
+            TrendTable(data: data, rows: rows, zh: zh)
         }
-        .buttonStyle(InteractiveStyle()).foregroundStyle(LFGN.label)
+        .foregroundStyle(LFGN.label)
         .help(zh ? "时段统计" : "Range statistics")
         .accessibilityLabel(zh ? "时段统计" : "Range statistics")
-        .popover(isPresented: $open) {
-            TrendTable(data: data, rows: rows, zh: zh)
-                .padding(14).frame(width: rows.contains { $0.1.hasSuffix("_mine_gib") } ? 370 : 333)
-        }
     }
 }
 

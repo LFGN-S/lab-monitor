@@ -77,7 +77,7 @@ struct MainContentView: View {
                         Label(store.zh ? "刷新" : "Refresh", systemImage: "arrow.clockwise")
                     }
                 }
-                .modifier(ClickPointer())
+                .modifier(ClickPointer(toolbar: true))
                 .disabled(store.isRefreshing || store.profile == nil || store.isConnecting)
                 .help(store.zh ? "立即采样刷新 (⌘R)" : "Refresh telemetry now (⌘R)")
             }
@@ -349,54 +349,6 @@ final class MenuReadingsView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
-// AppKit can focus either a toolbar item's host or a SwiftUI child of that host.
-// Leave the responder chain and native text editing in the dashboard alone.
-private final class DashboardWindow: NSWindow {
-    private let toolbarFocus = CALayer()
-
-    private func toolbarView(for responder: NSResponder?) -> NSView? {
-        guard let view = responder as? NSView, !(view is NSText) else { return nil }
-        return toolbar?.visibleItems?.lazy.compactMap(\.view).first { view.isDescendant(of: $0) }
-    }
-
-    @discardableResult
-    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
-        let item = toolbarView(for: responder)
-        if let item {
-            item.focusRingType = .none
-            (responder as? NSView)?.focusRingType = .none
-        }
-        guard super.makeFirstResponder(responder) else { return false }
-        toolbarFocus.removeFromSuperlayer()
-        if let item, firstResponder === responder, let event = NSApp.currentEvent,
-           event.type == .keyDown, !event.modifierFlags.contains(.command) {
-            let y = item.isFlipped ? item.bounds.maxY - 5 : item.bounds.minY + 3
-            toolbarFocus.frame = CGRect(x: item.bounds.midX - 7, y: y, width: 14, height: 2)
-            toolbarFocus.cornerRadius = 1
-            toolbarFocus.backgroundColor = NSColor(LFGN.series).cgColor
-            item.layer?.addSublayer(toolbarFocus)
-        }
-        return true
-    }
-
-    @discardableResult
-    func leaveToolbar() -> Bool {
-        toolbarView(for: firstResponder) != nil && makeFirstResponder(nil)
-    }
-
-    override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, event.charactersIgnoringModifiers == "\u{1b}", leaveToolbar() {
-            return
-        }
-        super.sendEvent(event)
-    }
-
-    override func resignKey() {
-        leaveToolbar()
-        super.resignKey()
-    }
-}
-
 // MARK: - AppKit Delegate & Service Lifecycle
 
 @MainActor
@@ -423,7 +375,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private let switchItem = NSMenuItem()
     private let quitItem = NSMenuItem(title: "Quit Lab Monitor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     private var menuDirty = true
-    private var focusMonitor: Any?
+    private var inputMonitor: Any?
 
     func showWindow() {
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
@@ -431,17 +383,10 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             menuOnly = false
             applyPreferences()
         }
-        let firstOpen = !window.isVisible
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         store.dashboardVisible = true
         NSApplication.shared.activate(ignoringOtherApps: true)
-        if firstOpen {
-            DispatchQueue.main.async { [weak window] in
-                guard let window, !(window.firstResponder is NSTextView) else { return }
-                window.makeFirstResponder(nil)
-            }
-        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -451,9 +396,8 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             menuOnly = reason?.enumCodeValue == keyAELaunchedAsLogInItem ||
                 event.paramDescriptor(forKeyword: keyAELaunchedAsLogInItem)?.booleanValue == true
         }
-        // Track navigation inside this app, including sheets and popovers. Never
-        // take focus from an editor or consume a click while hiding a cue.
-        focusMonitor = NSEvent.addLocalMonitorForEvents(
+        // One app-local input path for focus cues and anchored popovers.
+        inputMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { event in
             if event.type == .keyDown {
@@ -463,9 +407,8 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 }
             } else {
                 KeyboardNavigation.shared.active = false
-                (event.window as? DashboardWindow)?.leaveToolbar()
             }
-            return event
+            return MonitorPopover.shared.route(event)
         }
         setupStatusBar()
         store.dashboardVisible = !menuOnly
@@ -609,7 +552,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func makeWindow() -> NSWindow {
         let hosting = NSHostingController(rootView: MainContentView(store: store))
         let initialSize = NSSize(width: 1260, height: 780)
-        let win = DashboardWindow(
+        let win = MonitorWindow(
             contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -744,12 +687,17 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     @objc private func settingsAction() { settings(servers: false) }
 
+    func applicationDidResignActive(_ notification: Notification) {
+        MonitorPopover.shared.close()
+    }
+
     func windowWillClose(_ notification: Notification) {
         if notification.object as? NSWindow === settingsWindow { store.cancelTest() }
         else { store.dashboardVisible = false }
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
+        MonitorPopover.shared.close()
         if notification.object as? NSWindow !== settingsWindow { store.dashboardVisible = false }
     }
 
@@ -758,13 +706,14 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     private func settings(servers: Bool) {
+        MonitorPopover.shared.close()
         if let settingsWindow, settingsWindow.isVisible || settingsWindow.isMiniaturized {
             if servers { store.showServers = UUID() }
             if settingsWindow.isMiniaturized { settingsWindow.deminiaturize(nil) }
             settingsWindow.makeKeyAndOrderFront(nil)
         } else {
             let hosting = NSHostingController(rootView: SettingsView(store: store, servers: servers))
-            let panel = NSWindow(contentViewController: hosting)
+            let panel = MonitorWindow(contentViewController: hosting)
             panel.styleMask = [.titled, .closable, .miniaturizable]
             panel.collectionBehavior.insert(.fullScreenAuxiliary)
             panel.delegate = self
@@ -785,10 +734,6 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             }
             settingsWindow = panel
             panel.makeKeyAndOrderFront(nil)
-            DispatchQueue.main.async { [weak panel] in
-                guard let panel, panel.isKeyWindow, !(panel.firstResponder is NSTextView) else { return }
-                panel.makeFirstResponder(nil)
-            }
         }
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
@@ -895,7 +840,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let focusMonitor { NSEvent.removeMonitor(focusMonitor) }
+        if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
         recovery?.cancel()
         pathMonitor.cancel()
         NSWorkspace.shared.notificationCenter.removeObserver(self)

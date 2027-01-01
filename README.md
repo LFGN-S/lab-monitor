@@ -1,4 +1,4 @@
-# Lab Monitor 4.1.4
+# Lab Monitor 4.1.5
 
 Lab Monitor is a read-only macOS dashboard for researchers who share a Linux server. Check whether your work is progressing, see how much capacity is left and investigate a change without leaving the dashboard. The menu bar keeps the latest status in view between checks.
 
@@ -66,8 +66,9 @@ Only clickable cards get a hover background. Selection persists after the pointe
 
 ### Preserve focus and context
 
-- Keep keyboard focus visible and distinct from selection. A pointer click or Escape clears the toolbar cue. Opening the workflow inspector puts focus on the reading area. Give icon buttons a name and expose selected or expanded states to assistive technologies.
+- Keep hover, selection, keyboard focus and editing distinct. Show one keyboard cue per control. A pointer click or Escape clears the toolbar cue. Preserve text selection, date editing and input composition when focus changes. Opening the workflow inspector puts focus on the reading area. Give icon buttons a name and expose selected or expanded states to assistive technologies.
 - Escape closes the innermost presentation. A click on the dimmed workflow backdrop closes the inspector without activating the row underneath.
+- Use the shared popover for range statistics, process commands and date selection. Open it immediately on an opaque surface anchored to its control. Dismiss it on an outside click or when the trigger scrolls out of its original bounds. Scrolling a long command keeps it open. Keep dates and actions in place during validation.
 - A destination outline fades within about half a second. Use a tooltip for secondary detail and keep routine instructions off the dashboard.
 
 ## Use
@@ -203,7 +204,7 @@ codesign --verify --strict --deep "dist/Lab Monitor.app"
 open -n "dist/Lab Monitor.app" --args --demo
 ```
 
-Demo mode uses simulated data, isolated temporary history and no SSH or notifications. The build runs the Python suite and a standalone Swift test executable in a temporary directory. Tests cover fresh setup, schema validation, saved identities, cancellation, malformed messages, EOF, profile changes, SSH alias parsing, retry timing, sampling, GPU identities, retention and workflow tracking.
+Demo mode uses simulated data, isolated temporary history and no SSH or notifications. The build runs the Python suite and a standalone Swift test executable in a temporary directory. Tests cover toolbar focus, editing, date validation layout, fresh setup, schema validation, saved identities, cancellation, malformed messages, EOF, profile changes, SSH alias parsing, retry timing, sampling, GPU identities, retention and workflow tracking.
 
 ## License
 
